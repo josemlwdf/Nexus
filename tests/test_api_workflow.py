@@ -278,8 +278,12 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             assert isinstance(tools_payload, list)
             assert [
                 item["function"]["name"] for item in tools_payload
-            ] == ["spawn_subagent"]
-            assert "Start a child agent" in tools_payload[0]["function"]["description"]
+            ] == [
+                "ask_question", "send_message", "update_scratchpad",
+                "get_capabilities", "get_tool_details", "invoke_tool",
+                "spawn_subagent",
+            ]
+            assert "Start a child agent" in tools_payload[-1]["function"]["description"]
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
 

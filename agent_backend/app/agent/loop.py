@@ -63,7 +63,9 @@ PROXY_ROUTING_GUIDANCE = (
     "Handy Coder capability and tool names are descriptive only; they are not "
     "callable functions. Discover capabilities with get_capabilities, inspect "
     "arguments with get_tool_details, and execute every underlying operation "
-    "only through invoke_tool."
+    "only through invoke_tool. A running child is not a result: wait until the "
+    "child completes, then inspect its reported result or failure before making "
+    "claims to the user."
 )
 
 def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
@@ -788,6 +790,8 @@ def run_agent_loop(
     is_parent_agent: bool = False,
     spawn_subagent_callback: Callable[[dict[str, Any]], Any] | None = None,
     handy_coder_categories: list[str] | None = None,
+    handy_coder_capability_map: dict[str, list[str]] | None = None,
+    coordinator_working_path: str | None = None,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
     messages: list[dict[str, Any]] = history[:] if history else []
@@ -833,29 +837,46 @@ def run_agent_loop(
                 "name"
             ]
     if is_parent_agent:
-        # Coordinator jobs have a single capability: delegate a bounded task.
-        # Children call this loop with coordinator=False and retain the usual
-        # native tools plus their filtered MCP proxy schemas.
+        # Coordinators retain their assembled native and MCP tools, and may
+        # also delegate bounded tasks. Children receive category-filtered MCP
+        # schemas from the subagent runtime and never receive this tool.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
-        available_categories = sorted(set(handy_coder_categories or []))
+        capability_map = handy_coder_capability_map or {}
+        operation_map = {
+            category: sorted(set(operations))
+            for category, operations in capability_map.items()
+            if operations
+        }
+        available_categories = sorted(
+            operation_map if capability_map else set(handy_coder_categories or [])
+        )
         if available_categories:
             coordinator_schema["properties"]["categories"]["items"]["enum"] = available_categories
         category_note = (
-            " Available Handy Coder categories from get_capabilities: "
-            + ", ".join(available_categories)
-            + "."
+            " Live Handy Coder category-to-operation map: "
+            + json.dumps(operation_map, ensure_ascii=False, sort_keys=True)
+            + ". Choose a category that contains the operation needed for the "
+            "requested task; do not select a category such as _hint when it "
+            "contains no matching operation. Wait for child completion and "
+            "report only its actual result or failure."
             if available_categories
             else " No Handy Coder categories are currently available."
         )
-        litellm_tools = [{
+        if coordinator_working_path:
+            coordinator_schema["properties"]["working_path"]["default"] = coordinator_working_path
+            coordinator_schema["properties"]["working_path"]["description"] = (
+                "Absolute working directory for the child. Use the coordinator's "
+                f"backend working directory: {coordinator_working_path}."
+            )
+        litellm_tools.append({
             "type": "function",
             "function": {
                 "name": SPAWN_SUBAGENT_TOOL_NAME,
                 "description": "Start a child agent with a goal, Handy Coder categories, absolute working directory, and thinking effort." + category_note,
                 "parameters": coordinator_schema,
             },
-        }]
-        tool_lookup = {SPAWN_SUBAGENT_TOOL_NAME: SPAWN_SUBAGENT_TOOL_NAME}
+        })
+        tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
     if not messages:
         messages: list = [{"role": "user", "content": prompt}]
     proxy_tools_available = any(
@@ -1186,7 +1207,7 @@ def run_agent_loop(
                                 raise ValueError("subagent execution is unavailable")
                             goal = args.get("goal")
                             categories = args.get("categories")
-                            working_path = args.get("working_path")
+                            working_path = args.get("working_path") or coordinator_working_path
                             effort = args.get("thinking_level")
                             if not isinstance(goal, str) or not goal.strip():
                                 raise ValueError("goal must be a non-empty string")

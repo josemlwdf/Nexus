@@ -211,17 +211,31 @@ class MCPClientManager:
 
     def capability_categories(self) -> list[str]:
         """Read the current Handy Coder categories from its capability response."""
+        return sorted(self.capability_map())
+
+    def capability_map(self) -> dict[str, list[str]]:
+        """Read the live map of Handy Coder categories to operation names."""
         server = next(
             (item for item in self.list_servers() if item.casefold() == "handy-coder"),
             None,
         )
         if server is None:
-            return []
+            return {}
         try:
             result = self.call_tool(self._tool_id(server, "get_capabilities"), {})
         except Exception:
-            return []
-        return sorted(RestrictedMCPClient._category_tools(result))
+            return {}
+        categories = RestrictedMCPClient._category_tools(result)
+        operation_map: dict[str, list[str]] = {}
+        for category, operations in categories.items():
+            if isinstance(operations, dict):
+                names = operations.keys()
+            elif isinstance(operations, list):
+                names = (item.get("name") if isinstance(item, dict) else item for item in operations)
+            else:
+                continue
+            operation_map[str(category)] = sorted(name for name in names if isinstance(name, str))
+        return operation_map
 
     def _discover_tools_for_server(
         self,
@@ -437,9 +451,25 @@ class RestrictedMCPClient:
                 categories = self._tool_categories(capabilities).get(target, set())
                 if not categories.intersection(self._categories):
                     raise PermissionError(
-                        f"Handy Coder operation '{target}' is outside the selected categories"
+                        f"Handy Coder operation '{target}' is outside the selected categories "
+                        f"{sorted(self._categories)}; available operations by selected category: "
+                        f"{self._selected_capability_context(capabilities)}"
                     )
         return self._client.call_tool(name, arguments)
+
+    def _selected_capability_context(self, result: Any) -> dict[str, list[str]]:
+        category_map = self._category_tools(result)
+        context: dict[str, list[str]] = {}
+        for category in sorted(self._categories):
+            tools = category_map.get(category)
+            if isinstance(tools, dict):
+                names = tools.keys()
+            elif isinstance(tools, list):
+                names = (item.get("name") if isinstance(item, dict) else item for item in tools)
+            else:
+                names = ()
+            context[category] = sorted(name for name in names if isinstance(name, str))
+        return context
 
     @staticmethod
     def _target_tool(arguments: dict[str, Any]) -> str | None:

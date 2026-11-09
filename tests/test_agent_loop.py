@@ -309,7 +309,7 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     assert scratchpad_tool["parameters"]["properties"]["content"]["maxLength"] == 12_000
 
 
-def test_parent_agent_exposes_only_spawn_subagent(monkeypatch) -> None:
+def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     observed: dict[str, object] = {}
 
     def _fake_completion(**kwargs) -> dict:  # noqa: ANN003
@@ -330,11 +330,14 @@ def test_parent_agent_exposes_only_spawn_subagent(monkeypatch) -> None:
     )
     assert result["status"] == "completed"
     tools = observed["tools"]
-    assert [item["function"]["name"] for item in tools] == ["spawn_subagent"]
-    assert tools[0]["function"]["parameters"]["required"] == [
+    assert [item["function"]["name"] for item in tools] == [
+        "ask_question", "send_message", "update_scratchpad",
+        "get_capabilities", "get_tool_details", "invoke_tool", "spawn_subagent",
+    ]
+    assert tools[-1]["function"]["parameters"]["required"] == [
         "goal", "categories", "working_path", "thinking_level"
     ]
-    assert tools[0]["function"]["parameters"]["properties"]["categories"]["items"]["enum"] == [
+    assert tools[-1]["function"]["parameters"]["properties"]["categories"]["items"]["enum"] == [
         "build_test", "file_management"
     ]
 

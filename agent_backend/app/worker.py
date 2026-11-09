@@ -373,12 +373,22 @@ class JobWorkerManager:
             update_job_scratchpad(self.db_path, job_id, content)
             scratchpad = content
 
-        coordinator_categories: list[str] = []
+        coordinator_capabilities: dict[str, list[str]] = {}
         if job.get("parent_job_id") is None:
             try:
-                coordinator_categories = self.mcp_client.capability_categories()
+                coordinator_capabilities = self.mcp_client.capability_map()
+                if not coordinator_capabilities:
+                    # Keep compatibility with injected clients that implement
+                    # the older category-only capability interface.
+                    coordinator_capabilities = {
+                        category: []
+                        for category in self.mcp_client.capability_categories()
+                    }
             except Exception:
                 BACKEND_LOG.exception("failed to read Handy Coder categories job_id=%s", job_id)
+        coordinator_categories = sorted(coordinator_capabilities)
+        has_live_capability_map = any(coordinator_capabilities.values())
+        coordinator_working_path = os.getcwd()
 
         def spawn_subagent(arguments: dict[str, Any]) -> dict[str, Any]:
             """Persist and start a dedicated child process for a delegated goal."""
@@ -386,7 +396,19 @@ class JobWorkerManager:
 
             categories = arguments["categories"]
             if not set(categories).issubset(coordinator_categories):
-                raise ValueError("selected_category_is_not_available_from_get_capabilities")
+                raise ValueError(
+                    "selected_category_is_not_available_from_get_capabilities; "
+                    f"available category operations: {coordinator_capabilities}"
+                )
+            empty_categories = [
+                category for category in categories
+                if not coordinator_capabilities.get(category)
+            ] if has_live_capability_map else []
+            if empty_categories:
+                raise ValueError(
+                    f"selected categories expose no operations: {empty_categories}; "
+                    f"available category operations: {coordinator_capabilities}"
+                )
             working_path = str(Path(arguments["working_path"]).resolve())
             if not Path(working_path).is_dir():
                 raise ValueError("working_path_must_be_existing_directory")
@@ -520,6 +542,8 @@ class JobWorkerManager:
                 is_parent_agent=job.get("parent_job_id") is None,
                 spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
                 handy_coder_categories=coordinator_categories if job.get("parent_job_id") is None else None,
+                handy_coder_capability_map=(coordinator_capabilities if has_live_capability_map else None) if job.get("parent_job_id") is None else None,
+                coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
             )
 
             # A coordinator cannot finish before its children. Every child
@@ -599,3 +623,9 @@ class JobWorkerManager:
             child = get_job(self.db_path, child_id)
             if child and child.get("status") in {"queued", "running"}:
                 update_job(self.db_path, child_id, status="cancelled", output="Stopped by parent.", error=None)
+            # Keep the terminal child record for job history and inspection.
+            if child:
+                append_subagent_summary(
+                    self.db_path, parent_job_id, child_id,
+                    child.get("output") or child.get("error") or "Stopped by parent.",
+                )
