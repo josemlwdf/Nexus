@@ -487,6 +487,32 @@ def submit_human_response(
                     "tool_call_id": job["pending_tool_call_id"],
                     "content": response_text,
                 })
+                pending_id = str(job["pending_tool_call_id"])
+                pending_call = next(
+                    (call for message in reversed(history[:-1])
+                     if message.get("role") == "assistant"
+                     for call in message.get("tool_calls", [])
+                     if str(call.get("id") or "") == pending_id),
+                    {},
+                )
+                function = pending_call.get("function") or {}
+                arguments = function.get("arguments") or {}
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except (TypeError, ValueError):
+                        arguments = {}
+                history.append({
+                    "role": "system",
+                    "system_type": "tool_usage",
+                    "tool_call_batch": pending_id,
+                    "events": [{
+                        "tool_call_id": pending_id,
+                        "name": str(function.get("name") or "ask_question"),
+                        "arguments": arguments if isinstance(arguments, dict) else {},
+                        "status": "SUCCESS",
+                    }],
+                })
             else:
                 history.append({"role": "user", "content": response_text})
             conn.execute(
@@ -578,6 +604,32 @@ def finalize_job_or_continue(
                         "role": "tool",
                         "tool_call_id": pending_tool_call_id,
                         "content": row["content"],
+                    })
+                    pending_id = str(pending_tool_call_id)
+                    pending_call = next(
+                        (call for message in reversed(continued_history[:-1])
+                         if message.get("role") == "assistant"
+                         for call in message.get("tool_calls", [])
+                         if str(call.get("id") or "") == pending_id),
+                        {},
+                    )
+                    function = pending_call.get("function") or {}
+                    arguments = function.get("arguments") or {}
+                    if isinstance(arguments, str):
+                        try:
+                            arguments = json.loads(arguments)
+                        except (TypeError, ValueError):
+                            arguments = {}
+                    continued_history.append({
+                        "role": "system",
+                        "system_type": "tool_usage",
+                        "tool_call_batch": pending_id,
+                        "events": [{
+                            "tool_call_id": pending_id,
+                            "name": str(function.get("name") or "ask_question"),
+                            "arguments": arguments if isinstance(arguments, dict) else {},
+                            "status": "SUCCESS",
+                        }],
                     })
                 else:
                     continued_history.append({"role": "user", "content": row["content"]})

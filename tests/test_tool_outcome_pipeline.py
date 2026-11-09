@@ -1,0 +1,92 @@
+"""Regression coverage for persisted tool outcome history."""
+
+import json
+
+import agent_backend.app.agent.loop as loop
+from agent_backend.app.agent.loop import run_agent_loop
+
+
+def test_five_tool_pipeline_persists_distinct_outcomes_and_keeps_results_for_model(
+    monkeypatch,
+) -> None:
+    """A five-call turn keeps one event per ID, including identical-looking calls."""
+    observed_requests: list[dict] = []
+    tool_calls = [
+        ("capabilities", "get_capabilities", {}),
+        ("details", "get_tool_details", {"tool_name": "terminal_exec"}),
+        ("terminal-error", "terminal_exec", {"command": "pwd", "cwd": "/tmp/project"}),
+        ("terminal-ok", "terminal_exec", {"command": "pwd", "cwd": "/tmp/project"}),
+        ("terminal-tests", "terminal_exec", {"command": "pytest -q", "cwd": "/tmp/project"}),
+    ]
+
+    def fake_completion(**kwargs):
+        observed_requests.append(kwargs)
+        if len(observed_requests) == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps({"tool_name": name, "arguments": args}),
+                    },
+                } for call_id, name, args in tool_calls],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "All five checks completed."}}]}
+
+    executed: list[tuple[str, dict]] = []
+
+    def execute(name: str, arguments: dict) -> dict:
+        effective_name = arguments["tool_name"]
+        effective_args = arguments["arguments"]
+        executed.append((effective_name, effective_args))
+        if effective_args.get("command") == "pwd" and len(executed) == 3:
+            # A nonempty error_code alone must classify this result as ERROR.
+            return {"error_code": "command_failed", "stderr": "PRIVATE failure output"}
+        return {"output": f"PRIVATE result {len(executed)}"}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="Check capabilities and run the project commands.",
+        history=[{"role": "user", "content": "Check capabilities and run the project commands."}],
+        mcp_tools=["invoke_tool"],
+        tool_executor=execute,
+    )
+
+    assert result["status"] == "completed"
+    assert executed == [(name, args) for _call_id, name, args in tool_calls]
+
+    history = result["history"]
+    groups = [
+        item for item in history
+        if item.get("role") == "system" and item.get("system_type") == "tool_usage"
+    ]
+    assert len(groups) == 1
+    events = groups[0]["events"]
+    assert [event["tool_call_id"] for event in events] == [item[0] for item in tool_calls]
+    assert [event["name"] for event in events] == [item[1] for item in tool_calls]
+    assert [event["arguments"] for event in events] == [item[2] for item in tool_calls]
+    assert [event["status"] for event in events] == [
+        "SUCCESS", "SUCCESS", "ERROR", "SUCCESS", "SUCCESS"
+    ]
+
+    # These two calls have the same user-facing tool label and arguments, but
+    # keep separate outcome events because their call IDs and results differ.
+    assert events[2]["arguments"] == events[3]["arguments"]
+    assert events[2]["tool_call_id"] != events[3]["tool_call_id"]
+    assert events[2]["status"] != events[3]["status"]
+    assert "PRIVATE" not in json.dumps(groups)
+
+    tool_results = [item for item in history if item.get("role") == "tool"]
+    assert [item["tool_call_id"] for item in tool_results] == [item[0] for item in tool_calls]
+    assert "PRIVATE failure output" in tool_results[2]["content"]
+
+    # UI metadata is excluded from the next provider request while the five
+    # assistant calls and their five model-visible tool results are retained.
+    next_messages = observed_requests[1]["messages"]
+    assert not any(item.get("system_type") == "tool_usage" for item in next_messages)
+    assert [item["tool_call_id"] for item in next_messages if item.get("role") == "tool"] == [
+        item[0] for item in tool_calls
+    ]
+    assert all("PRIVATE" in item["content"] for item in next_messages if item.get("role") == "tool")

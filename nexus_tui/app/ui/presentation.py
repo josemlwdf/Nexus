@@ -221,7 +221,12 @@ class NexusPresentation(App):
         history = job.history
 
         tool_calls: dict[str, dict[str, Any]] = {}
+        tool_events: dict[str, dict[str, Any]] = {}
         for entry in history:
+            if entry.get("role") == "system" and entry.get("system_type") == "tool_usage":
+                for event in entry.get("events") or []:
+                    if isinstance(event, dict) and event.get("tool_call_id"):
+                        tool_events[str(event["tool_call_id"])] = event
             if isinstance(entry, dict) and entry.get("role") == "assistant":
                 for call in entry.get("tool_calls") or []:
                     if isinstance(call, dict) and call.get("id"):
@@ -233,6 +238,7 @@ class NexusPresentation(App):
             if not tool_group:
                 return
             grouped = Text()
+            grouped.append("SYSTEM\n", style=f"{GOLD_COLOR} bold")
             for index, line in enumerate(tool_group):
                 if index:
                     grouped.append("\n")
@@ -296,6 +302,7 @@ class NexusPresentation(App):
                     failed = isinstance(result_data, dict) and (
                         result_data.get("isError") is True
                         or result_data.get("is_error") is True
+                        or bool(result_data.get("error_code"))
                         or bool(result_data.get("error"))
                         or str(result_data.get("status", "")).lower()
                         in {"error", "failed", "timeout", "timed_out"}
@@ -308,6 +315,9 @@ class NexusPresentation(App):
                     failed = raw_result.strip().lower().startswith(
                         ("error:", "error ", "failed:", "exception:", "traceback")
                     ) or "timed out" in raw_result.lower()
+                event = tool_events.get(call_id, {})
+                if event.get("status") in {"ERROR", "SUCCESS"}:
+                    failed = event["status"] == "ERROR"
                 error_count = result_data.get("error_count") if failed and isinstance(result_data, dict) else None
                 marker = (
                     f"✗ ERROR ({error_count})"
@@ -316,13 +326,11 @@ class NexusPresentation(App):
                 )
                 call = tool_calls.get(call_id, {})
                 function = call.get("function") or {}
-                function_name = str(function.get("name") or "tool")
+                function_name = str(event.get("name") or function.get("name") or "tool")
                 raw_arguments = function.get("arguments") or {}
                 try:
-                    arguments = (
-                        json.loads(raw_arguments)
-                        if isinstance(raw_arguments, str)
-                        else raw_arguments
+                    arguments = event.get("arguments") if event else (
+                        json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
                     )
                 except (TypeError, ValueError):
                     arguments = {}
@@ -344,7 +352,9 @@ class NexusPresentation(App):
                 tool_group.append(message)
                 continue
 
-            # Ignore legacy synthetic notices; stored tool_usage entries render above.
+            # Tool events render with their matched result; legacy notices are ignored.
+            if role == "system" and item.get("system_type") == "tool_usage":
+                continue
             if role == "system" and str(content).startswith("Agent used "):
                 continue
 

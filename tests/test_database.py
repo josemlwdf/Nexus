@@ -91,7 +91,15 @@ def test_submit_question_answer_completes_tool_exchange(tmp_path) -> None:
     resumed = submit_human_response(db_path, created["id"], "A")
     assert resumed is not None
     assert resumed["pending_question"] is None
-    assert resumed["history"][-1] == {"role": "tool", "tool_call_id": "call-1", "content": "A"}
+    assert resumed["history"][-2] == {"role": "tool", "tool_call_id": "call-1", "content": "A"}
+    event_group = resumed["history"][-1]
+    assert event_group["system_type"] == "tool_usage"
+    assert event_group["events"] == [{
+        "tool_call_id": "call-1",
+        "name": "ask_question",
+        "arguments": {},
+        "status": "SUCCESS",
+    }]
 
 
 def test_running_job_queues_and_consumes_steering_messages_in_order(tmp_path) -> None:
@@ -187,11 +195,12 @@ def test_finalizing_question_turn_uses_late_steering_as_tool_reply(tmp_path) -> 
     )
 
     assert should_continue is True
-    assert continued_history[-1] == {
+    assert continued_history[-2] == {
         "role": "tool",
         "tool_call_id": "call-1",
         "content": "A",
     }
+    assert continued_history[-1]["events"][0]["tool_call_id"] == "call-1"
 
 
 def test_init_db_migrates_existing_jobs_table(tmp_path) -> None:
