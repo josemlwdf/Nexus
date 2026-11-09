@@ -32,12 +32,64 @@ def test_compaction_summarizes_complete_prefix_and_carries_existing_state(monkey
     )
 
     assert checkpoint == 5
-    assert updated["facts"] == ["SQLite is used", "new finding"]
+    assert updated["facts"] == ["SQLite is used"]
+    assert updated["summaries"][0]["facts"] == ["SQLite is used", "new finding"]
     prompt = observed[0]["messages"][0]["content"]
-    assert "SQLite is used" in prompt
-    assert "keep this note" in prompt
+    assert "SQLite is used" not in prompt
+    assert "keep this note" not in prompt
     assert "recent-0" not in prompt
     assert len(history) == 11
+
+
+def test_summary_stack_consolidates_on_fourth_compaction(monkeypatch):
+    monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: 99999)
+    observed = []
+
+    def completion(**kwargs):
+        observed.append(kwargs["messages"][0]["content"])
+        result = task_context.empty_context()
+        result["facts"] = [f"summary-{len(observed)}"]
+        return {"choices": [{"message": {"content": json.dumps(result)}}]}
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    context = task_context.empty_context()
+    history = []
+    checkpoint = 0
+    for i in range(4):
+        history = ([{"role": "user", "content": f"segment-{i}"}] * 5
+                   + [{"role": "assistant", "content": f"done-{i}"}]
+                   + [{"role": "user", "content": f"recent-{j}"} for j in range(6)])
+        context, checkpoint = task_context.compact_if_needed(
+            model_entry={"provider": "openai", "model": "gpt-x"},
+            providers=[{"provider": "openai", "model": "gpt-x"}], context=context,
+            checkpoint=0, history=history, scratchpad="", budget=1,
+        )
+        assert checkpoint == 6
+        if i < 3:
+            assert len(context["summaries"]) == i + 1
+            assert "summary-" not in observed[i]
+        else:
+            assert "summary-1" in observed[i]
+            assert "summary-2" in observed[i]
+            assert "summary-3" in observed[i]
+            assert len(context["summaries"]) == 1
+
+
+@pytest.mark.parametrize(("model_entry", "expected"), [
+    ({"provider": "openai", "model": "small", "context_window_tokens": 100}, 60),
+    ({"provider": "openai", "model": "large", "context_window_tokens": 1000}, 600),
+    ({"provider": "openai", "model": "legacy"}, 20000),
+])
+def test_trigger_uses_active_model_limit(monkeypatch, model_entry, expected):
+    observed = []
+    monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: observed.append(kwargs["model"]) or expected)
+    context, checkpoint = task_context.compact_if_needed(
+        model_entry=model_entry, providers=[model_entry], context=task_context.empty_context(),
+        checkpoint=0, history=[{"role": "user", "content": "one"}], scratchpad="",
+        budget=999999,
+    )
+    assert checkpoint == 0
+    assert observed
 
 
 def test_compaction_does_not_orphan_tool_results(monkeypatch):

@@ -602,44 +602,151 @@ def _tool_usage_notice(name: str, arguments: dict[str, Any]) -> str:
 
     return format_tool_usage_system_message(name, arguments)
 
+def _extract_tool_call_info(
+    call: dict[str, Any],
+) -> tuple[str, dict[str, Any], str | None]:
+    """Extract (effective_tool_name, effective_args, proxy_name) from a tool call."""
+    function = call.get("function") or {}
+    raw_name = function.get("name") or ""
+    raw_args = function.get("arguments") or {}
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+            args = parsed_args if isinstance(parsed_args, dict) else {}
+        except (TypeError, ValueError):
+            args = {}
+    elif isinstance(raw_args, dict):
+        args = dict(raw_args)
+    else:
+        args = {}
+
+    tool_name = str(raw_name).strip()
+    if tool_name.startswith("["):
+        try:
+            legacy_names = json.loads(tool_name)
+            if isinstance(legacy_names, list) and len(legacy_names) == 2:
+                tool_name = str(legacy_names[1])
+            elif isinstance(legacy_names, list) and legacy_names:
+                tool_name = str(legacy_names[0])
+        except (TypeError, ValueError):
+            pass
+
+    proxy_name = None
+    if tool_name == "invoke_tool":
+        proxy_name = "invoke_tool"
+        nested_name = args.get("tool_name")
+        if isinstance(nested_name, str) and nested_name.strip():
+            tool_name = nested_name.strip()
+            nested_args = args.get("arguments")
+            if isinstance(nested_args, str):
+                try:
+                    parsed_nested = json.loads(nested_args)
+                    args = parsed_nested if isinstance(parsed_nested, dict) else {}
+                except (TypeError, ValueError):
+                    args = {}
+            elif isinstance(nested_args, dict):
+                args = dict(nested_args)
+            else:
+                args = {}
+
+    return tool_name, args, proxy_name
+
+
+def _is_tool_result_failure(message: dict[str, Any]) -> bool:
+    """Determine whether a tool result message represents a failed invocation."""
+    content = message.get("content")
+    outcome: dict[str, Any] | None = None
+    if isinstance(content, dict):
+        outcome = content
+    elif isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+            if isinstance(parsed, dict):
+                outcome = parsed
+        except (TypeError, ValueError):
+            stripped = content.strip()
+            lower = stripped.lower()
+            if lower.startswith(
+                ("error:", "error ", "traceback (most recent call last):", "failed:", "exception:")
+            ):
+                return True
+            if "timeouterror" in lower or "timed out" in lower:
+                return True
+
+    if isinstance(outcome, dict):
+        if outcome.get("isError") is True or outcome.get("is_error") is True:
+            return True
+        if bool(outcome.get("error")):
+            return True
+        status = str(outcome.get("status", "")).lower()
+        if status in {"error", "failed", "timeout", "timed_out"}:
+            return True
+        exit_code = outcome.get("exit_code")
+        if exit_code is not None and exit_code != 0:
+            return True
+        returncode = outcome.get("returncode")
+        if returncode is not None and returncode != 0:
+            return True
+        if outcome.get("success") is False or outcome.get("ok") is False:
+            return True
+        if outcome.get("timed_out") is True:
+            return True
+        errors = outcome.get("errors")
+        if isinstance(errors, list) and len(errors) > 0:
+            return True
+        mcp_content = outcome.get("content")
+        if isinstance(mcp_content, list):
+            for block in mcp_content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = str(block.get("text", "")).strip().lower()
+                    if text.startswith(("error:", "failed:", "traceback")):
+                        return True
+
+    return False
+
+
 def _prune_superseded_tool_attempts(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Drop older failures for a tool when a newer attempt supersedes them."""
+    """Drop older failures for a tool when a newer attempt succeeds."""
     result_by_id: dict[str, dict[str, Any]] = {}
     for message in messages:
         if message.get("role") == "tool" and message.get("tool_call_id"):
             result_by_id[str(message["tool_call_id"])] = message
 
-    attempts: list[tuple[str, str, bool]] = []
+    attempts: list[tuple[str, str, str | None, bool]] = []
     for message in messages:
         if message.get("role") != "assistant":
             continue
         for call in message.get("tool_calls") or []:
             if not isinstance(call, dict) or not call.get("id"):
                 continue
-            function = call.get("function") or {}
-            name = function.get("name")
-            result = result_by_id.get(str(call["id"]))
-            if not isinstance(name, str) or result is None:
+            call_id = str(call["id"])
+            result = result_by_id.get(call_id)
+            if result is None:
                 continue
-            failed: bool = False
-            try:
-                outcome = json.loads(_message_content_to_text(result.get("content")))
-                failed = isinstance(outcome, dict) and (
-                    bool(outcome.get("error"))
-                    or str(outcome.get("status", "")).lower() in {"error", "failed"}
-                )
-            except (TypeError, ValueError):
-                pass
-            attempts.append((str(call["id"]), name, failed))
+            tool_name, _args, proxy_name = _extract_tool_call_info(call)
+            if not tool_name:
+                continue
+            failed = _is_tool_result_failure(result)
+            attempts.append((call_id, tool_name, proxy_name, failed))
 
     remove_ids: set[str] = set()
     for index, older in enumerate(attempts):
+        older_id, older_name, _older_proxy, older_failed = older
+        if not older_failed:
+            continue
         for newer in attempts[index + 1 :]:
-            if older[1] == newer[1] and older[2]:
-                remove_ids.add(older[0])
-                break
+            _newer_id, newer_name, newer_proxy, newer_failed = newer
+            if not newer_failed:
+                if newer_name == older_name:
+                    remove_ids.add(older_id)
+                    break
+                if older_name == "invoke_tool" and (
+                    newer_name == "invoke_tool" or newer_proxy == "invoke_tool"
+                ):
+                    remove_ids.add(older_id)
+                    break
 
     if not remove_ids:
         return messages
@@ -652,9 +759,12 @@ def _prune_superseded_tool_attempts(
                 if str(call.get("id", "")) not in remove_ids
             ]
             if not kept_calls:
-                continue
-            if len(kept_calls) != len(message["tool_calls"]):
-                message: dict = {**message, "tool_calls": kept_calls}
+                if message.get("content"):
+                    message = {k: v for k, v in message.items() if k != "tool_calls"}
+                else:
+                    continue
+            elif len(kept_calls) != len(message["tool_calls"]):
+                message = {**message, "tool_calls": kept_calls}
         if (
             message.get("role") == "tool"
             and str(message.get("tool_call_id", "")) in remove_ids
@@ -663,24 +773,16 @@ def _prune_superseded_tool_attempts(
         pruned.append(message)
     return pruned
 
+
 def _prune_duplicate_tool_calls(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Drop older tool call+result pairs when the same tool+args appear again later.
-
-    When the agent calls the same tool with identical parameters more than once,
-    only the most recent call and its result are kept in the conversation. This
-    prevents the LLM from seeing stale/redundant tool outputs that waste context
-    and may confuse reasoning.
-    """
-    # Build a map from tool_call_id -> result message for quick lookup.
+    """Drop older tool calls when the same tool is called with identical parameters."""
     result_by_id: dict[str, dict[str, Any]] = {}
     for message in messages:
         if message.get("role") == "tool" and message.get("tool_call_id"):
             result_by_id[str(message["tool_call_id"])] = message
 
-    # Collect ordered list of (call_id, tool_name, normalized_args) for every
-    # completed call (i.e. one that has a matching tool result).
     completed: list[tuple[str, str, str]] = []
     for message in messages:
         if message.get("role") != "assistant":
@@ -690,22 +792,16 @@ def _prune_duplicate_tool_calls(
                 continue
             call_id = str(call["id"])
             if call_id not in result_by_id:
-                continue  # unanswered call — leave it alone
-            function = call.get("function") or {}
-            name = function.get("name") or ""
-            # Normalise args so that key ordering differences are ignored.
-            try:
-                args_obj = json.loads(function.get("arguments") or "{}")
-                args_key = json.dumps(args_obj, sort_keys=True, ensure_ascii=False)
-            except (TypeError, ValueError):
-                args_key = function.get("arguments") or ""
-            completed.append((call_id, name, args_key))
+                continue
+            tool_name, args, _proxy = _extract_tool_call_info(call)
+            if not tool_name:
+                continue
+            args_key = json.dumps(args, sort_keys=True, ensure_ascii=False)
+            completed.append((call_id, tool_name, args_key))
 
-    # For each (tool_name, args) pair keep only the LAST call; mark earlier
-    # ones for removal.
-    seen: dict[tuple[str, str], str] = {}  # (name, args_key) -> latest call_id
+    seen: dict[tuple[str, str], str] = {}
     for call_id, name, args_key in reversed(completed):
-        key: tuple = (name, args_key)
+        key = (name, args_key)
         if key not in seen:
             seen[key] = call_id
 
@@ -727,9 +823,12 @@ def _prune_duplicate_tool_calls(
                 if str(call.get("id", "")) not in remove_ids
             ]
             if not kept_calls:
-                continue
-            if len(kept_calls) != len(message["tool_calls"]):
-                message: dict = {**message, "tool_calls": kept_calls}
+                if message.get("content"):
+                    message = {k: v for k, v in message.items() if k != "tool_calls"}
+                else:
+                    continue
+            elif len(kept_calls) != len(message["tool_calls"]):
+                message = {**message, "tool_calls": kept_calls}
         if (
             message.get("role") == "tool"
             and str(message.get("tool_call_id", "")) in remove_ids
@@ -737,6 +836,7 @@ def _prune_duplicate_tool_calls(
             continue
         pruned.append(message)
     return pruned
+
 
 def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int:
     """Count trailing failed results for a tool name in conversation history."""
@@ -746,20 +846,13 @@ def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int
         if message.get("role") == "assistant":
             for call in message.get("tool_calls") or []:
                 if isinstance(call, dict) and call.get("id"):
-                    calls[str(call["id"])] = str(
-                        ((call.get("function") or {}).get("name")) or "tool"
-                    )
+                    tool_name, _args, _proxy = _extract_tool_call_info(call)
+                    calls[str(call["id"])] = tool_name or "tool"
         elif message.get("role") == "tool":
-            if calls.get(str(message.get("tool_call_id") or "")) != name:
+            call_id = str(message.get("tool_call_id") or "")
+            if calls.get(call_id) != name:
                 continue
-            try:
-                outcome = json.loads(_message_content_to_text(message.get("content")))
-            except (TypeError, ValueError):
-                outcome: dict = {}
-            failed = isinstance(outcome, dict) and (
-                bool(outcome.get("error"))
-                or str(outcome.get("status", "")).lower() in {"error", "failed"}
-            )
+            failed = _is_tool_result_failure(message)
             count = count + 1 if failed else 0
     return count
 
@@ -964,7 +1057,7 @@ def run_agent_loop(
                         request_messages.insert(
                             0, {"role": "system", "content": PROXY_ROUTING_GUIDANCE}
                         )
-                    if active_checkpoint:
+                    if active_checkpoint or active_context.get("summaries"):
                         request_messages.insert(
                             0,
                             {
@@ -1268,14 +1361,18 @@ def run_agent_loop(
                             call.get("id"),
                         )
                         result: dict = {"error": str(exc).strip() or type(exc).__name__}
-                    failed = isinstance(result, dict) and (
+                    effective_tool_name, _, _ = _extract_tool_call_info(call)
+                    failed = _is_tool_result_failure({"content": result})
+                    if isinstance(result, dict) and (
                         bool(result.get("error"))
                         or str(result.get("status", "")).lower() in {"error", "failed"}
-                    )
-                    if failed:
+                    ):
                         result = dict(result)
                         result["error_count"] = (
-                            _consecutive_tool_failures(messages, raw_name or "tool") + 1
+                            _consecutive_tool_failures(
+                                messages, effective_tool_name or raw_name or "tool"
+                            )
+                            + 1
                         )
                     model_result = normalize_tool_result_for_model(result)
                     messages.append(
@@ -1288,7 +1385,7 @@ def run_agent_loop(
                     record_progress(
                         {
                             "type": "tool_outcome",
-                            "name": raw_name or "tool",
+                            "name": effective_tool_name or raw_name or "tool",
                             "failed": failed,
                         }
                     )

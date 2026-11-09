@@ -15,19 +15,19 @@ def empty_context() -> dict[str, Any]:
 
 
 def _valid_context(value: Any) -> bool:
-    return isinstance(value, dict) and set(value) == set(FIELDS) and isinstance(value["goal"], str) and all(
+    return isinstance(value, dict) and set(value) in (set(FIELDS), set(FIELDS) | {"summaries"}) and isinstance(value["goal"], str) and all(
         isinstance(value[key], list) and all(isinstance(item, str) for item in value[key]) for key in FIELDS if key != "goal"
-    )
+    ) and ("summaries" not in value or isinstance(value["summaries"], list))
 
 
-def _count(model: str, context: dict[str, Any], scratchpad: str, messages: list[dict[str, Any]]) -> int:
-    payload = [{"role": "user", "content": json.dumps({"context": context, "scratchpad": scratchpad}, ensure_ascii=False)}] + messages
+def _count_transcript(model: str, messages: list[dict[str, Any]]) -> int:
+    """Count only messages beyond the summary checkpoint."""
     try:
         if token_counter:
-            return int(token_counter(model=model, messages=payload))
+            return int(token_counter(model=model, messages=messages))
     except Exception:
         pass
-    return max(1, len(json.dumps(payload, ensure_ascii=False)) // 4)
+    return max(1, len(json.dumps(messages, ensure_ascii=False)) // 4)
 
 
 def _safe_cut(messages: list[dict[str, Any]], checkpoint: int, retain: int = 6) -> int:
@@ -63,13 +63,20 @@ def compact_if_needed(*, model_entry: dict[str, Any], providers: list[dict[str, 
                       thinking_level: str | None = None) -> tuple[dict[str, Any], int]:
     """Summarize the oldest complete prefix using the configured provider sequence."""
     model = _resolve_litellm_model(model=model_entry["model"], provider=model_entry["provider"])
-    if _count(model, context, scratchpad, history[checkpoint:]) <= budget:
+    # The threshold is based only on the transcript not yet summarized. A
+    # selected model's configured context limit takes precedence; older jobs
+    # and providers without one retain the 20k-token fallback.
+    trigger = int(model_entry.get("context_window_tokens") * 0.6) if model_entry.get("context_window_tokens") else 20000
+    if _count_transcript(model, history[checkpoint:]) <= trigger:
         return context, checkpoint
     cut = _safe_cut(history, checkpoint)
     if cut <= checkpoint:
         return context, checkpoint
     transcript = history[checkpoint:cut]
-    prompt = "Update this structured task context from the older transcript and existing context/scratchpad. Preserve useful facts and decisions; list files, completed/pending actions, blockers and important tool results. Return only valid JSON with exactly these keys: " + ", ".join(FIELDS) + ". Each key except goal is an array of concise strings; goal is a string.\nEXISTING CONTEXT:\n" + json.dumps(context, ensure_ascii=False) + "\nSCRATCHPAD:\n" + scratchpad + "\nOLDER TRANSCRIPT:\n" + json.dumps(transcript, ensure_ascii=False)
+    summaries = context.get("summaries", [])
+    consolidate = len(summaries) >= 3
+    base = {key: context[key] for key in FIELDS} if consolidate else empty_context()
+    prompt = "Update this structured task context from the older transcript" + (" and all retained summaries plus current context" if consolidate else " only; do not use prior summaries") + ". Preserve useful facts and decisions; list files, completed/pending actions, blockers and important tool results. Return only valid JSON with exactly these keys: " + ", ".join(FIELDS) + ". Each key except goal is an array of concise strings; goal is a string.\nEXISTING CONTEXT:\n" + json.dumps(base, ensure_ascii=False) + ("\nRETAINED SUMMARIES:\n" + json.dumps(summaries, ensure_ascii=False) if consolidate else "") + "\nSCRATCHPAD:\n" + (scratchpad if consolidate else "") + "\nOLDER TRANSCRIPT:\n" + json.dumps(transcript, ensure_ascii=False)
     for entry in providers:
         try:
             from litellm import completion
@@ -92,7 +99,14 @@ def compact_if_needed(*, model_entry: dict[str, Any], providers: list[dict[str, 
             updated = json.loads(raw)
             if not _valid_context(updated):
                 raise ValueError("invalid_structured_context")
-            return updated, cut
+            if consolidate:
+                updated["summaries"] = [updated.copy()]
+                return updated, cut
+            retained = list(summaries)
+            retained.append({key: updated[key] for key in FIELDS})
+            context = dict(context)
+            context["summaries"] = retained
+            return context, cut
         except Exception:
             continue
     return context, checkpoint

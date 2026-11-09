@@ -529,7 +529,7 @@ class JobWorkerManager:
                     self.db_path, job_id, current_history
                 ),
                 model_request_recorder=lambda request: record_model_request(
-                    self.db_path, job_id, request["model"], {"thinking_level": "default", **request},
+                    self.db_path, job_id, request["model"], request,
                     input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
                 ),
                 model_usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(

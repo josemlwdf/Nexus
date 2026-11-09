@@ -144,7 +144,7 @@ def test_context_indicator_without_limit(monkeypatch) -> None:
     asyncio.run(run_test())
 
 
-def test_prompt_has_no_stop_button_and_ctrl_escape_stops_selected_job(monkeypatch) -> None:
+def test_stop_slash_command_cancels_selected_job_without_shortcut(monkeypatch) -> None:
     async def run_test() -> None:
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
@@ -164,11 +164,12 @@ def test_prompt_has_no_stop_button_and_ctrl_escape_stops_selected_job(monkeypatc
             with patch.object(app, "_stop_active_job") as stop:
                 await pilot.press("ctrl+escape")
                 await pilot.pause()
-                stop.assert_awaited_once_with()
+                stop.assert_not_awaited()
 
-            app.active_job_id = None
+            app.submit_prompt_text = NexusTUI.submit_prompt_text.__get__(app)
+            prompt.text = "/stop"
             with patch.object(app, "_stop_active_job") as stop:
-                await pilot.press("ctrl+escape")
+                app.submit_prompt_text("/stop")
                 await pilot.pause()
                 stop.assert_awaited_once_with()
 

@@ -2,7 +2,8 @@ Here is a comprehensive design plan for the future **Terminal User Interface (TU
 
 ## Current prompt and session controls
 
-* `Enter` submits the prompt once and clears the editor. `Ctrl+Esc` requests cancellation of the selected active session; it takes effect after any current model or tool call returns.
+* `Enter` submits the prompt once and clears the editor. `/stop` requests cancellation of the selected active session; it takes effect after any current model or tool call returns.
+* `/service` shows the service management group; use `/service install`, `/service uninstall`, `/service start`, or `/service restart`.
 * Submitting another prompt while a session is running steers that session.
 * The prompt header shows current context-window usage and the cumulative token usage for the selected session. A `~` marks estimated usage.
 * Type `/mcp` in the command input to show MCP server status and available tools.
@@ -61,7 +62,7 @@ The TUI will use a structured 3-pane layout optimized for terminal windows (spli
 
 
 3. **Command Bar (`Input`)**:
-* Used to submit new prompts (`POST /jobs`) or supply inputs when the agent is paused (`POST /jobs/<id>/respond`). `Enter` submits; `Ctrl+Esc` stops the selected active session.
+* Used to submit new prompts (`POST /jobs`) or supply inputs when the agent is paused (`POST /jobs/<id>/respond`). `Enter` submits; `/stop` stops the selected active session.
 
 
 

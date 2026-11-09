@@ -122,7 +122,6 @@ class NexusPresentation(App):
                         yield PromptTextArea("", id="command-input")
                     yield Label(
                         f"[bold {highlight}]Enter[/] [{TEXT_COLOR}]Submit[/] · "
-                        f"[bold {highlight}]Ctrl+Esc[/] [{TEXT_COLOR}]Stop[/] · "
                         f"[{TEXT_COLOR}]↑/↓[/] [{TEXT_COLOR}]Prompt history[/] · "
                         f"[bold {highlight}]Ctrl+Del[/] "
                         f"[{TEXT_COLOR}]Delete selected session[/]",
@@ -228,6 +227,22 @@ class NexusPresentation(App):
                     if isinstance(call, dict) and call.get("id"):
                         tool_calls[str(call["id"])] = call
 
+        tool_group: list[Text] = []
+
+        def flush_tool_group() -> None:
+            if not tool_group:
+                return
+            grouped = Text()
+            for index, line in enumerate(tool_group):
+                if index:
+                    grouped.append("\n")
+                grouped.append_text(line)
+            self._write_log_message(
+                log, grouped, scroll_end=False,
+                style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
+            )
+            tool_group.clear()
+
         for item in history:
             role = str(item.get("role", "unknown"))
             content = item.get("content") or ""
@@ -279,11 +294,20 @@ class NexusPresentation(App):
                 try:
                     result_data = json.loads(raw_result)
                     failed = isinstance(result_data, dict) and (
-                        bool(result_data.get("error")) or
-                        str(result_data.get("status", "")).lower() in {"error", "failed"}
+                        result_data.get("isError") is True
+                        or result_data.get("is_error") is True
+                        or bool(result_data.get("error"))
+                        or str(result_data.get("status", "")).lower()
+                        in {"error", "failed", "timeout", "timed_out"}
+                        or (result_data.get("exit_code") is not None and result_data.get("exit_code") != 0)
+                        or (result_data.get("returncode") is not None and result_data.get("returncode") != 0)
+                        or result_data.get("success") is False
+                        or result_data.get("ok") is False
                     )
                 except Exception:
-                    pass
+                    failed = raw_result.strip().lower().startswith(
+                        ("error:", "error ", "failed:", "exception:", "traceback")
+                    ) or "timed out" in raw_result.lower()
                 error_count = result_data.get("error_count") if failed and isinstance(result_data, dict) else None
                 marker = (
                     f"✗ ERROR ({error_count})"
@@ -317,12 +341,15 @@ class NexusPresentation(App):
                     marker,
                     style=f"{ERROR_COLOR if failed else STATUS_COLOR} bold",
                 )
-                self._write_log_message(log, message, scroll_end=False, style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}")
+                tool_group.append(message)
                 continue
 
             # Ignore legacy synthetic notices; stored tool_usage entries render above.
             if role == "system" and str(content).startswith("Agent used "):
                 continue
+
+            if role in {"user", "assistant"} and (content or item.get("reasoning_content")):
+                flush_tool_group()
 
             reasoning = item.get("reasoning_content") if role == "assistant" else None
             if not content and not (isinstance(reasoning, str) and reasoning):
@@ -373,6 +400,7 @@ class NexusPresentation(App):
                 scroll_end=False,
                 style=f"on {panel_background}",
             )
+        flush_tool_group()
         for system_message in getattr(self, "_system_messages", {}).get(job.id, []):
             try:
                 self._render_system_message(
@@ -557,8 +585,16 @@ class NexusPresentation(App):
 
     def _update_slash_overlay(self, input_text: str) -> None:
         """Filter and display command suggestions for slash-prefixed input."""
+        commands = self._slash_commands
+        if input_text.strip().lower().startswith("/service "):
+            commands = [
+                ("/service install", "Install, enable, and start the user service"),
+                ("/service uninstall", "Stop, disable, and remove the user service"),
+                ("/service start", "Start the user service"),
+                ("/service restart", "Restart the user service"),
+            ]
         self._filtered_slash_commands = filter_slash_commands(
-            self._slash_commands, input_text
+            commands, input_text
         )
         if not self._filtered_slash_commands:
             self._hide_slash_overlay()

@@ -427,6 +427,16 @@ class NexusHandlersMixin:
         self._log_view_mode = "conversation"
         message = Text("Slash commands\n\n")
         for command, description in self._slash_commands:
+            if command == "/service":
+                message.append(f"- {command} — {description}\n")
+                for action, action_description in (
+                    ("install", "Install, enable, and start the user service"),
+                    ("uninstall", "Stop, disable, and remove the user service"),
+                    ("start", "Start the user service"),
+                    ("restart", "Restart the user service"),
+                ):
+                    message.append(f"  - /service {action} — {action_description}\n")
+                continue
             message.append(f"- {command} — {description}\n")
         self._write_system_message(message)
 

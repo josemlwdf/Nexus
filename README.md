@@ -28,9 +28,10 @@ TUI redesign interactions (`docs/TUI_REDESIGN.md`) now available:
 
 - CLI-style static metadata header and divider above the main log.
 - Slash commands are entered directly in the prompt (for example `/mcp` and `/help`).
-- Built-in slash commands: `/help`, `/mcp`, `/models`, `/refresh`, and `/service install`, `/service uninstall`, `/service start`, `/service restart`.
+- Built-in slash commands: `/help`, `/mcp`, `/models`, `/refresh`, `/stop`, and `/service`.
+- `/service` groups `/service install`, `/service uninstall`, `/service start`, and `/service restart`; type `/service` and a space to see its actions.
 - `/service` manages a per-user `systemd` unit on Linux. Install enables it at login and starts it immediately; these commands require a working `systemctl --user` manager.
-- Prompt keys: `Enter` submits; `Ctrl+Esc` stops the selected active session.
+- Prompt commands: `Enter` submits; `/stop` cancels the selected active session.
 - `Ctrl+Delete` opens a focused confirmation to delete the selected session; press `Enter` to confirm or `Esc` to cancel. Deletion uses `DELETE /jobs/<id>`.
 - Persistent in-app status hint line for navigation/actions.
 

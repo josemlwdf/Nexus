@@ -121,17 +121,23 @@ def test_prune_superseded_attempts_by_success_or_duplicate_arguments() -> None:
     )
 
 
-def test_prune_keeps_only_latest_failure_for_tool_across_arguments() -> None:
+def test_prune_retains_failures_until_success_and_resets_on_success() -> None:
     history = []
     history += _tool_attempt("a1", "read_files", {"path": "a"}, {"error": "one", "error_count": 1})
     history += _tool_attempt("b1", "search_text", {}, {"error": "other", "error_count": 1})
     history += _tool_attempt("a2", "read_files", {"path": "b"}, {"error": "two", "error_count": 2})
 
+    # Failures with different arguments are kept until a successful call occurs
     pruned = loop._prune_superseded_tool_attempts(history)
-
-    assert {item.get("tool_call_id") for item in pruned if item.get("role") == "tool"} == {"a2", "b1"}
+    assert {item.get("tool_call_id") for item in pruned if item.get("role") == "tool"} == {"a1", "a2", "b1"}
     assert loop._consecutive_tool_failures(history, "read_files") == 2
     assert loop._consecutive_tool_failures(history, "search_text") == 1
+
+    # Once a successful read_files call is performed, all older failures for read_files are pruned
+    history += _tool_attempt("a3", "read_files", {"path": "c"}, {"content": "ok"})
+    pruned_after_success = loop._prune_superseded_tool_attempts(history)
+    assert {item.get("tool_call_id") for item in pruned_after_success if item.get("role") == "tool"} == {"b1", "a3"}
+    assert loop._consecutive_tool_failures(history, "read_files") == 0
 
 
 def test_success_resets_consecutive_tool_failure_count() -> None:
@@ -141,6 +147,136 @@ def test_success_resets_consecutive_tool_failure_count() -> None:
     assert loop._consecutive_tool_failures(history, "read_files") == 0
     pruned = loop._prune_superseded_tool_attempts(history)
     assert {item.get("tool_call_id") for item in pruned if item.get("role") == "tool"} == {"a2"}
+
+
+def test_prune_duplicate_tool_calls_keeps_latest_result() -> None:
+    history = []
+    history += _tool_attempt("old-read", "read_files", {"path": "config.py"}, {"content": "v1"})
+    history += _tool_attempt("other", "search_text", {"query": "foo"}, {"content": "matches"})
+    history += _tool_attempt("new-read", "read_files", {"path": "config.py"}, {"content": "v2"})
+
+    pruned = loop._prune_duplicate_tool_calls(history)
+    retained_ids = {item.get("tool_call_id") for item in pruned if item.get("role") == "tool"}
+    assert retained_ids == {"other", "new-read"}
+
+
+def test_prune_unwraps_invoke_tool_and_cleans_failures_after_successful_commit() -> None:
+    """Old failed calls for git_manage and invoke_tool wrapper errors are removed on commit success."""
+    messages = [
+        {"role": "user", "content": "commit my changes"},
+        # 1. Incorrect invoke_tool arguments (wrapper failure)
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "invoke_tool", "arguments": '{"bad_key": "val"}'},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"error": "missing tool_name"})},
+        # 2. Invalid Git staging arguments (git_manage MCP error via isError: true)
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c2",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "git_manage", "arguments": {"action": "add", "args": ["--invalid-flag"]}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"isError": True, "content": [{"type": "text", "text": "Error: invalid flag"}]})},
+        # 3. Repeated staging timeout (exit_code 124)
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c3",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "git_manage", "arguments": {"action": "add", "args": ["all"]}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c3", "content": json.dumps({"exit_code": 124, "stderr": "timed out"})},
+        # 4. Unsuccessful terminal command (terminal_exec exit_code 1)
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c4",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "terminal_exec", "arguments": {"command": "pytest"}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c4", "content": json.dumps({"exit_code": 1, "stderr": "tests failed"})},
+        # 5. Invalid commit message (git_manage isError: true)
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c5",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "git_manage", "arguments": {"action": "commit", "args": ["-m", "commit changes"]}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c5", "content": json.dumps({"isError": True, "content": [{"type": "text", "text": "Error: message cannot contain commit"}]})},
+        # 6. Successful commit
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c6",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "git_manage", "arguments": {"action": "commit", "args": ["-m", "implement feature"]}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c6", "content": json.dumps({"exit_code": 0, "commit": "abc1234"})},
+        # 7. Git status check
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c7",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "git_manage", "arguments": {"action": "status"}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c7", "content": json.dumps({"status": "clean"})},
+        # 8. Duplicate Git status check
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c8",
+                "type": "function",
+                "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "git_manage", "arguments": {"action": "status"}}),
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c8", "content": json.dumps({"status": "clean"})},
+    ]
+
+    pruned = loop._prune_superseded_tool_attempts(messages)
+    pruned = loop._prune_duplicate_tool_calls(pruned)
+
+    retained_tool_ids = {item.get("tool_call_id") for item in pruned if item.get("role") == "tool"}
+    # c1 (invoke_tool error), c2 (staging args), c3 (staging timeout), c5 (commit msg) are pruned because git commit / invoke_tool succeeded.
+    # c4 (terminal_exec error) is KEPT because terminal_exec hasn't succeeded.
+    # c6 (successful commit) is KEPT.
+    # c7 is pruned because c8 is a duplicate call with identical parameters.
+    # c8 is KEPT (latest status).
+    assert retained_tool_ids == {"c4", "c6", "c8"}
 
 
 def test_agent_loop_persists_consecutive_failure_count_in_tool_results(monkeypatch) -> None:
