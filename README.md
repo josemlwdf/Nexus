@@ -28,9 +28,8 @@ TUI redesign interactions (`docs/TUI_REDESIGN.md`) now available:
 
 - CLI-style static metadata header and divider above the main log.
 - Slash commands are entered directly in the prompt (for example `/mcp` and `/help`).
-- Built-in slash commands: `/help`, `/mcp`, `/models`, `/refresh`, `/start`, `/restart`.
-- `/start` tries to launch the backend with the workspace's `service.py`, even when the TUI was started from another directory.
-- `/restart` restarts the local backend listening at the configured API URL.
+- Built-in slash commands: `/help`, `/mcp`, `/models`, `/refresh`, and `/service install`, `/service uninstall`, `/service start`, `/service restart`.
+- `/service` manages a per-user `systemd` unit on Linux. Install enables it at login and starts it immediately; these commands require a working `systemctl --user` manager.
 - Prompt keys: `Enter` submits; `Ctrl+Esc` stops the selected active session.
 - `Ctrl+Delete` opens a focused confirmation to delete the selected session; press `Enter` to confirm or `Esc` to cancel. Deletion uses `DELETE /jobs/<id>`.
 - Persistent in-app status hint line for navigation/actions.

@@ -37,3 +37,4 @@ logs/
 *.sqlite
 *.sqlite3
 *.sqlitedb
+.handy-coder/

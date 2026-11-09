@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import platform
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
-import psutil
 from rich.markup import escape
 from textual import on
 from textual.binding import Binding
@@ -67,7 +67,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
 
     BINDINGS = [
         ("ctrl+c", "quit", "Quit"),
-        Binding("ctrl+escape", "stop_selected_job", "Stop", priority=True),
         ("r", "refresh", "Refresh"),
         ("ctrl+delete", "delete_selected_job", "Delete session"),
         ("escape", "escape", "Back"),
@@ -116,8 +115,8 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             ("/clear", "Clear TUI and start a new conversation"),
             ("/new", "Alias for /clear"),
             ("/copy", "Choose a message from this session to copy"),
-            ("/start", "Try launching the backend service"),
-            ("/restart", "Restart the local backend service"),
+            ("/stop", "Cancel the selected active session"),
+            ("/service", "Manage the user service: install, uninstall, start, restart"),
             ("/help", "Show command help"),
         ]
         self._filtered_slash_commands: list[tuple[str, str]] = []
@@ -127,7 +126,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._prompt_history_index: int | None = None
         self._prompt_history_draft = ""
         self._history_navigation_update = False
-        self._backend_process: subprocess.Popen[bytes] | None = None
 
     def _safe_query_one(self, selector: str, widget_type: type[Any] | None = None):
         """Return a queried widget when the UI has been mounted, else None."""
@@ -144,60 +142,61 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def _service_path() -> Path:
         return Path(__file__).resolve().parents[2] / "service.py"
 
-    def _launch_backend(self) -> tuple[subprocess.Popen[bytes] | None, str | None]:
-        service_path = self._service_path()
-        if not service_path.is_file():
-            return None, f"Could not find backend entry point: {service_path}"
+    @staticmethod
+    def _systemd_unit_path() -> Path:
+        return Path.home() / ".config" / "systemd" / "user" / "nexus.service"
+
+    def _run_systemctl(self, *args: str) -> None:
+        if platform.system() != "Linux":
+            raise RuntimeError("Backend service commands require Linux with systemd.")
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            raise RuntimeError("systemctl was not found; a systemd user manager is required.")
         try:
-            process = subprocess.Popen(
-                [sys.executable, str(service_path)], cwd=service_path.parent,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.STDOUT, start_new_session=True,
+            result = subprocess.run(
+                [systemctl, "--user", *args], capture_output=True, text=True, check=False
             )
         except OSError as exc:
-            return None, f"Could not launch backend: {exc}"
-        self._backend_process = process
-        return process, None
+            raise RuntimeError(f"Could not run systemctl: {exc}") from exc
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip()
+            raise RuntimeError(detail or f"systemctl exited with status {result.returncode}")
 
-    def _stop_backend(self) -> str:
-        """Stop the Nexus service listening on the configured local API port."""
-        parsed = urlparse(self.api_base_url)
-        if (parsed.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}:
-            raise RuntimeError("/restart only supports a backend on this machine")
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        pids: set[int] = set()
-        try:
-            pids = {
-                conn.pid for conn in psutil.net_connections(kind="inet")
-                if conn.status == psutil.CONN_LISTEN and conn.laddr.port == port and conn.pid
-            }
-        except psutil.AccessDenied:
-            if self._backend_process and self._backend_process.poll() is None:
-                pids.add(self._backend_process.pid)
-            else:
-                raise RuntimeError("Cannot identify the backend process; permission denied")
-        if not pids and self._backend_process and self._backend_process.poll() is None:
-            pids.add(self._backend_process.pid)
-        if not pids:
-            return "none (backend was not running)"
-        processes = []
-        for pid in pids:
-            try:
-                proc = psutil.Process(pid)
-                if "service.py" in " ".join(proc.cmdline()) or pid == getattr(self._backend_process, "pid", None):
-                    processes.append(proc)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        if not processes:
-            raise RuntimeError(f"Port {port} is owned by another service")
-        for proc in processes:
-            proc.terminate()
-        _, alive = psutil.wait_procs(processes, timeout=5)
-        for proc in alive:
-            proc.kill()
-        if self._backend_process and self._backend_process.poll() is not None:
-            self._backend_process = None
-        return ", ".join(str(proc.pid) for proc in processes)
+    def _manage_service(self, action: str) -> str:
+        """Perform a user-level systemd service operation."""
+        # Validate the manager before any unit file or directory is changed.
+        self._run_systemctl("show-environment")
+        unit = self._systemd_unit_path()
+        if action == "install":
+            service_path = self._service_path().resolve()
+            if not service_path.is_file():
+                raise RuntimeError(f"Could not find backend entry point: {service_path}")
+            python = Path(sys.executable).resolve()
+            quote = lambda value: '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+            contents = (
+                "[Unit]\nDescription=Nexus Agent Backend\nAfter=default.target\n\n"
+                "[Service]\nType=simple\n"
+                f"WorkingDirectory={quote(service_path.parent)}\n"
+                f"ExecStart={quote(python)} {quote(service_path)}\n"
+                "Restart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+            )
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.write_text(contents, encoding="utf-8")
+            self._run_systemctl("daemon-reload")
+            self._run_systemctl("enable", "--now", "nexus.service")
+            return f"Installed and started {unit}."
+        if action == "uninstall":
+            self._run_systemctl("disable", "--now", "nexus.service")
+            unit.unlink(missing_ok=True)
+            self._run_systemctl("daemon-reload")
+            return "Stopped, disabled, and removed the Nexus user service."
+        if action == "start":
+            self._run_systemctl("start", "nexus.service")
+            return "Started the Nexus user service."
+        if action == "restart":
+            self._run_systemctl("restart", "nexus.service")
+            return "Restarted the Nexus user service."
+        raise RuntimeError(f"Unknown service action: {action}")
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -530,6 +529,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         log = self.query_one("#log-output", RichLog)
 
         try:
+            if text == "/stop":
+                await self._stop_active_job()
+                return
             if text == "/models":
                 await self._show_available_models()
                 return
@@ -539,37 +541,19 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             if text == "/copy":
                 self._open_copy_message_panel()
                 return
-            if text == "/start":
-                process, error = self._launch_backend()
-                if error:
-                    log.write(f"[{ERROR_COLOR}]{error}[/{ERROR_COLOR}]", scroll_end=False)
-                    return
-                log.write(
-                    f"[{STATUS_COLOR}]Tried to launch backend from[/{STATUS_COLOR}] "
-                    f"{self._service_path()} (PID {process.pid}).",
-                    scroll_end=False,
-                )
-                return
-            if text == "/restart":
+            if text.startswith("/service"):
                 try:
-                    stopped = await asyncio.to_thread(self._stop_backend)
-                    await asyncio.sleep(0.5)
-                    process, error = self._launch_backend()
-                except (OSError, psutil.Error, RuntimeError) as exc:
+                    parts = text.split()
+                    if len(parts) != 2 or parts[1] not in {"install", "uninstall", "start", "restart"}:
+                        raise RuntimeError("Usage: /service install|uninstall|start|restart")
+                    message = await asyncio.to_thread(self._manage_service, parts[1])
+                except (OSError, RuntimeError) as exc:
                     log.write(
-                        f"[{ERROR_COLOR}]Could not restart backend:[/{ERROR_COLOR}] {exc}",
+                        f"[{ERROR_COLOR}]Service command failed:[/{ERROR_COLOR}] {exc}",
                         scroll_end=False,
                     )
                     return
-                if error:
-                    log.write(f"[{ERROR_COLOR}]{error}[/{ERROR_COLOR}]", scroll_end=False)
-                    return
-                log.write(
-                    f"[{STATUS_COLOR}]Restarted backend (stopped {stopped}; "
-                    f"started PID {process.pid}).[/{STATUS_COLOR}]",
-                    scroll_end=False,
-                )
-                asyncio.create_task(self._check_health())
+                log.write(f"[{STATUS_COLOR}]{message}[/{STATUS_COLOR}]", scroll_end=False)
                 return
             if text == "/refresh":
                 await self._refresh_known_jobs()
