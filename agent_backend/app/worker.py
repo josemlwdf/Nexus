@@ -1,0 +1,601 @@
+"""Background worker manager for asynchronous job execution."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import logging
+import os
+import sys
+import multiprocessing
+import time
+from pathlib import Path
+from copy import deepcopy
+from typing import Any
+
+from .agent.mcp_client import MCPClientManager
+from .database import (
+    consume_steering_messages,
+    finalize_job_or_continue,
+    get_job,
+    record_model_request,
+    update_model_request_usage,
+    update_job,
+    update_job_scratchpad,
+    update_task_context,
+    append_subagent_summary,
+    create_subagent_job,
+    list_subagent_jobs,
+    mark_interrupted_subagents_failed,
+)
+from .llm import update_configured_model
+from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
+
+BACKEND_LOG = logging.getLogger("nexus.backend")
+MODEL_LOG = logging.getLogger("nexus.models")
+
+
+def _subagent_process_entry(target: Any, kwargs: dict[str, Any]) -> None:
+    """Apply the requested working directory before invoking a child target."""
+    os.chdir(kwargs["working_path"])
+    target(**kwargs)
+
+
+def configure_logging(config_path: str | None) -> None:
+    """Write backend and model failures beside the active configuration."""
+    directory = Path(config_path).resolve().parent / "logs" if config_path else Path.cwd() / "logs"
+    directory.mkdir(parents=True, exist_ok=True)
+    for logger, filename in ((BACKEND_LOG, "backend.log"), (MODEL_LOG, "models.log")):
+        if not any(getattr(handler, "baseFilename", None) == str((directory / filename).resolve()) for handler in logger.handlers):
+            handler = logging.FileHandler(directory / filename, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            logger.addHandler(handler)
+        logger.setLevel(logging.ERROR)
+
+
+class JobWorkerManager:
+    """Owns worker threads and a shared in-memory queue of job IDs."""
+
+    def __init__(
+        self,
+        *,
+        db_path: str,
+        mcp_client: MCPClientManager,
+        worker_count: int = 2,
+        llm_model: str = "gpt-4o-mini",
+        llm_provider: str = "openai",
+        llm_providers: list[dict[str, Any]] | None = None,
+        selected_model: str | None = None,
+        config_path: str | None = None,
+        context_budget_tokens: int = 20000,
+        subagent_process_target: Any = None,
+    ) -> None:
+        """Init function."""
+        self.db_path = db_path
+        self.mcp_client = mcp_client
+        self.worker_count = max(1, worker_count)
+        self.llm_model = llm_model
+        self.llm_provider = llm_provider
+        self.llm_providers = llm_providers or [{"provider": llm_provider, "model": llm_model}]
+        self.selected_model = selected_model
+        self.config_path = config_path
+        self.context_budget_tokens = context_budget_tokens
+        self.subagent_process_target = subagent_process_target
+        configure_logging(config_path)
+        self._responsive: set[str] = set()
+        self._progress_queues: dict[str, list[queue.Queue[dict[str, Any]]]] = {}
+        self._progress_lock = threading.Lock()
+
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._threads: list[threading.Thread] = []
+        self._stop_event = threading.Event()
+
+        self._scheduled: set[str] = set()
+        self._scheduled_lock = threading.Lock()
+        self._model_lock = threading.Lock()
+        self._probe_start_lock = threading.Lock()
+        self._probe_thread: threading.Thread | None = None
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._subagents: dict[str, dict[str, tuple[Any, Any]]] = {}
+        self._subagents_lock = threading.Lock()
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Request cancellation for a running job or cancel a queued job."""
+        job = get_job(self.db_path, job_id)
+        if not job:
+            return False
+        event = self._cancel_events.get(job_id)
+        if event is not None:
+            event.set()
+            self._cancel_subagents(job_id)
+            return True
+        if job["status"] == "queued":
+            update_job(self.db_path, job_id, status="cancelled", history=job["history"],
+                       output="Stopped by user.", error=None)
+            return True
+        if job["status"] != "running":
+            return True
+        return False
+
+    def start(self) -> None:
+        """Start worker threads for jobs submitted during this session."""
+        if self._threads:
+            return
+
+        self._stop_event.clear()
+
+        # A child process cannot survive a backend restart. Persist and deliver
+        # those failures before workers begin accepting queued jobs.
+        interrupted = mark_interrupted_subagents_failed(self.db_path)
+        parents_to_resume: set[str] = set()
+        for child in interrupted:
+            parent_id = child.get("parent_job_id")
+            if parent_id and append_subagent_summary(
+                self.db_path, parent_id, child["id"], child["error"]
+            ):
+                parent = get_job(self.db_path, parent_id)
+                if parent:
+                    update_job(
+                        self.db_path,
+                        parent_id,
+                        status="queued",
+                        history=parent["history"],
+                        output="Subagent interrupted by backend restart.",
+                        error=None,
+                    )
+                parents_to_resume.add(parent_id)
+        for parent_id in parents_to_resume:
+            self.enqueue(parent_id)
+
+        for index in range(self.worker_count):
+            thread = threading.Thread(
+                target=self._worker_loop,
+                name=f"job-worker-{index + 1}",
+                daemon=True,
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def ensure_model_probe_started(self) -> None:
+        """Start provider health checks only when the model picker is used."""
+        with self._probe_start_lock:
+            if self._probe_thread and self._probe_thread.is_alive():
+                return
+            if self._stop_event.is_set():
+                return
+            self._probe_thread = threading.Thread(target=self._probe_loop, name="model-probe", daemon=True)
+            self._probe_thread.start()
+
+    def stop(self) -> None:
+        """Stop worker threads cleanly."""
+        self._stop_event.set()
+        with self._subagents_lock:
+            parent_ids = list(self._subagents)
+        for parent_id in parent_ids:
+            self._cancel_subagents(parent_id)
+
+        for _ in self._threads:
+            self._queue.put("__STOP__")
+
+        for thread in self._threads:
+            thread.join(timeout=1)
+
+        self._threads.clear()
+        if self._probe_thread:
+            self._probe_thread.join(timeout=1)
+            self._probe_thread = None
+
+    def enqueue(self, job_id: str) -> None:
+        """Queue a job for asynchronous execution once."""
+        with self._scheduled_lock:
+            if job_id in self._scheduled:
+                return
+            self._scheduled.add(job_id)
+        self._queue.put(job_id)
+
+    def subscribe_progress(self, job_id: str) -> queue.Queue[dict[str, Any]]:
+        channel: queue.Queue[dict[str, Any]] = queue.Queue()
+        with self._progress_lock:
+            self._progress_queues.setdefault(job_id, []).append(channel)
+        return channel
+
+    def unsubscribe_progress(self, job_id: str, channel: queue.Queue[dict[str, Any]]) -> None:
+        with self._progress_lock:
+            channels = self._progress_queues.get(job_id, [])
+            if channel in channels:
+                channels.remove(channel)
+            if not channels:
+                self._progress_queues.pop(job_id, None)
+
+    def publish_progress(self, job_id: str, event: dict[str, Any]) -> None:
+        with self._progress_lock:
+            channels = list(self._progress_queues.get(job_id, []))
+        for channel in channels:
+            channel.put(event)
+
+    def set_model_id(self, model_id: str, *, expected_current: str | None = None) -> bool:
+        """Update the configured entry used for future jobs."""
+        with self._model_lock:
+            if expected_current is not None and self.selected_model != expected_current:
+                return False
+            selected = next((item for item in self.llm_providers if item.get("id") == model_id), None)
+            if selected is None:
+                raise ValueError("unknown model ID")
+            if self.config_path:
+                update_configured_model(config_path=self.config_path, model_id=model_id)
+            self.selected_model = model_id
+            self.llm_model = selected["model"]
+            self.llm_provider = selected["provider"]
+            return True
+
+    def get_model(self) -> str:
+        """Read the active model while holding the configuration lock."""
+        with self._model_lock:
+            return self.llm_model
+
+    def get_configured_models(self) -> tuple[list[dict[str, Any]], str | None]:
+        """Read configured model choices and selected ID consistently.
+
+        Availability probes are asynchronous and can be slow or transiently fail;
+        they should not hide models that are present in the user's configuration.
+        """
+        with self._model_lock:
+            models = []
+            for entry in self.llm_providers:
+                item = {
+                    "id": entry["id"],
+                    "provider": entry["provider"],
+                    "model": entry["model"],
+                    "label": f"{entry['provider']} / {entry['model']}",
+                    "available": entry["id"] in self._responsive,
+                }
+                if "context_window_tokens" in entry:
+                    item["context_window_tokens"] = entry["context_window_tokens"]
+                models.append(item)
+            return models, self.selected_model
+
+    def is_model_responsive(self, model_id: str) -> bool:
+        with self._model_lock:
+            return model_id in self._responsive
+
+    def _probe_model(self, entry: dict[str, Any]) -> bool:
+        try:
+            from litellm import completion
+            kwargs: dict[str, Any] = {"model": f"{entry['provider']}/{entry['model']}",
+                "messages": [{"role": "user", "content": "Answer Literally with `OK`"}], "timeout": 10}
+            if entry.get("api_key") or entry.get("api_key_env"):
+                kwargs["api_key"] = entry.get("api_key") or os.getenv(entry["api_key_env"])
+            if entry.get("base_url"):
+                kwargs["api_base"] = entry["base_url"]
+            with suppress_provider_output():
+                completion(**kwargs)
+            return True
+        except Exception as exc:
+            key = entry.get("api_key") or (os.getenv(entry["api_key_env"]) if entry.get("api_key_env") else None)
+            secrets = (key,) if key else ()
+            MODEL_LOG.error("model=%s provider=%s probe failed: %s: %s; request={%s}; exception_chain=%s",
+                entry.get("id"), entry.get("provider"), type(exc).__name__, sanitize_provider_error(exc, secrets),
+                provider_request_context(entry, 10, secrets), provider_exception_chain(exc, secrets))
+            return False
+
+    def _probe_loop(self) -> None:
+        """Probe every configured model and retry according to current availability."""
+        while not self._stop_event.is_set():
+            with self._model_lock:
+                entries = deepcopy(self.llm_providers)
+            for entry in entries:
+                if self._stop_event.is_set():
+                    return
+                okay = self._probe_model(entry)
+                with self._model_lock:
+                    if okay:
+                        self._responsive.add(entry["id"])
+                    else:
+                        self._responsive.discard(entry["id"])
+            delay = 3600 if self._responsive else 180
+            self._stop_event.wait(delay)
+
+    def _worker_loop(self) -> None:
+        """Worker loop function."""
+        while not self._stop_event.is_set():
+            job_id = self._queue.get()
+            try:
+                if job_id == "__STOP__":
+                    return
+                try:
+                    self._run_job(job_id)
+                except Exception:
+                    BACKEND_LOG.exception(
+                        "worker failed job_id=%s exception=%s",
+                        job_id,
+                        type(sys.exc_info()[1]).__name__,
+                    )
+                    job = get_job(self.db_path, job_id)
+                    if job and job.get("status") == "running":
+                        try:
+                            update_job(self.db_path, job_id, status="failed", history=job["history"], output=None, error="backend_worker_error")
+                        except Exception:
+                            BACKEND_LOG.error("failed to record worker error job_id=%s", job_id)
+            finally:
+                self._cancel_events.pop(job_id, None)
+                with self._scheduled_lock:
+                    self._scheduled.discard(job_id)
+                if job_id != "__STOP__":
+                    try:
+                        job = get_job(self.db_path, job_id)
+                        if job and job["status"] == "queued":
+                            self.enqueue(job_id)
+                    except Exception:
+                        BACKEND_LOG.exception(
+                            "failed to reschedule queued job_id=%s", job_id
+                        )
+                self._queue.task_done()
+
+    def _run_job(self, job_id: str) -> None:
+        """Run job function."""
+        # LiteLLM is large and is only needed when a job actually runs.
+        from .agent.loop import run_agent_loop
+
+        cancel_event = threading.Event()
+        self._cancel_events[job_id] = cancel_event
+        job = get_job(self.db_path, job_id)
+        if not job or job["status"] != "queued":
+            return
+
+        update_job(
+            self.db_path,
+            job_id,
+            status="running",
+            history=job["history"],
+            output="Job started.",
+            error=None,
+        )
+
+        with self._model_lock:
+            model = self.llm_model
+            provider = self.llm_provider
+            providers = deepcopy(self.llm_providers)
+            selected_model = self.selected_model
+        providers.sort(key=lambda item: item.get("id") != selected_model)
+
+        history = job["history"]
+        scratchpad = job.get("scratchpad") or ""
+        task_context = job.get("task_context") or {}
+        context_checkpoint = job.get("context_checkpoint", 0)
+
+        def persist_context(value: dict[str, Any], checkpoint: int) -> None:
+            nonlocal task_context, context_checkpoint
+            update_task_context(self.db_path, job_id, value, checkpoint)
+            task_context, context_checkpoint = value, checkpoint
+
+        def persist_scratchpad(content: str) -> None:
+            nonlocal scratchpad
+            update_job_scratchpad(self.db_path, job_id, content)
+            scratchpad = content
+
+        coordinator_categories: list[str] = []
+        if job.get("parent_job_id") is None:
+            try:
+                coordinator_categories = self.mcp_client.capability_categories()
+            except Exception:
+                BACKEND_LOG.exception("failed to read Handy Coder categories job_id=%s", job_id)
+
+        def spawn_subagent(arguments: dict[str, Any]) -> dict[str, Any]:
+            """Persist and start a dedicated child process for a delegated goal."""
+            from .agent.subagent_runtime import run_subagent_process
+
+            categories = arguments["categories"]
+            if not set(categories).issubset(coordinator_categories):
+                raise ValueError("selected_category_is_not_available_from_get_capabilities")
+            working_path = str(Path(arguments["working_path"]).resolve())
+            if not Path(working_path).is_dir():
+                raise ValueError("working_path_must_be_existing_directory")
+            child = create_subagent_job(
+                self.db_path,
+                parent_job_id=job_id,
+                goal=arguments["goal"],
+                selected_categories=categories,
+                working_path=working_path,
+                thinking_level=arguments["thinking_level"],
+            )
+            parent_mcp_servers = {
+                item["name"]: {
+                    "command": item["command"],
+                    "args": item.get("args", []),
+                    "tools": item.get("tools", []),
+                }
+                for item in self.mcp_client.list_server_configs()
+            }
+            context = multiprocessing.get_context("spawn")
+            receiver, sender = context.Pipe(duplex=False)
+            child_kwargs = {
+                    "result_pipe": sender,
+                    "db_path": self.db_path,
+                    "child_job_id": child["id"],
+                    "working_path": working_path,
+                    "selected_categories": categories,
+                    "mcp_servers": parent_mcp_servers,
+                    "model": model,
+                    "provider": provider,
+                    "llm_providers": providers,
+                    "context_budget_tokens": self.context_budget_tokens,
+                }
+            process = context.Process(
+                target=_subagent_process_entry,
+                args=(self.subagent_process_target or run_subagent_process, child_kwargs),
+                name=f"subagent-{child['id'][:8]}",
+                daemon=True,
+            )
+            try:
+                process.start()
+            except Exception as exc:
+                receiver.close()
+                sender.close()
+                update_job(self.db_path, child["id"], status="failed", error="subagent_process_start_failed")
+                append_subagent_summary(self.db_path, job_id, child["id"], str(exc))
+                raise
+            sender.close()
+            with self._subagents_lock:
+                self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver)
+            return {"child_job_id": child["id"], "status": "running"}
+
+        def collect_finished_subagents(*, wait_for_one: bool) -> bool:
+            """Append completed child results; optionally wait for one result."""
+            while True:
+                with self._subagents_lock:
+                    children = list(self._subagents.get(job_id, {}).items())
+                finished: list[tuple[str, Any, Any]] = []
+                for child_id, (process, receiver) in children:
+                    if not process.is_alive():
+                        process.join(timeout=0.1)
+                        finished.append((child_id, process, receiver))
+                if finished:
+                    for child_id, process, receiver in finished:
+                        child = get_job(self.db_path, child_id)
+                        if receiver.poll():
+                            try:
+                                receiver.recv()
+                            except (EOFError, OSError):
+                                pass
+                        receiver.close()
+                        with self._subagents_lock:
+                            self._subagents.get(job_id, {}).pop(child_id, None)
+                        if child and child.get("status") in {"queued", "running"}:
+                            update_job(
+                                self.db_path,
+                                child_id,
+                                status="failed",
+                                error=f"subagent_process_exit_{process.exitcode}",
+                            )
+                            child = get_job(self.db_path, child_id)
+                        if child:
+                            summary = child.get("output") or child.get("error") or f"Child exited with code {process.exitcode}."
+                            append_subagent_summary(self.db_path, job_id, child_id, summary)
+                    with self._subagents_lock:
+                        if not self._subagents.get(job_id):
+                            self._subagents.pop(job_id, None)
+                    return True
+                with self._subagents_lock:
+                    has_children = bool(self._subagents.get(job_id))
+                if not wait_for_one or not has_children or cancel_event.is_set():
+                    return False
+                time.sleep(0.05)
+
+        def cancel_subagents_if_requested() -> None:
+            if cancel_event.is_set():
+                self._cancel_subagents(job_id)
+
+        while True:
+            result: dict[str, Any] = run_agent_loop(
+                prompt=job["prompt"],
+                history=history,
+                model=model,
+                provider=provider,
+                llm_providers=providers,
+                mcp_tools=self.mcp_client.list_tools(),
+                mcp_tool_schemas=self.mcp_client.tool_schemas(),
+                tool_executor=self.mcp_client.call_tool,
+                scratchpad=scratchpad,
+                task_context=task_context,
+                context_checkpoint=context_checkpoint,
+                thinking_level=job.get("thinking_level"),
+                context_budget_tokens=self.context_budget_tokens,
+                context_updater=persist_context,
+                cancellation_checker=cancel_event.is_set,
+                scratchpad_updater=persist_scratchpad,
+                steering_message_consumer=lambda current_history: consume_steering_messages(
+                    self.db_path, job_id, current_history
+                ),
+                model_request_recorder=lambda request: record_model_request(
+                    self.db_path, job_id, request["model"], {"thinking_level": "default", **request},
+                    input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
+                ),
+                model_usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(
+                    self.db_path, request_id, input_tokens=input_tokens, output_tokens=output_tokens
+                ),
+                history_updater=lambda current: update_job(
+                    self.db_path, job_id, status="running", history=current, error=None
+                ),
+                progress_publisher=lambda event: self.publish_progress(job_id, event),
+                is_parent_agent=job.get("parent_job_id") is None,
+                spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
+                handy_coder_categories=coordinator_categories if job.get("parent_job_id") is None else None,
+            )
+
+            # A coordinator cannot finish before its children. Every child
+            # completion is written to parent history, then the main loop runs
+            # again to inspect and validate that result while other children
+            # may still be active.
+            cancel_subagents_if_requested()
+            if collect_finished_subagents(wait_for_one=False):
+                refreshed = get_job(self.db_path, job_id)
+                if refreshed:
+                    history = refreshed["history"]
+                if not cancel_event.is_set():
+                    continue
+            if job.get("parent_job_id") is None and self._has_subagents(job_id):
+                if not collect_finished_subagents(wait_for_one=True):
+                    continue
+                refreshed = get_job(self.db_path, job_id)
+                if refreshed:
+                    history = refreshed["history"]
+                continue
+
+            successful_id = (
+                result.get("selected_model")
+                if result.get("status") == "completed" and result.get("selected_model_fallback")
+                else None
+            )
+            if successful_id and successful_id != selected_model:
+                self.set_model_id(successful_id, expected_current=selected_model)
+
+            status = result.get("status", "failed")
+            if cancel_event.is_set():
+                status = "cancelled"
+                result["output"] = "Stopped by user."
+            if status not in {"awaiting_input", "completed", "failed", "cancelled"}:
+                status = "failed"
+
+            should_continue, history = finalize_job_or_continue(
+                self.db_path,
+                job_id,
+                status=status,
+                history=result.get("history", history),
+                output=result.get("output"),
+                error=result.get("error"),
+                pending_question=result.get("pending_question"),
+                pending_tool_call_id=result.get("pending_tool_call_id"),
+            )
+            if should_continue:
+                continue
+
+            with self._model_lock:
+                result_model = result.get("selected_model")
+                if status == "completed" and result_model:
+                    self._responsive.add(result_model)
+                elif status == "failed":
+                    for entry in providers:
+                        model_id = entry.get("id")
+                        if model_id:
+                            self._responsive.discard(model_id)
+            return
+
+    def _has_subagents(self, parent_job_id: str) -> bool:
+        with self._subagents_lock:
+            return bool(self._subagents.get(parent_job_id))
+
+    def _cancel_subagents(self, parent_job_id: str) -> None:
+        """Terminate active child processes belonging to one parent job."""
+        with self._subagents_lock:
+            children = list(self._subagents.pop(parent_job_id, {}).items())
+        for child_id, (process, receiver) in children:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=2)
+                if process.is_alive() and hasattr(process, "kill"):
+                    process.kill()
+                    process.join(timeout=1)
+            receiver.close()
+            child = get_job(self.db_path, child_id)
+            if child and child.get("status") in {"queued", "running"}:
+                update_job(self.db_path, child_id, status="cancelled", output="Stopped by parent.", error=None)

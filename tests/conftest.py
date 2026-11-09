@@ -1,0 +1,73 @@
+"""Module documentation."""
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from agent_backend.app import create_app
+import agent_backend.app.agent.loop as loop
+
+
+@pytest.fixture
+def app_client(tmp_path, monkeypatch) -> None:
+    """App client function."""
+    monkeypatch.setattr(
+        loop,
+        "completion",
+        lambda **_kwargs: {"choices": [{"message": {"content": ""}}]},
+    )
+    db_path = tmp_path / "test.db"
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "app": {"db_path": str(db_path), "worker_threads": 1},
+                "llm": [
+                    {"id": "test-model", "provider": "openai", "model": "gpt-4o-mini"},
+                    {"id": "test-alt", "provider": "anthropic", "model": "claude-test"},
+                ],
+                "selected_model": "test-model",
+                "mcp": [],
+                "extras": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
+    monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
+
+    app = create_app()
+    app.config["TESTING"] = True
+
+    with app.test_client() as client:
+        yield app, client
+
+    app.extensions["agent_backend"]["worker_manager"].stop()
+
+
+@pytest.fixture
+def wait_for_status():
+    """Wait for status function."""
+
+    def _wait_for_status(
+        client, job_id, terminal_statuses, timeout_seconds: float = 3.0
+    ):
+        """Wait for status function."""
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            response = client.get(f"/jobs/{job_id}")
+            if response.status_code == 200:
+                payload = response.get_json()
+                if payload["status"] in terminal_statuses:
+                    return payload
+            time.sleep(0.05)
+        raise AssertionError(f"Job {job_id} did not reach {terminal_statuses} in time")
+
+    return _wait_for_status

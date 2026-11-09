@@ -1,0 +1,440 @@
+/* ==========================================================================
+   COLOR PALETTE
+   All colors used across the TUI must be defined in this palette.
+   No raw hex/rgb/color literals should appear outside this palette.
+   ========================================================================== */
+
+/* Dark Neutrals / Backgrounds */
+$palette-bg-base:          #0F121C;
+$palette-bg-sidebar:       #151515;
+$palette-bg-card:          #303030;
+$palette-bg-surface:       #1A1A1A;
+$palette-bg-topbar:        #242424;
+$palette-bg-input:         #292929;
+$palette-bg-highlight:     #292929;
+$palette-bg-message-user:  #181818;
+$palette-bg-message-system:#202020;
+
+/* Borders / Dividers */
+$palette-border-subtle:    #252525;
+$palette-border-structural:#343434;
+$palette-border-divider:   #444444;
+$palette-border-strong:    #555555;
+
+/* Text / Foregrounds */
+$palette-text-bright:      #F4F4F4;
+$palette-text-primary:     #F0F0F0;
+$palette-text-heading:     #EEEEEE;
+$palette-text-dim:         #5A6772;
+$palette-text-muted:       #5A6772;
+
+/* Accent / Functional */
+$palette-accent:           #95EC00;
+$palette-gold:             #D4AF37;
+$palette-status:           #7F64AF;
+$palette-warning:          #FF4F58;
+$palette-error:            #FF4F58;
+
+/* ==========================================================================
+   SEMANTIC COLOR VARIABLES
+   Gather values exclusively from the color palette above.
+   ========================================================================== */
+
+/* Built-in Textual overrides and shared tokens */
+$highlight:                $palette-accent;
+$accent:                   $palette-accent;
+$primary:                  $palette-accent;
+$boost:                    $palette-bg-highlight;
+$surface:                  $palette-bg-surface;
+$text-muted:               $palette-text-muted;
+$warning:                  $palette-warning;
+$error:                    $palette-error;
+$scrollbar:                $palette-accent;
+$scrollbar-hover:          $palette-accent;
+$scrollbar-active:         $palette-accent;
+
+/* Layout & Container semantics */
+$color-screen-bg:          $palette-bg-base;
+$color-log-bg:             $palette-bg-base;
+$color-topbar-bg:          $palette-bg-topbar;
+$color-topbar-border:      $palette-border-structural;
+$color-sidebar-bg:         $palette-bg-sidebar;
+$color-sidebar-border:     $palette-border-structural;
+$color-cli-divider:        $palette-border-divider;
+
+/* Typography semantics */
+$color-brand-title:        $palette-status;
+$color-brand-subtitle:     $palette-text-bright;
+$color-cli-header:         $palette-text-primary;
+$color-heading:            $palette-text-heading;
+$color-status-text:        $palette-text-bright;
+$color-hints:              $palette-text-muted;
+
+/* Job Item semantics */
+$color-job-bg:             $palette-bg-card;
+$color-job-border:         $palette-border-subtle;
+$color-job-highlight-bg:   $palette-bg-highlight;
+$color-job-highlight-border: $palette-accent;
+
+/* Prompt & Input semantics */
+$color-prompt-bg:          $palette-bg-surface;
+$color-prompt-border:      $palette-border-strong;
+$color-input-bg:           $palette-bg-input;
+$color-input-text:         $palette-text-primary;
+
+/* Modal / Overlay semantics */
+$color-modal-bg:           $palette-bg-surface;
+$color-modal-border:       $palette-accent;
+$color-modal-delete-hint:  $palette-warning;
+
+/* ==========================================================================
+   WIDGET & LAYOUT RULES
+   ========================================================================== */
+
+* {
+    scrollbar-color: $palette-accent;
+    scrollbar-color-hover: $palette-accent;
+    scrollbar-color-active: $palette-accent;
+}
+
+Screen {
+    background: $color-screen-bg;
+}
+
+HeaderIcon {
+    display: none;
+}
+
+#topbar {
+    height: 4;
+    padding: 0 1;
+    background: $color-topbar-bg;
+    border-bottom: solid $color-topbar-border;
+    align: left middle;
+}
+
+#brand-name {
+    width: auto;
+    height: 3;
+    content-align: left middle;
+    color: $color-brand-title;
+    text-style: bold;
+}
+
+#answer-model {
+    width: auto;
+    height: 3;
+    content-align: left middle;
+    color: $highlight;
+    padding-left: 1;
+    display: none;
+}
+
+#brand-subtitle {
+    width: 1fr;
+    height: 3;
+    content-align: left middle;
+    color: $color-brand-subtitle;
+    padding-left: 1;
+}
+
+CommandPalette > Vertical {
+    width: 80;
+    max-width: 90%;
+    height: auto;
+    max-height: 80%;
+}
+
+#workspace {
+    height: 1fr;
+}
+
+#sidebar {
+    width: 29%;
+    min-width: 18;
+    max-width: 38;
+    padding: 1;
+    border-right: solid $color-sidebar-border;
+    background: $color-sidebar-bg;
+}
+
+#jobs-heading {
+    height: 2;
+    text-style: bold;
+    color: $color-heading;
+}
+
+#job-list {
+    height: 1fr;
+    background: $color-sidebar-bg;
+    scrollbar-gutter: stable;
+}
+
+JobItem {
+    height: 5;
+    padding: 0 1;
+    margin-bottom: 1;
+    border: round $color-job-border;
+    background: $color-job-bg;
+}
+
+JobItem.--highlight {
+    border: round $color-job-highlight-border;
+    background: $color-job-highlight-bg;
+}
+
+#main-pane {
+    width: 1fr;
+    padding: 1 2 0 2;
+}
+
+#cli-header {
+    height: 3;
+    color: $color-cli-header;
+    text-style: bold;
+}
+
+#connection-status {
+    width: auto;
+    min-width: 18;
+    height: 3;
+    content-align: right middle;
+    color: $color-status-text;
+    text-align: right;
+    padding: 0 1;
+}
+
+#cli-divider {
+    margin-bottom: 1;
+    color: $color-cli-divider;
+    height: 1;
+}
+
+#status-hints {
+    margin-top: 1;
+    color: $color-hints;
+    display: none;
+}
+
+#prompt-hints {
+    height: 1;
+    color: $color-hints;
+}
+
+#command-hints {
+    height: 1;
+    color: $color-hints;
+}
+
+#log-output {
+    height: 1fr;
+    padding: 0;
+    background: $color-log-bg;
+    scrollbar-gutter: stable;
+}
+
+#prompt-box {
+    height: 9;
+    min-height: 7;
+    max-height: 9;
+    padding: 0 1;
+    border: round $color-prompt-border;
+    background: $color-prompt-bg;
+    margin-top: 1;
+}
+
+#prompt-heading {
+    height: 2;
+    content-align: left middle;
+    color: $color-heading;
+    text-style: bold;
+}
+
+#prompt-box #answer-model {
+    height: 2;
+    content-align: left middle;
+    padding-left: 1;
+}
+
+#prompt-mode {
+    width: 1fr;
+    height: 2;
+    content-align: right middle;
+    color: $color-hints;
+}
+
+#command-input {
+    border: none;
+    background: $color-input-bg;
+    color: $color-input-text;
+    padding: 0;
+    height: 2;
+    max-height: 3;
+}
+
+#command-input .text-area--cursor-line {
+    background: $color-input-bg;
+}
+
+#prompt-input-region {
+    height: 1fr;
+    align: center middle;
+}
+
+SelectablePanel {
+    width: 80;
+    max-width: 100%;
+    display: none;
+    border: round $accent;
+    margin-bottom: 1;
+    padding: 0 1;
+    height: auto;
+    max-height: 10;
+}
+
+ConfirmationPanel {
+    width: 80;
+    max-width: 100%;
+    display: none;
+    border: round $accent;
+    margin-bottom: 1;
+    padding: 0 1;
+    height: auto;
+}
+
+#confirmation-message {
+    height: 1;
+    color: $color-heading;
+}
+
+#confirmation-actions {
+    height: 1;
+}
+
+#confirmation-actions Button {
+    width: auto;
+    height: 1;
+    min-height: 1;
+    margin: 0 1 0 0;
+    padding: 0 1;
+    border: none;
+    background: transparent;
+}
+
+#confirmation-ok {
+    color: $error;
+    text-style: bold;
+}
+
+#confirmation-cancel {
+    color: $color-heading;
+}
+
+#confirmation-actions Button:focus {
+    background: $boost;
+}
+
+InlineTextInputPanel {
+    width: 80;
+    max-width: 100%;
+    display: none;
+    border: round $accent;
+    margin-bottom: 1;
+    padding: 0 1;
+    height: auto;
+}
+
+#inline-input-heading {
+    height: 2;
+    content-align: left middle;
+    color: $color-heading;
+    text-style: bold;
+}
+
+#inline-input {
+    margin-bottom: 1;
+}
+
+#inline-input-hints {
+    height: 1;
+    color: $color-hints;
+}
+
+#conversation-browser {
+    width: 90;
+    max-width: 95%;
+    height: 85%;
+    border: round $color-modal-border;
+    padding: 1;
+    background: $color-modal-bg;
+}
+
+#conversation-tabs {
+    height: auto;
+    margin-bottom: 1;
+}
+
+.tab-button {
+    width: 1fr;
+    margin-right: 1;
+}
+
+.tab-active {
+    background: $accent;
+}
+
+#conversation-delete-hint {
+    color: $color-modal-delete-hint;
+    margin-top: 1;
+}
+
+#model-switch-confirmation {
+    width: 60;
+    max-width: 90%;
+    height: auto;
+    border: round $color-modal-border;
+    padding: 1 2;
+    background: $color-modal-bg;
+}
+
+#copy-message-list {
+    max-height: 10;
+}
+
+#copy-message-hints {
+    display: none;
+    height: 1;
+    color: $color-hints;
+}
+
+#token-indicators {
+    width: auto;
+    height: 2;
+    align: right middle;
+}
+
+#token-indicators Label {
+    width: auto;
+    height: 1;
+    text-align: right;
+}
+
+#session-token-indicator {
+    height: 1;
+    width: auto;
+}
+
+#prompt-mode {
+    width: 1fr;
+    height: 2;
+    content-align: right middle;
+    color: $color-hints;
+}
+
+#context-indicator {
+    width: auto;
+    height: 2;
+    content-align: right middle;
+    padding-left: 2;
+    display: none;
+}

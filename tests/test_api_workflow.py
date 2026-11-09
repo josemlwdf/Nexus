@@ -1,0 +1,635 @@
+"""Module documentation."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from agent_backend.app import create_app
+import agent_backend.app.agent.loop as loop_module
+from agent_backend.app.agent.mcp_client import MCPClientManager
+import agent_backend.app.routes as routes
+
+
+def test_health_endpoint_reports_status_and_configured_workers(app_client) -> None:
+    """Test health endpoint reports status and configured workers function."""
+    app, client = app_client
+
+    response = client.get("/health")
+    assert response.status_code == 200
+
+    payload = response.get_json()
+    assert payload["status"] == "ok"
+    assert payload["workers"] == 1
+    assert payload["mcp_servers"] == []
+    assert payload["mcp_tools"] == []
+
+
+def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
+    """Test mcp endpoint reports configured servers and tools function."""
+    _, client = app_client
+
+    response = client.get("/mcp")
+    assert response.status_code == 200
+
+    payload = response.get_json()
+    assert payload == {
+        "servers": [],
+        "tools": [],
+        "native_tools": ["ask_question", "send_message", "update_scratchpad"],
+    }
+
+
+def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
+    tmp_path, monkeypatch
+) -> None:
+    """Test mcp endpoint tools list is non-empty when discovery finds tools."""
+    db_path = tmp_path / "test-mcp-tools-len.db"
+    config_path = tmp_path / "config-mcp-tools-len.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "app": {"db_path": str(db_path), "worker_threads": 1},
+                "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
+                "mcp": [{
+                    "name": "fake-tools-server",
+                    "command": "python",
+                    "args": ["-m", "fake_mcp_server"],
+                }],
+                "extras": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
+    monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
+
+    def _fake_discover(
+        self, *, command, args, timeout_seconds
+    ) -> tuple:  # noqa: ANN001
+        """Fake discover function."""
+        del self, command, args, timeout_seconds
+        return ["discovered_tool"], "live"
+
+    monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
+
+    app = create_app()
+    app.config["TESTING"] = True
+
+    try:
+        with app.test_client() as client:
+            response = client.get("/mcp")
+            assert response.status_code == 200
+            payload = response.get_json()
+            assert len(payload["tools"]) > 0
+    finally:
+        app.extensions["agent_backend"]["worker_manager"].stop()
+
+
+def test_mcp_endpoint_reports_discovery_for_configured_server(
+    tmp_path, monkeypatch
+) -> None:
+    """Test mcp endpoint includes discovery status for configured servers."""
+    db_path = tmp_path / "test-mcp.db"
+    config_path = tmp_path / "config-mcp.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "app": {"db_path": str(db_path), "worker_threads": 1},
+                "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
+                "mcp": [{
+                    "name": "fake-server",
+                    "command": "python",
+                    "args": ["-m", "fake_mcp_server"],
+                }],
+                "extras": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
+    monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
+
+    def _fake_discover(
+        self, *, command, args, timeout_seconds
+    ) -> tuple:  # noqa: ANN001
+        """Fake discover function."""
+        del self, command, args, timeout_seconds
+        return ["discovered_tool"], "live"
+
+    monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
+
+    app = create_app()
+    app.config["TESTING"] = True
+
+    try:
+        with app.test_client() as client:
+            response = client.get("/mcp")
+            assert response.status_code == 200
+            payload = response.get_json()
+            assert payload == {
+                "servers": [
+                    {
+                        "name": "fake-server",
+                        "command": "python",
+                        "args": ["-m", "fake_mcp_server"],
+                        "tools": ["discovered_tool"],
+                        "discovery": "live",
+                    }
+                ],
+                "tools": ["discovered_tool"],
+                "native_tools": ["ask_question", "send_message", "update_scratchpad"],
+            }
+    finally:
+        app.extensions["agent_backend"]["worker_manager"].stop()
+
+
+def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
+    tmp_path, monkeypatch
+) -> None:
+    """Test mcp endpoint includes fallback status when discovery fails."""
+    db_path = tmp_path / "test-mcp-fallback.db"
+    config_path = tmp_path / "config-mcp-fallback.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "app": {"db_path": str(db_path), "worker_threads": 1},
+                "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
+                "mcp": [{
+                    "name": "fake-fallback-server",
+                    "command": "python",
+                    "args": ["-m", "fake_mcp_server"],
+                }],
+                "extras": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
+    monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
+
+    def _fake_discover(
+        self, *, command, args, timeout_seconds
+    ) -> tuple:  # noqa: ANN001
+        """Fake discover function."""
+        del self, command, args, timeout_seconds
+        return [], "fallback"
+
+    monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
+
+    app = create_app()
+    app.config["TESTING"] = True
+
+    try:
+        with app.test_client() as client:
+            response = client.get("/mcp")
+            assert response.status_code == 200
+            payload = response.get_json()
+            assert payload == {
+                "servers": [
+                    {
+                        "name": "fake-fallback-server",
+                        "command": "python",
+                        "args": ["-m", "fake_mcp_server"],
+                        "tools": [],
+                        "discovery": "fallback",
+                    }
+                ],
+                "tools": [],
+                "native_tools": ["ask_question", "send_message", "update_scratchpad"],
+            }
+    finally:
+        app.extensions["agent_backend"]["worker_manager"].stop()
+
+
+def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
+    tmp_path, monkeypatch, wait_for_status
+) -> None:
+    """It should send discovered MCP tools in the API job flow LiteLLM request."""
+    db_path = tmp_path / "test-job-mcp-tools.db"
+    config_path = tmp_path / "config-job-mcp-tools.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "app": {"db_path": str(db_path), "worker_threads": 1},
+                "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
+                "mcp": [{
+                    "name": "handy-coder",
+                    "command": "python",
+                    "args": ["-m", "fake_mcp_server"],
+                }],
+                "extras": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
+    monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
+
+    input_schema = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    }
+
+    def _fake_discover(
+        self, *, command, args, timeout_seconds
+    ) -> tuple:  # noqa: ANN001
+        """Fake discover function."""
+        del self, command, args, timeout_seconds
+        return [
+            {"name": "get_capabilities", "inputSchema": input_schema},
+            {"name": "get_tool_details", "inputSchema": input_schema},
+            {"name": "invoke_tool", "inputSchema": input_schema},
+        ], "live"
+
+    observed_completion_kwargs: dict[str, object] = {}
+
+    def _fake_completion(**kwargs) -> dict:  # noqa: ANN003
+        """Capture completion kwargs and return a deterministic response."""
+        observed_completion_kwargs.update(kwargs)
+        return {"choices": [{"message": {"content": "ok from fake completion"}}]}
+
+    monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
+    monkeypatch.setattr(loop_module, "completion", _fake_completion)
+
+    app = create_app()
+    app.config["TESTING"] = True
+
+    try:
+        with app.test_client() as client:
+            create_response = client.post("/jobs", json={"prompt": "hello backend"})
+            assert create_response.status_code == 202
+            job_id = create_response.get_json()["job_id"]
+
+            final_job = wait_for_status(client, job_id, {"completed", "failed"})
+            assert final_job["status"] == "completed"
+            assert final_job["output"] == "ok from fake completion"
+
+            tools_payload = observed_completion_kwargs.get("tools")
+            assert isinstance(tools_payload, list)
+            assert [
+                item["function"]["name"] for item in tools_payload
+            ] == ["spawn_subagent"]
+            assert "Start a child agent" in tools_payload[0]["function"]["description"]
+    finally:
+        app.extensions["agent_backend"]["worker_manager"].stop()
+
+
+def test_job_create_get_and_complete_flow(app_client, wait_for_status, monkeypatch) -> None:
+    """Test job create get and complete flow function."""
+    _, client = app_client
+    monkeypatch.setattr(
+        loop_module,
+        "completion",
+        lambda **_kwargs: {"choices": [{"message": {
+            "role": "assistant",
+            "content": "answer from configured model",
+        }}]},
+    )
+
+    create_response = client.post("/jobs", json={"prompt": "hello backend"})
+    assert create_response.status_code == 202
+
+    job_id = create_response.get_json()["job_id"]
+    final_job = wait_for_status(client, job_id, {"completed", "failed"})
+
+    assert final_job["id"] == job_id
+    assert final_job["status"] == "completed"
+    assert final_job["output"] == "answer from configured model"
+    assert final_job["history"][0]["role"] == "user"
+    assistant_message = final_job["history"][-1]
+    assert assistant_message["model"] == "gpt-4o-mini"
+    assert assistant_message["provider"] == "openai"
+
+    fetched = client.get(f"/jobs/{job_id}").get_json()
+    listed = client.get("/jobs").get_json()["jobs"][0]
+    assert fetched["history"][-1] == assistant_message
+    assert listed["history"][-1] == assistant_message
+
+
+def test_scratchpad_is_persisted_and_exposed_by_job_api(
+    app_client, wait_for_status, monkeypatch
+) -> None:
+    _, client = app_client
+    requests = []
+
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call-memory",
+                    "type": "function",
+                    "function": {
+                        "name": "update_scratchpad",
+                        "arguments": '{"content":"Decision: keep task notes in SQLite"}',
+                    },
+                }],
+            }}]}
+        return {"choices": [{"message": {"content": "The decision is SQLite."}}]}
+
+    monkeypatch.setattr(loop_module, "completion", fake_completion)
+    created = client.post("/jobs", json={"prompt": "Choose task-note storage"})
+    job_id = created.get_json()["job_id"]
+
+    final_job = wait_for_status(client, job_id, {"completed", "failed"})
+    assert final_job["status"] == "completed"
+    assert final_job["scratchpad"] == "Decision: keep task notes in SQLite"
+    assert requests[1]["messages"][0]["content"].endswith(
+        'Scratchpad: "Decision: keep task notes in SQLite"'
+    )
+
+    fetched = client.get(f"/jobs/{job_id}").get_json()
+    listed = client.get("/jobs").get_json()["jobs"][0]
+    assert fetched["scratchpad"] == final_job["scratchpad"]
+    assert listed["scratchpad"] == final_job["scratchpad"]
+
+
+def test_respond_to_running_job_queues_and_processes_steering(
+    app_client, wait_for_status, monkeypatch
+) -> None:
+    """It should queue running-job input and include it in the next LLM request."""
+    from copy import deepcopy
+    from threading import Event
+
+    app, client = app_client
+    completion_started = Event()
+    release_completion = Event()
+    observed_messages = []
+
+    def fake_completion(**kwargs):
+        observed_messages.append(deepcopy(kwargs["messages"]))
+        if len(observed_messages) == 1:
+            completion_started.set()
+            if not release_completion.wait(timeout=5):
+                raise TimeoutError("test did not release the first completion")
+        return {"choices": [{"message": {"content": f"answer-{len(observed_messages)}"}}]}
+
+    monkeypatch.setattr(loop_module, "completion", fake_completion)
+    create_response = client.post("/jobs", json={"prompt": "first turn"})
+    assert create_response.status_code == 202
+    job_id = create_response.get_json()["job_id"]
+
+    try:
+        assert completion_started.wait(timeout=3)
+        steering_response = client.post(
+            f"/jobs/{job_id}/respond", json={"response": "steer this turn"}
+        )
+        assert steering_response.status_code == 200
+        assert steering_response.get_json()["status"] == "running"
+        assert steering_response.get_json()["steering_queued"] is True
+    finally:
+        release_completion.set()
+
+    final_job = wait_for_status(client, job_id, {"completed", "failed"})
+
+    assert final_job["status"] == "completed"
+    assert len(observed_messages) == 2
+    assert observed_messages[1][-1] == {
+        "role": "user",
+        "content": "steer this turn",
+    }
+    assert [message["content"] for message in final_job["history"] if message["role"] == "user"] == [
+        "first turn",
+        "steer this turn",
+    ]
+
+
+def test_hitl_resume_flow(app_client, wait_for_status) -> None:
+    """Test hitl resume flow function."""
+    _, client = app_client
+
+    create_response = client.post(
+        "/jobs", json={"prompt": "need_input for more details"}
+    )
+    assert create_response.status_code == 202
+    job_id = create_response.get_json()["job_id"]
+
+    paused_job = wait_for_status(client, job_id, {"awaiting_input", "failed"})
+    assert paused_job["status"] == "awaiting_input"
+
+    respond_response = client.post(
+        f"/jobs/{job_id}/respond", json={"response": "the detail is 42"}
+    )
+    assert respond_response.status_code == 200
+    assert respond_response.get_json()["status"] == "queued"
+
+    resumed_job = wait_for_status(client, job_id, {"completed", "failed"})
+    assert resumed_job["status"] == "completed"
+    assert "the detail is 42" in resumed_job["output"]
+
+
+def test_llm_models_endpoint_returns_configured_entries(app_client, monkeypatch) -> None:
+    """It should return configured choices and selected ID."""
+    app, client = app_client
+    worker_manager = app.extensions["agent_backend"]["worker_manager"]
+    worker_manager._responsive.add("test-alt")
+    monkeypatch.setattr(worker_manager, "ensure_model_probe_started", lambda: None)
+    response = client.get("/llm/models")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload == {
+        "models": [
+            {
+                "id": "test-model",
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "label": "openai / gpt-4o-mini",
+                "available": False,
+            },
+            {
+                "id": "test-alt",
+                "provider": "anthropic",
+                "model": "claude-test",
+                "label": "anthropic / claude-test",
+                "available": True,
+            },
+        ],
+        "selected_model": "test-model",
+    }
+
+
+def test_llm_model_endpoint_updates_selection_without_mutating_entry(app_client) -> None:
+    """It should persist selected ID without editing provider/model values."""
+    app, client = app_client
+
+    response = client.post("/llm/model", json={"id": "test-alt"})
+    assert response.status_code == 200
+    assert response.get_json() == {"selected_model": "test-alt"}
+
+    backend_ext = app.extensions["agent_backend"]
+    assert backend_ext["worker_manager"].llm_model == "claude-test"
+
+    config_path = backend_ext["config_path"]
+    updated = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    assert updated["llm"][0]["model"] == "gpt-4o-mini"
+    assert updated["llm"][1]["model"] == "claude-test"
+    assert updated["selected_model"] == "test-alt"
+
+
+def test_llm_model_endpoint_accepts_utf8_bom(app_client) -> None:
+    """It should accept a UTF-8 BOM before a valid JSON model selection."""
+    _, client = app_client
+
+    response = client.post(
+        "/llm/model",
+        data=b'\xef\xbb\xbf{"id":"test-alt"}',
+        content_type="application/json",
+    )
+
+    assert response.status_code == 200
+    assert response.get_json() == {"selected_model": "test-alt"}
+
+
+def test_llm_model_endpoint_reports_malformed_json(app_client) -> None:
+    """It should distinguish malformed JSON from a missing model ID."""
+    _, client = app_client
+
+    response = client.post(
+        "/llm/model",
+        data=b'{"id":',
+        content_type="application/json",
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Request body must contain valid JSON."}
+
+
+def test_llm_model_endpoint_rejects_non_object_json(app_client) -> None:
+    """It should reject valid JSON values that cannot contain a model ID."""
+    _, client = app_client
+
+    response = client.post("/llm/model", json=["test-alt"])
+
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Request body must be a JSON object."}
+
+
+def test_failed_responses_are_logged_without_request_body(app_client, caplog) -> None:
+    """It should log failed requests without recording submitted request data."""
+    _, client = app_client
+    secret_body = '{"id":"secret-model"}'
+
+    invalid_response = client.post(
+        "/llm/model",
+        data=secret_body,
+        content_type="application/json",
+    )
+    missing_response = client.get("/route-that-does-not-exist")
+
+    assert invalid_response.status_code == 400
+    assert missing_response.status_code == 404
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "nexus.backend"
+    ]
+    assert any("POST /llm/model returned 400" in message for message in messages)
+    assert any(
+        "GET /route-that-does-not-exist returned 404" in message
+        for message in messages
+    )
+    assert all(secret_body not in message for message in messages)
+
+
+def test_unhandled_request_exceptions_are_logged(app_client, caplog) -> None:
+    """It should log the exception type and failed response, not request data."""
+    app, client = app_client
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+
+    def raise_error():
+        raise RuntimeError("private request detail")
+
+    app.add_url_rule("/test-unhandled-error", view_func=raise_error)
+    response = client.get("/test-unhandled-error")
+
+    assert response.status_code == 500
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "nexus.backend"
+    ]
+    assert any(
+        "Unhandled request exception for GET /test-unhandled-error (RuntimeError)"
+        in message
+        for message in messages
+    )
+    assert any("GET /test-unhandled-error returned 500" in message for message in messages)
+    assert all("private request detail" not in message for message in messages)
+
+
+def test_respond_endpoint_allows_continuing_completed_job(
+    app_client, wait_for_status
+) -> None:
+    """It should keep the same job id when continuing a completed conversation."""
+    _, client = app_client
+
+    create_response = client.post("/jobs", json={"prompt": "first turn"})
+    assert create_response.status_code == 202
+    job_id = create_response.get_json()["job_id"]
+
+    final_job = wait_for_status(client, job_id, {"completed", "failed"})
+    assert final_job["status"] == "completed"
+
+    respond_response = client.post(
+        f"/jobs/{job_id}/respond", json={"response": "second turn"}
+    )
+    assert respond_response.status_code == 200
+    assert respond_response.get_json()["id"] == job_id
+    assert respond_response.get_json()["status"] == "queued"
+
+    resumed_job = wait_for_status(client, job_id, {"completed", "failed"})
+    assert resumed_job["status"] == "completed"
+    user_turns: list = [
+        item["content"] for item in resumed_job["history"] if item["role"] == "user"
+    ]
+    assert user_turns == ["first turn", "second turn"]
+
+
+def test_endpoint_validation_and_not_found(app_client) -> None:
+    """Test endpoint validation and not found function."""
+    _, client = app_client
+
+    assert client.post("/jobs", json={}).status_code == 400
+    assert client.get("/jobs/missing-id").status_code == 404
+    assert (
+        client.post("/jobs/missing-id/respond", json={"response": "x"}).status_code
+        == 404
+    )
+
+
+def test_create_job_accepts_thinking_levels_and_defaults_to_provider(app_client) -> None:
+    app, client = app_client
+    from agent_backend.app.database import get_job
+
+    manager = app.extensions["agent_backend"]["worker_manager"]
+    enqueued = []
+    manager.enqueue = enqueued.append
+    for level in ("none", "low", "medium", "high", None):
+        body = {"prompt": "test"}
+        if level is not None:
+            body["thinking_level"] = level
+        response = client.post("/jobs", json=body)
+        assert response.status_code == 202
+        job_id = response.get_json()["job_id"]
+        fetched = client.get(f"/jobs/{job_id}").get_json()
+        assert fetched["thinking_level"] == level
+        assert get_job(app.extensions["agent_backend"]["db_path"], job_id)["thinking_level"] == level
+    assert len(enqueued) == 5
+
+
+@pytest.mark.parametrize("level", ["invalid", "", 1, [], {}])
+def test_create_job_rejects_invalid_thinking_level(app_client, level) -> None:
+    _, client = app_client
+    response = client.post("/jobs", json={"prompt": "test", "thinking_level": level})
+    assert response.status_code == 400

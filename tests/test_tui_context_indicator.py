@@ -1,0 +1,236 @@
+"""Tests for the context window usage indicator in the prompt box."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+
+from textual.widgets import Label
+from textual.color import Color
+
+from nexus_tui.app.app import NexusTUI
+from nexus_tui.app.config import TUISettings
+from nexus_tui.app.shared import (
+    ERROR_COLOR,
+    GOLD_COLOR,
+    MUTED_COLOR,
+    STATUS_COLOR,
+    JobState,
+)
+
+
+def _settings() -> TUISettings:
+    return TUISettings(
+        api_base_url="http://127.0.0.1:8000",
+        poll_seconds=3600,
+        refresh_seconds=3600,
+        healthcheck_seconds=3600,
+        max_consecutive_failures_before_disconnect=3,
+        theme=None,
+        config_file=Path("nexus_tui/tui.json"),
+    )
+
+
+def _disable_startup_requests(app: NexusTUI, monkeypatch) -> None:
+    async def check_health() -> None:
+        return None
+
+    async def fetch_available_models() -> dict:
+        return {"selected_model": None, "models": []}
+
+    monkeypatch.setattr(app, "_check_health", check_health)
+    monkeypatch.setattr(app, "_fetch_available_models", fetch_available_models)
+
+
+def test_context_indicator_hidden_when_no_job(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test() as pilot:
+            indicator = app.query_one("#context-indicator", Label)
+            assert indicator.styles.display == "none"
+
+            # Updating with None keeps it hidden
+            app._update_context_indicator(None)
+            assert indicator.styles.display == "none"
+
+    asyncio.run(run_test())
+
+
+def test_context_indicator_renders_token_usage_and_percentage(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test():
+            indicator = app.query_one("#context-indicator", Label)
+
+            # Set model context window to 100,000
+            app._selected_model_context_window = 100_000
+
+            job = JobState(
+                id="job-12345678",
+                status="completed",
+                prompt="Hello",
+                history=[
+                    {"role": "user", "content": "Hello there"},
+                    {"role": "assistant", "content": "General Kenobi"},
+                ],
+                output="General Kenobi",
+                error=None,
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:01Z",
+            )
+
+            # Mock token estimation to return 10,000 tokens (10% of 100k)
+            with patch.object(app, "_estimate_request_tokens", return_value=10_000):
+                app._update_context_indicator(job)
+
+            assert indicator.styles.display == "block"
+            content = str(indicator.render())
+            assert "ctx ~10k/100k 10%" in content
+            session = app.query_one("#session-token-indicator", Label)
+            assert "Total: ~10k tokens" in str(session.render())
+            assert str(session.render().spans[0].style) == MUTED_COLOR
+
+            # Mock 65,000 tokens (65% -> GOLD_COLOR)
+            with patch.object(app, "_estimate_request_tokens", return_value=65_000):
+                app._update_context_indicator(job)
+            content = str(indicator.render())
+            assert "ctx ~65k/100k 65%" in content
+            assert str(session.render().spans[0].style) == GOLD_COLOR
+
+            # Mock 90,000 tokens (90% -> ERROR_COLOR)
+            with patch.object(app, "_estimate_request_tokens", return_value=90_000):
+                app._update_context_indicator(job)
+            content = str(indicator.render())
+            assert "ctx ~90k/100k 90%" in content
+            assert str(session.render().spans[0].style) == ERROR_COLOR
+
+    asyncio.run(run_test())
+
+
+def test_context_indicator_without_limit(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test():
+            indicator = app.query_one("#context-indicator", Label)
+            app._selected_model_context_window = None
+
+            job = JobState(
+                id="job-12345678",
+                status="completed",
+                prompt="Hello",
+                history=[{"role": "user", "content": "Hello there"}],
+                output="Hi",
+                error=None,
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:01Z",
+            )
+
+            with patch.object(app, "_estimate_request_tokens", return_value=42_000):
+                app._update_context_indicator(job)
+
+            assert indicator.styles.display == "block"
+            content = str(indicator.render())
+            assert "ctx ~42k" in content
+            assert "/" not in content
+            assert "%" not in content
+
+    asyncio.run(run_test())
+
+
+def test_prompt_has_no_stop_button_and_ctrl_escape_stops_selected_job(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test() as pilot:
+            assert not app.query("#stop-job")
+            prompt = app.query_one("#command-input")
+            submitted: list[str] = []
+            app.submit_prompt_text = submitted.append
+            prompt.focus()
+            await pilot.press("a", "ctrl+j")
+            assert prompt.text == "a"
+            await pilot.press("enter")
+            assert submitted == ["a"]
+
+            app.active_job_id = "selected-job"
+            with patch.object(app, "_stop_active_job") as stop:
+                await pilot.press("ctrl+escape")
+                await pilot.pause()
+                stop.assert_awaited_once_with()
+
+            app.active_job_id = None
+            with patch.object(app, "_stop_active_job") as stop:
+                await pilot.press("ctrl+escape")
+                await pilot.pause()
+                stop.assert_awaited_once_with()
+
+    asyncio.run(run_test())
+
+
+def test_selected_session_shows_backend_cumulative_total(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test():
+            app._selected_model_context_window = 100_000
+            job = JobState(
+                id="selected-session",
+                status="completed",
+                prompt="Hello",
+                history=[{"role": "user", "content": "Hello"}],
+                output="Hi",
+                error=None,
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:01Z",
+                latest_request_tokens=12,
+                total_tokens=3456,
+                usage_estimated=False,
+            )
+            app._update_context_indicator(job)
+
+            context = app.query_one("#context-indicator", Label)
+            total = app.query_one("#session-token-indicator", Label)
+            assert context.styles.display == "block"
+            assert "ctx 12/100k 0%" in str(context.render())
+            assert total.styles.display == "block"
+            assert "Total: 3.5k tokens" in str(total.render())
+
+    asyncio.run(run_test())
+
+
+def test_clear_workspace_hides_context_indicator(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test():
+            indicator = app.query_one("#context-indicator", Label)
+            app._selected_model_context_window = 100_000
+
+            job = JobState(
+                id="job-12345678",
+                status="completed",
+                prompt="Hello",
+                history=[{"role": "user", "content": "Hello"}],
+                output="Hi",
+                error=None,
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:01Z",
+            )
+            app._render_job(job)
+            assert indicator.styles.display == "block"
+
+            # Clear workspace
+            app._clear_local_workspace_state()
+            assert indicator.styles.display == "none"
+
+    asyncio.run(run_test())

@@ -1,0 +1,39 @@
+# Ignore dotfiles and dot-directories, except this required root ignore file.
+.*
+!/.gitignore
+
+# Local configuration may contain credentials; retain the example template.
+/config.json
+
+# Temporary files and virtual environments
+tmp/
+venv/
+env/
+.venv/
+
+# Python-generated files and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+*.egg-info/
+
+# Build and test output
+build/
+out/
+dist/
+htmlcov/
+.coverage
+.coverage.*
+
+# Logs and databases
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.sqlitedb

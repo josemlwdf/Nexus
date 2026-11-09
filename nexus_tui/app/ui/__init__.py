@@ -1,0 +1,37 @@
+"""UI sub-package for Nexus TUI.
+
+Groups all Textual-specific files: layout, widgets, screens, stylesheet,
+and UI event-handler mixins.
+"""
+
+from .presentation import NexusPresentation
+from .screens import (
+    ConversationBrowserScreen,
+    ModelSwitchRetryScreen,
+)
+from .widgets import (
+    ConfirmationPanel,
+    CopyMessageItem,
+    InlineTextInputPanel,
+    JobItem,
+    ModelItem,
+    PromptTextArea,
+    QuestionItem,
+    SelectablePanel,
+    SlashCommandItem,
+)
+
+__all__ = [
+    "NexusPresentation",
+    "ConversationBrowserScreen",
+    "ConfirmationPanel",
+    "ModelSwitchRetryScreen",
+    "CopyMessageItem",
+    "InlineTextInputPanel",
+    "JobItem",
+    "ModelItem",
+    "PromptTextArea",
+    "QuestionItem",
+    "SelectablePanel",
+    "SlashCommandItem",
+]

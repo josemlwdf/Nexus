@@ -1,0 +1,37 @@
+{
+  "app": {
+    "db_path": "agent_backend/agent.db",
+    "worker_threads": 2
+  },
+  "llm": [
+    {
+      "id": "openai-gpt-5-3-codex",
+      "provider": "openai",
+      "model": "gpt-5.3-codex-gmdt",
+      "context_window_tokens": 400000,
+      "api_key_env": "OPENAI_API_KEY",
+      "api_key": "OPENAI_API_KEY_HERE",
+      "base_url": "https://url.here/v1"
+    },
+    {
+      "id": "nvidia-minimax-m3-1-flash",
+      "provider": "openai",
+      "model": "minimaxai/minimax-m3.1-flash",
+      "context_window_tokens": 1000000,
+      "api_key_env": "NVIDIA_API_KEY",
+      "api_key": "NVIDIA_API_KEY_HERE",
+      "base_url": "https://integrate.api.nvidia.com/v1"
+    }
+  ],
+  "selected_model": "openai-gpt-5-3-codex",
+  "mcp": [
+    {
+      "name": "handy-coder",
+      "command": "/opt/handy-coder-mcp/.venv/bin/python",
+      "args": [
+        "/opt/handy-coder-mcp/handy_coder_mcp.py"
+      ]
+    }
+  ],
+  "extras": {}
+}

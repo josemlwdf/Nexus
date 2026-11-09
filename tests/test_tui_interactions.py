@@ -1,0 +1,484 @@
+"""Tests for TUI conversation scrolling and action focus."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from rich.text import Text
+from textual.widgets import RichLog
+
+from nexus_tui.app.app import NexusTUI
+from nexus_tui.app.config import TUISettings
+from nexus_tui.app.shared import HIGHLIGHT, STATUS_COLOR, TEXT_COLOR
+from nexus_tui.app.ui.widgets import ConfirmationPanel, SelectablePanel
+
+
+def _settings() -> TUISettings:
+    return TUISettings(
+        api_base_url="http://127.0.0.1:8000",
+        poll_seconds=3600,
+        refresh_seconds=3600,
+        healthcheck_seconds=3600,
+        max_consecutive_failures_before_disconnect=3,
+        theme=None,
+        config_file=Path("nexus_tui/tui.json"),
+    )
+
+
+def _disable_startup_requests(app: NexusTUI, monkeypatch) -> None:
+    async def check_health() -> None:
+        return None
+
+    async def fetch_available_models() -> dict:
+        return {"selected_model": None, "models": []}
+
+    monkeypatch.setattr(app, "_check_health", check_health)
+    monkeypatch.setattr(app, "_fetch_available_models", fetch_available_models)
+
+
+def test_startup_renders_before_backend_requests_finish(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        health_finished = asyncio.Event()
+        models_finished = asyncio.Event()
+
+        async def check_health() -> None:
+            await asyncio.sleep(0.1)
+            health_finished.set()
+
+        async def fetch_available_models() -> dict:
+            await asyncio.sleep(0.1)
+            models_finished.set()
+            return {"selected_model": None, "models": []}
+
+        monkeypatch.setattr(app, "_check_health", check_health)
+        monkeypatch.setattr(app, "_fetch_available_models", fetch_available_models)
+
+        async with app.run_test() as pilot:
+            assert not health_finished.is_set()
+            assert not models_finished.is_set()
+            assert app.query_one("#command-input").has_focus
+
+            await pilot.pause(0.15)
+            assert health_finished.is_set()
+            assert models_finished.is_set()
+
+    asyncio.run(run_test())
+
+
+def test_selected_model_appears_before_first_prompt_after_startup_retry(
+    monkeypatch,
+) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        health_checks = 0
+        model_requests = 0
+
+        async def check_health() -> None:
+            nonlocal health_checks
+            health_checks += 1
+
+        async def fetch_available_models() -> dict:
+            nonlocal model_requests
+            model_requests += 1
+            if model_requests == 1:
+                raise RuntimeError("backend is starting")
+            return {
+                "selected_model": "model-id",
+                "models": [
+                    {
+                        "id": "model-id",
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(app, "_check_health", check_health)
+        monkeypatch.setattr(app, "_fetch_available_models", fetch_available_models)
+
+        async with app.run_test() as pilot:
+            await pilot.pause(0.05)
+            assert model_requests == 1
+
+            await app._refresh_model_availability()
+
+            label = app.query_one("#answer-model")
+            assert label.render().plain == " (gpt-4o-mini)"
+            assert label.styles.display == "block"
+            assert app.active_job_id is None
+            assert health_checks == 1
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_copy_picker_uses_inline_panel_and_returns_focus_to_prompt(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state(
+            {
+                "id": "copy-job",
+                "status": "completed",
+                "prompt": "Hello",
+                "history": [{"role": "user", "content": "Hello"}],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+        copied: list[str] = []
+        monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+
+        async with app.run_test() as pilot:
+            app._open_copy_message_panel()
+            await pilot.pause()
+
+            panel = app.query_one("#copy-message-panel")
+            message_list = app.query_one("#copy-message-list")
+            assert panel.display
+            assert message_list.has_focus
+
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert copied == ["Hello"]
+            assert not panel.display
+            assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_escape_from_copy_picker_returns_focus_to_prompt(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state(
+            {
+                "id": "copy-job",
+                "status": "completed",
+                "prompt": "Hello",
+                "history": [{"role": "user", "content": "Hello"}],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+
+        async with app.run_test() as pilot:
+            app._open_copy_message_panel()
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+
+            assert not app.query_one("#copy-message-panel").display
+            assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_transcript_refresh_preserves_position_until_message_is_added(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        history = [
+            {"role": "assistant", "content": f"Message {index}: " + "content " * 70}
+            for index in range(12)
+        ]
+        job = app._to_job_state(
+            {
+                "id": "scroll-job",
+                "status": "running",
+                "prompt": "Hello",
+                "history": history,
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+
+        async with app.run_test() as pilot:
+            log = app.query_one("#log-output", RichLog)
+            app._render_job(job)
+            await pilot.pause()
+            assert log.max_scroll_y > 0
+            assert log.scroll_y == 0
+
+            log.scroll_to(y=0, animate=False, force=True)
+            await pilot.pause()
+            assert log.scroll_y == 0
+
+            app._animate_generating()
+            await pilot.pause()
+            assert log.scroll_y == 0
+
+            job.history.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Internal reasoning " * 70,
+                }
+            )
+            app._render_job(job)
+            await pilot.pause()
+            assert log.scroll_y == 0
+
+            job.history.append(
+                {"role": "assistant", "content": "Agent reply " + "content " * 70}
+            )
+            app._render_job(job)
+            await pilot.pause()
+            assert log.scroll_y == log.max_scroll_y
+
+            log.scroll_to(y=0, animate=False, force=True)
+            await pilot.pause()
+            job.history.append(
+                {"role": "user", "content": "Newest message " + "content " * 70}
+            )
+            app._render_job(job)
+            await pilot.pause()
+
+            assert log.scroll_y == log.max_scroll_y
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state(
+            {
+                "id": "prompt-scroll-job",
+                "status": "completed",
+                "prompt": "Hello again",
+                "history": [
+                    {"role": "assistant", "content": f"Message {index}: " + "content " * 70}
+                    for index in range(12)
+                ],
+            }
+        )
+
+        async def create_job(_text: str) -> str:
+            return job.id
+
+        async def fetch_job(_job_id: str) -> None:
+            return None
+
+        async def wait_for_job(_job_id: str):
+            return job
+
+        monkeypatch.setattr(app, "_create_job", create_job)
+        monkeypatch.setattr(app, "_fetch_and_store_job", fetch_job)
+        monkeypatch.setattr(app, "_wait_for_terminal_job_state", wait_for_job)
+        monkeypatch.setattr(app, "_start_progress_listener", lambda _job_id: None)
+
+        async with app.run_test() as pilot:
+            await app._submit_text("Hello again")
+            await pilot.pause()
+            log = app.query_one("#log-output", RichLog)
+            assert log.max_scroll_y > 0
+            assert log.scroll_y == log.max_scroll_y
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
+    monkeypatch,
+) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        app._selected_model_name = "current-model"
+        job = app._to_job_state(
+            {
+                "id": "model-label-job",
+                "status": "completed",
+                "prompt": "Hello",
+                "history": [
+                    {"role": "assistant", "content": "Legacy reply"},
+                    {
+                        "role": "assistant",
+                        "content": "Tagged reply",
+                        "model": "claude-3",
+                        "provider": "anthropic",
+                    },
+                ],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+        rendered: list[str] = []
+        rendered_text: list[Text] = []
+
+        def capture_message(_log, message, **_kwargs) -> None:
+            rendered.append(message.plain if isinstance(message, Text) else str(message))
+            if isinstance(message, Text):
+                rendered_text.append(message)
+
+        monkeypatch.setattr(app, "_write_log_message", capture_message)
+
+        async with app.run_test() as pilot:
+            app._render_job(job)
+            await pilot.pause()
+
+            assert "NEXUS\nLegacy reply" in rendered
+            assert "NEXUS (current-model)" not in rendered
+            assert "NEXUS (claude-3)\nTagged reply" in rendered
+            tagged_message = next(
+                message for message in rendered_text
+                if message.plain.startswith("NEXUS (claude-3)")
+            )
+            header_spans = {
+                span.start: str(span.style)
+                for span in tagged_message.spans
+                if span.end <= len("NEXUS (claude-3)")
+            }
+            assert header_spans[0] == f"{STATUS_COLOR} bold"
+            assert header_spans[5] == TEXT_COLOR
+            assert header_spans[7] == HIGHLIGHT
+            assert header_spans[15] == TEXT_COLOR
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_slash_command_action_returns_focus_to_prompt(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test():
+            await app._submit_text("/help")
+            assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_confirmation_panel_uses_configured_message_and_actions(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        decisions: list[bool | None] = []
+
+        async with app.run_test() as pilot:
+            panel = app.query_one("#confirmation-panel", ConfirmationPanel)
+            panel.show(
+                "Run the selected action?",
+                ok_label="Proceed",
+                cancel_label="Keep session",
+            )
+            await pilot.pause()
+
+            assert str(panel.query_one("#confirmation-message").render()) == (
+                "Run the selected action?"
+            )
+            assert str(panel.query_one("#confirmation-ok").render()) == "Proceed"
+            assert str(panel.query_one("#confirmation-cancel").render()) == (
+                "Keep session"
+            )
+
+            await pilot.click("#confirmation-cancel")
+            await pilot.pause()
+            assert not panel.display
+
+            panel.show("Continue?")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not panel.display
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_delete_session_uses_reusable_confirmation_panel(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        deleted: list[dict] = []
+
+        async def delete_conversations(result: dict) -> None:
+            deleted.append(result)
+
+        monkeypatch.setattr(app, "_delete_conversations", delete_conversations)
+        job = app._to_job_state(
+            {
+                "id": "delete-job",
+                "status": "completed",
+                "prompt": "Hello",
+                "history": [],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+
+        async with app.run_test(size=(160, 50)) as pilot:
+            model_panel = app.query_one("#model-picker", SelectablePanel)
+            model_panel.styles.display = "block"
+            await pilot.pause()
+            assert model_panel.region.width == 80
+            model_panel.styles.display = "none"
+            await pilot.pause()
+
+            app.action_delete_selected_job()
+            await pilot.pause()
+
+            panel = app.query_one("#confirmation-panel", ConfirmationPanel)
+            assert panel.display
+            assert panel.size.height <= 6
+            assert panel.region.width == 80
+            assert app.query_one("#log-output").region.width > panel.region.width
+            assert str(panel.query_one("#confirmation-message").render()) == (
+                "Delete the selected session?"
+            )
+            assert str(panel.query_one("#confirmation-ok").render()) == (
+                "Delete session"
+            )
+
+            assert panel.query_one("#confirmation-ok").has_focus
+            await pilot.press("right")
+            assert panel.query_one("#confirmation-cancel").has_focus
+            await pilot.press("down")
+            assert panel.query_one("#confirmation-ok").has_focus
+            await pilot.press("left")
+            assert panel.query_one("#confirmation-cancel").has_focus
+
+            await pilot.click("#confirmation-cancel")
+            await pilot.pause()
+            assert not panel.display
+            assert job.id in app.jobs
+            assert app.query_one("#command-input").has_focus
+
+            app.action_delete_selected_job()
+            await pilot.pause()
+            await pilot.click("#confirmation-ok")
+            await pilot.pause()
+            assert deleted == [{"job_ids": [job.id]}]
+            assert not panel.display
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_refresh_action_returns_focus_to_prompt(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async def refresh_known_jobs() -> None:
+            return None
+
+        monkeypatch.setattr(app, "_refresh_known_jobs", refresh_known_jobs)
+        async with app.run_test() as pilot:
+            app.query_one("#job-list").focus()
+            app.action_refresh()
+            await pilot.pause()
+            assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())

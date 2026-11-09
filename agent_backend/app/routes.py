@@ -1,0 +1,237 @@
+"""REST API routes for job lifecycle and human-in-the-loop resume."""
+
+from __future__ import annotations
+
+import json
+
+from flask import Blueprint, Response, jsonify, request, stream_with_context
+
+from .agent.mcp_client import MCPClientManager
+from .agent.loop import NATIVE_TOOL_NAMES
+from .config import RuntimeConfig
+from .provider_logging import sanitize_provider_error
+from .worker import BACKEND_LOG
+from .database import (
+    create_job,
+    delete_all_jobs,
+    delete_job,
+    get_job,
+    list_jobs,
+    submit_human_response,
+)
+from .worker import JobWorkerManager
+
+
+def _serialize_job(job: dict) -> dict:
+    """Serialize job function."""
+    return {
+        "id": job["id"],
+        "status": job["status"],
+        "prompt": job["prompt"],
+        "thinking_level": job.get("thinking_level"),
+        "history": job.get("history", []),
+        "output": job.get("output"),
+        "error": job.get("error"),
+        "pending_question": job.get("pending_question"),
+        "scratchpad": job.get("scratchpad", ""),
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+        "latest_request_tokens": job.get("latest_request_tokens"),
+        "latest_request_estimated": job.get("latest_request_estimated"),
+        "total_tokens": job.get("total_tokens"),
+        "usage_estimated": job.get("usage_estimated"),
+    }
+
+
+def create_blueprint(
+    db_path: str,
+    worker_manager: JobWorkerManager,
+    mcp_client: MCPClientManager,
+    runtime_config: RuntimeConfig,
+    config_path: str,
+) -> Blueprint:
+    """Build and return API routes blueprint."""
+    bp = Blueprint("jobs", __name__)
+
+    @bp.get("/mcp")
+    def get_mcp_endpoint() -> tuple:
+        """Return configured MCP servers and available MCP/native tools."""
+        return (
+            jsonify(
+                {
+                    "servers": mcp_client.list_server_configs(),
+                    "tools": mcp_client.list_tools(),
+                    "native_tools": list(NATIVE_TOOL_NAMES),
+                }
+            ),
+            200,
+        )
+
+    @bp.get("/llm/models")
+    def get_llm_models_endpoint() -> tuple:
+        """Return configured model choices and the selected ID."""
+        worker_manager.ensure_model_probe_started()
+        models, selected_model = worker_manager.get_configured_models()
+        return jsonify({"models": models, "selected_model": selected_model}), 200
+
+    @bp.post("/llm/model")
+    def set_llm_model_endpoint() -> tuple:
+        """Set a new model for subsequent jobs and persist it to config.json."""
+        try:
+            body = json.loads(request.get_data().decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return jsonify({"error": "Request body must contain valid JSON."}), 400
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+
+        model_id = body.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            return jsonify({"error": "'id' (string) is required."}), 400
+
+        cleaned_id = model_id.strip()
+        if not any(entry.get("id") == cleaned_id for entry in runtime_config.llm_providers):
+            return jsonify({"error": "unknown model ID"}), 400
+
+        secrets = tuple(
+            entry.get("api_key") for entry in runtime_config.llm_providers
+            if isinstance(entry.get("api_key"), str) and entry.get("api_key")
+        )
+        try:
+            worker_manager.set_model_id(cleaned_id)
+            runtime_config.selected_model = cleaned_id
+            selected = next(entry for entry in runtime_config.llm_providers if entry["id"] == cleaned_id)
+            runtime_config.llm_model = selected["model"]
+            runtime_config.llm_provider = selected["provider"]
+            return jsonify({"selected_model": cleaned_id}), 200
+        except ValueError as exc:
+            BACKEND_LOG.error(
+                "POST /llm/model failed to persist selected model (%s: %s)",
+                type(exc).__name__,
+                sanitize_provider_error(exc, secrets),
+            )
+            return jsonify({"error": "Failed to update model configuration."}), 500
+        except Exception as exc:
+            if isinstance(exc, OSError):
+                details = f"errno={exc.errno} reason={sanitize_provider_error(exc.strerror or type(exc).__name__, secrets)}"
+            elif isinstance(exc, json.JSONDecodeError):
+                details = f"line={exc.lineno} column={exc.colno}"
+            else:
+                details = sanitize_provider_error(exc, secrets)
+            BACKEND_LOG.error("POST /llm/model failed to persist selected model (%s: %s)", type(exc).__name__, details)
+            return jsonify({"error": "Failed to update model configuration."}), 500
+
+    @bp.get("/jobs")
+    def list_jobs_endpoint() -> tuple:
+        """List persisted jobs (newest first) so clients can restore history."""
+        raw_limit = request.args.get("limit", "50")
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return jsonify({"error": "'limit' must be an integer."}), 400
+
+        jobs = list_jobs(db_path, limit=limit)
+        return jsonify({"jobs": [_serialize_job(job) for job in jobs]}), 200
+
+    @bp.delete("/jobs")
+    def delete_all_jobs_endpoint() -> tuple:
+        """Delete every persisted conversation."""
+        return jsonify({"deleted": delete_all_jobs(db_path)}), 200
+
+    @bp.post("/jobs")
+    def create_job_endpoint() -> tuple:
+        """Create job endpoint function."""
+        body = request.get_json(silent=True) or {}
+        prompt = body.get("prompt")
+        if not prompt or not isinstance(prompt, str):
+            return jsonify({"error": "'prompt' (string) is required."}), 400
+
+        thinking_level = body.get("thinking_level")
+        if thinking_level is not None and (
+            not isinstance(thinking_level, str)
+            or thinking_level not in {"none", "low", "medium", "high"}
+        ):
+            return jsonify({"error": "'thinking_level' must be one of: none, low, medium, high."}), 400
+
+        job = create_job(db_path, prompt=prompt, thinking_level=thinking_level)
+        worker_manager.enqueue(job["id"])
+
+        return jsonify({"job_id": job["id"], "status": job["status"]}), 202
+
+    @bp.get("/jobs/<job_id>")
+    def get_job_endpoint(job_id: str) -> tuple:
+        """Get job endpoint function."""
+        job = get_job(db_path, job_id)
+        if not job:
+            return jsonify({"error": "job_not_found"}), 404
+
+        return jsonify(_serialize_job(job)), 200
+
+    @bp.post("/jobs/<job_id>/cancel")
+    def cancel_job_endpoint(job_id: str) -> tuple:
+        """Request cooperative cancellation of a queued or running job."""
+        if not worker_manager.cancel_job(job_id):
+            if get_job(db_path, job_id) is None:
+                return jsonify({"error": "job_not_found"}), 404
+            return jsonify({"error": "job_not_running"}), 409
+        job = get_job(db_path, job_id)
+        return jsonify(_serialize_job(job)), 200
+
+    @bp.get("/jobs/<job_id>/progress")
+    def job_progress_endpoint(job_id: str) -> Response | tuple:
+        """Stream transient, job-scoped progress events as server-sent events."""
+        if not get_job(db_path, job_id):
+            return jsonify({"error": "job_not_found"}), 404
+        channel = worker_manager.subscribe_progress(job_id)
+
+        @stream_with_context
+        def events():
+            try:
+                while True:
+                    try:
+                        event = channel.get(timeout=1.0)
+                        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    except Exception:
+                        job = get_job(db_path, job_id)
+                        if not job or job["status"] not in {"queued", "running"}:
+                            yield "event: done\ndata: {}\n\n"
+                            break
+                        yield ": keep-alive\n\n"
+            finally:
+                worker_manager.unsubscribe_progress(job_id, channel)
+
+        return Response(events(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @bp.delete("/jobs/<job_id>")
+    def delete_job_endpoint(job_id: str) -> tuple:
+        """Delete one persisted conversation."""
+        if not delete_job(db_path, job_id):
+            return jsonify({"error": "job_not_found"}), 404
+        return jsonify({"deleted": job_id}), 200
+
+    @bp.post("/jobs/<job_id>/respond")
+    def respond_job_endpoint(job_id: str) -> tuple:
+        """Respond job endpoint function."""
+        body = request.get_json(silent=True) or {}
+        response_text = body.get("response")
+        if not response_text or not isinstance(response_text, str):
+            return jsonify({"error": "'response' (string) is required."}), 400
+
+        try:
+            updated_job = submit_human_response(db_path, job_id, response_text)
+        except ValueError as exc:
+            if str(exc) == "job_not_resumable":
+                return jsonify({"error": "job_not_resumable"}), 409
+            return jsonify({"error": "invalid_job_state"}), 409
+
+        if not updated_job:
+            return jsonify({"error": "job_not_found"}), 404
+
+        steering_queued = updated_job.get("status") == "running"
+        if not steering_queued:
+            worker_manager.enqueue(job_id)
+        response_payload = _serialize_job(updated_job)
+        if steering_queued:
+            response_payload["steering_queued"] = True
+        return jsonify(response_payload), 200
+
+    return bp

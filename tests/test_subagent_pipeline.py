@@ -1,0 +1,118 @@
+"""End-to-end delegated child execution through the background job worker."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import agent_backend.app.agent.loop as loop_module
+from agent_backend.app.agent.mcp_client import MCPClientManager
+from agent_backend.app.database import get_job, init_db, update_job
+from agent_backend.app.worker import JobWorkerManager
+
+
+def _pipeline_child_target(result_pipe, **kwargs) -> None:  # noqa: ANN001
+    """Test process target that performs a visible filesystem task."""
+    child_id = kwargs["child_job_id"]
+    path = Path(kwargs["working_path"])
+    child = get_job(kwargs["db_path"], child_id)
+    assert child is not None
+    slow = "slow child" in child["prompt"]
+    if slow:
+        time.sleep(2.0)
+    marker_name = "slow-child-result.txt" if slow else "fast-child-result.txt"
+    marker = path / marker_name
+    marker.write_text(
+        json.dumps({
+            "goal": child["prompt"],
+            "categories": child["selected_categories"],
+            "thinking_level": child["thinking_level"],
+            "cwd": os.getcwd(),
+            "pid": os.getpid(),
+        }),
+        encoding="utf-8",
+    )
+    update_job(
+        kwargs["db_path"],
+        child_id,
+        status="completed",
+        history=child["history"] + [{"role": "assistant", "content": f"Created {marker_name}."}],
+        output=f"Created {marker_name}.",
+        error=None,
+    )
+    result_pipe.send({"status": "completed", "output": f"Created {marker_name}."})
+    result_pipe.close()
+
+
+def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monkeypatch) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    mcp = MCPClientManager()
+    mcp.load({})
+    manager = JobWorkerManager(
+        db_path=db_path,
+        mcp_client=mcp,
+        worker_count=1,
+        subagent_process_target=_pipeline_child_target,
+    )
+    monkeypatch.setattr(MCPClientManager, "capability_categories", lambda _self: ["file_management"])
+    fast_marker = tmp_path / "fast-child-result.txt"
+    slow_marker = tmp_path / "slow-child-result.txt"
+    seen: dict[str, object] = {"calls": 0}
+
+    from agent_backend.app.database import create_job
+
+    parent = create_job(db_path, prompt="Delegate two tasks, then validate both results.")
+
+    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):  # noqa: ANN001
+        del kwargs
+        seen["calls"] = int(seen["calls"]) + 1
+        summaries = [
+            item for item in history
+            if item.get("role") == "assistant" and str(item.get("content", "")).startswith("Subagent result (")
+        ]
+        if not summaries:
+            receipts = []
+            for goal in (
+                "Create fast child result with execution settings.",
+                "Create slow child result with execution settings.",
+            ):
+                receipts.append(spawn_subagent_callback({
+                    "goal": goal,
+                    "categories": ["file_management"],
+                    "working_path": str(tmp_path),
+                    "thinking_level": "high",
+                }))
+            seen["receipts"] = receipts
+            return {"status": "completed", "history": history, "output": "Children launched."}
+        if len(summaries) == 1:
+            assert fast_marker.is_file()
+            assert not slow_marker.exists()
+            seen["independent_resume"] = True
+            return {"status": "completed", "history": history, "output": "Validated fast child result."}
+        assert fast_marker.is_file() and slow_marker.is_file()
+        details = [json.loads(path.read_text(encoding="utf-8")) for path in (fast_marker, slow_marker)]
+        assert all(item["categories"] == ["file_management"] for item in details)
+        assert all(item["thinking_level"] == "high" for item in details)
+        assert all(item["cwd"] == str(tmp_path) for item in details)
+        assert all(item["pid"] != os.getpid() for item in details)
+        assert len({item["pid"] for item in details}) == 2
+        seen["validated"] = True
+        return {"status": "completed", "history": history, "output": "Validated both child results."}
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
+    manager._run_job(parent["id"])
+
+    stored = get_job(db_path, parent["id"])
+    assert stored is not None and stored["status"] == "completed"
+    assert stored["output"] == "Validated both child results."
+    assert seen["validated"] is True
+    assert seen["independent_resume"] is True
+    assert int(seen["calls"]) >= 3
+    from agent_backend.app.database import list_subagent_jobs
+    children = list_subagent_jobs(db_path, parent["id"])
+    assert len(children) == 2
+    assert all(child["status"] == "completed" for child in children)
+    assert all(child["working_path"] == str(tmp_path) for child in children)

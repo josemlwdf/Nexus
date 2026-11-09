@@ -1,0 +1,613 @@
+"""Layout and rendering base class for Nexus TUI."""
+
+from __future__ import annotations
+import asyncio
+import json
+from typing import Any, Iterable
+from rich import box
+from rich.markup import escape
+from rich.panel import Panel
+from rich.text import Text
+from textual.app import App, ComposeResult, SystemCommand
+from textual.containers import Horizontal, Vertical
+from textual.screen import Screen
+from textual.widgets import Button, Label, ListView, RichLog
+from agent_backend.app.agent.tool_messages import format_tool_usage_system_message
+from ..shared import (
+    BACKGROUND_COLOR,
+    CARD_BACKGROUND_COLOR,
+    ERROR_COLOR,
+    GOLD_COLOR,
+    STATUS_COLOR,
+    SYSTEM_MESSAGE_BACKGROUND_COLOR,
+    MUTED_COLOR,
+    TEXT_COLOR,
+    USER_MESSAGE_BACKGROUND_COLOR,
+    ConversationEntry,
+    JobState,
+    filter_slash_commands,
+    format_model_display_name,
+    highlight,
+)
+from .widgets import ConfirmationPanel, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, SelectablePanel, SlashCommandItem
+
+
+class NexusPresentation(App):
+    """Layout and rendering layer for Nexus TUI."""
+    TITLE = "Nexus Agent Control"
+    SUB_TITLE = ""
+    ENABLE_COMMAND_PALETTE = True
+    CSS_PATH = "nexus.tcss"
+
+    def get_system_commands(self, screen: Screen) -> Iterable[SystemCommand]:
+        """Return system commands excluding theme switching."""
+        for command in super().get_system_commands(screen):
+            if command.title.lower() != "theme":
+                yield command
+
+    def action_change_theme(self) -> None:
+        """Disabled: only configured colors are used."""
+        pass
+
+    def _write_log_message(
+        self,
+        log: RichLog,
+        message: str | Text,
+        *,
+        scroll_end: bool = False,
+        style: str | None = None,
+    ) -> None:
+        """Write a bordered message to the conversation log."""
+        renderable = Text.from_markup(message) if isinstance(message, str) else message
+        log.write(
+            Panel(
+                renderable,
+                box=box.ROUNDED,
+                border_style=STATUS_COLOR,
+                padding=(0, 1),
+                style=style or "",
+                expand=True,
+            ),
+            scroll_end=scroll_end,
+        )
+
+    def compose(self) -> ComposeResult:
+        """Compose TUI layout."""
+        with Horizontal(id="topbar"):
+            yield Label("NEXUS", id="brand-name")
+            yield Label("AGENT CONTROL", id="brand-subtitle")
+            yield Label("Connecting", id="connection-status")
+        with Horizontal(id="workspace"):
+            with Vertical(id="sidebar"):
+                yield Label("SESSIONS 00", id="jobs-heading")
+                yield ListView(id="job-list")
+            with Vertical(id="main-pane"):
+                yield Label("Select a session or start a new task", id="cli-header")
+                yield Label("─" * 72, id="cli-divider")
+                yield InlineTextInputPanel(id="inline-text-input")
+                yield ConfirmationPanel(id="confirmation-panel")
+                yield SelectablePanel(
+                    "Slash commands",
+                    id="slash-overlay",
+                    heading_id="command-menu-heading",
+                    list_id="slash-command-list",
+                )
+                yield SelectablePanel(
+                    "Select an available model",
+                    id="model-picker",
+                    heading_id="model-picker-heading",
+                    list_id="model-list",
+                )
+                yield SelectablePanel(
+                    "Copy a message",
+                    id="copy-message-panel",
+                    heading_id="copy-message-heading",
+                    list_id="copy-message-list",
+                )
+                yield Label(
+                    "↑/↓ Select · Enter Copy · Esc Back",
+                    id="copy-message-hints",
+                )
+                yield SelectablePanel("Question", id="question-panel", heading_id="question-heading", list_id="question-list")
+                yield RichLog(id="log-output", highlight=True, markup=True, wrap=True)
+                with Vertical(id="prompt-box"):
+                    with Horizontal():
+                        yield Label("PROMPT", id="prompt-heading")
+                        yield Label("", id="answer-model")
+                        with Vertical(id="token-indicators"):
+                            yield Label("", id="context-indicator")
+                            yield Label("", id="session-token-indicator")
+                        yield Label("NORMAL MODE", id="prompt-mode")
+                    with Horizontal(id="prompt-input-region"):
+                        yield PromptTextArea("", id="command-input")
+                    yield Label(
+                        f"[bold {highlight}]Enter[/] [{TEXT_COLOR}]Submit[/] · "
+                        f"[bold {highlight}]Ctrl+Esc[/] [{TEXT_COLOR}]Stop[/] · "
+                        f"[{TEXT_COLOR}]↑/↓[/] [{TEXT_COLOR}]Prompt history[/] · "
+                        f"[bold {highlight}]Ctrl+Del[/] "
+                        f"[{TEXT_COLOR}]Delete selected session[/]",
+                        id="prompt-hints",
+                    )
+                    yield Label(
+                        "Type / to browse commands",
+                        id="command-hints",
+                    )
+                yield Label("", id="status-hints")
+
+
+    def _render_job_list(self) -> None:
+        """Render sidebar list of known jobs."""
+        list_view = self.query_one("#job-list", ListView)
+        list_view.clear()
+        self.query_one("#jobs-heading", Label).update(
+            f"SESSIONS {len(self.job_order):02d}"
+        )
+        for job_id in self.job_order:
+            job = self.jobs.get(job_id)
+            if not job:
+                continue
+            marker, color, status = {
+                "queued": ("◌", STATUS_COLOR, "Queued"),
+                "running": ("●", STATUS_COLOR, "Running"),
+                "awaiting_input": ("!", STATUS_COLOR, "Waiting for input"),
+                "completed": ("✓", highlight, "Completed"),
+                "failed": ("×", ERROR_COLOR, "Failed"),
+                "cancelled": ("■", MUTED_COLOR, "Stopped"),
+            }.get(job.status, ("·", MUTED_COLOR, job.status.title()))
+            summary = "Active session" if job.status in {"running", "awaiting_input"} else ""
+            label = (
+                f"{marker}  {escape(job.id[:8])}\n"
+                f"[{color}]● {escape(status)}[/]\n"
+                f"[dim]{summary}[/dim]"
+            )
+            list_view.append(JobItem(job.id, label))
+        if self.active_job_id in self.job_order:
+            list_view.index = self.job_order.index(self.active_job_id)
+
+
+    def _display_role(self, role: str) -> str:
+        """Map backend message roles to display names."""
+        if role == "user":
+            return "think"
+        if role == "assistant":
+            return "nexus"
+        return role
+
+
+    def _render_job(self, job: JobState) -> None:
+        """Render selected job details in log panel."""
+        if getattr(self, "_log_view_mode", "conversation") != "conversation":
+            return
+        log = self.query_one("#log-output", RichLog)
+        title = self.query_one("#cli-header", Label)
+        title.update(
+            f"{escape(job.id[:8])}    [{self._job_status_color(job.status)}]"
+            f" {escape(job.status.replace('_', ' ').upper())}[/]"
+        )
+        # This label represents the configured model for the next prompt. It
+        # must not be reset to the model recorded on an older assistant reply.
+        model_name = format_model_display_name(self._selected_model_name)
+        model_label = self.query_one("#answer-model", Label)
+        if model_name:
+            model_label.update(
+                f"[{TEXT_COLOR}] ([/][{highlight}]{escape(model_name)}[/]"
+                f"[{TEXT_COLOR}])[/]"
+            )
+            model_label.styles.display = "block"
+        else:
+            model_label.update("")
+            model_label.styles.display = "none"
+        previous_scroll_y = log.scroll_y
+        is_new_displayed_job = job.id != self._displayed_job_id
+        scroll_messages = [
+            (role, str(item.get("content") or ""))
+            for item in job.history
+            if (role := str(item.get("role", "unknown"))) in {"user", "assistant"}
+            and item.get("content")
+            and not item.get("is_question_answer")
+        ]
+        previous_scroll_messages = (
+            getattr(self, "_rendered_scroll_messages", [])
+            if not is_new_displayed_job
+            else []
+        )
+        has_new_message = not is_new_displayed_job and any(
+            index >= len(previous_scroll_messages)
+            or previous_scroll_messages[index] != message
+            for index, message in enumerate(scroll_messages)
+        )
+        should_scroll_to_bottom = has_new_message or self._pending_prompt_scroll
+        self._pending_prompt_scroll = False
+        log.clear()
+        history = job.history
+
+        tool_calls: dict[str, dict[str, Any]] = {}
+        for entry in history:
+            if isinstance(entry, dict) and entry.get("role") == "assistant":
+                for call in entry.get("tool_calls") or []:
+                    if isinstance(call, dict) and call.get("id"):
+                        tool_calls[str(call["id"])] = call
+
+        for item in history:
+            role = str(item.get("role", "unknown"))
+            content = item.get("content") or ""
+
+            if item.get("is_question_answer"):
+                continue
+
+            # A question request has no visible assistant text and its tool
+            # response is intentionally hidden. Render the prompt itself so
+            # the transcript still explains why it is waiting for the user.
+            if role == "assistant" and not content:
+                for call in item.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    if function.get("name") != "ask_question":
+                        continue
+                    raw_arguments = function.get("arguments") or {}
+                    try:
+                        question_args = (
+                            json.loads(raw_arguments)
+                            if isinstance(raw_arguments, str)
+                            else raw_arguments
+                        )
+                    except (TypeError, ValueError):
+                        question_args = {}
+                    question_text = (
+                        question_args.get("question")
+                        if isinstance(question_args, dict)
+                        else None
+                    )
+                    if not isinstance(question_text, str) or not question_text:
+                        continue
+                    question_message = Text()
+                    question_message.append("SYSTEM\n", style=f"{GOLD_COLOR} bold")
+                    question_message.append("ask_question: ", style=f"{highlight} bold")
+                    question_message.append(question_text, style=TEXT_COLOR)
+                    self._write_log_message(
+                        log,
+                        question_message,
+                        scroll_end=False,
+                        style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
+                    )
+                continue
+
+            if role == "tool":
+                call_id = str(item.get("tool_call_id") or "")
+                raw_result = str(content)
+                failed = False
+                result_data: Any = {}
+                try:
+                    result_data = json.loads(raw_result)
+                    failed = isinstance(result_data, dict) and (
+                        bool(result_data.get("error")) or
+                        str(result_data.get("status", "")).lower() in {"error", "failed"}
+                    )
+                except Exception:
+                    pass
+                error_count = result_data.get("error_count") if failed and isinstance(result_data, dict) else None
+                marker = (
+                    f"✗ ERROR ({error_count})"
+                    if failed and error_count is not None
+                    else "✗ ERROR" if failed else "✓ SUCCESS"
+                )
+                call = tool_calls.get(call_id, {})
+                function = call.get("function") or {}
+                function_name = str(function.get("name") or "tool")
+                raw_arguments = function.get("arguments") or {}
+                try:
+                    arguments = (
+                        json.loads(raw_arguments)
+                        if isinstance(raw_arguments, str)
+                        else raw_arguments
+                    )
+                except (TypeError, ValueError):
+                    arguments = {}
+                message = Text()
+                usage = format_tool_usage_system_message(
+                    function_name,
+                    arguments if isinstance(arguments, dict) else {},
+                )
+                if usage:
+                    try:
+                        message.append_text(Text.from_markup(usage))
+                    except Exception:
+                        message.append(usage, style=TEXT_COLOR)
+                    message.append("  ")
+                message.append(
+                    marker,
+                    style=f"{ERROR_COLOR if failed else STATUS_COLOR} bold",
+                )
+                self._write_log_message(log, message, scroll_end=False, style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}")
+                continue
+
+            # Ignore legacy synthetic notices; stored tool_usage entries render above.
+            if role == "system" and str(content).startswith("Agent used "):
+                continue
+
+            reasoning = item.get("reasoning_content") if role == "assistant" else None
+            if not content and not (isinstance(reasoning, str) and reasoning):
+                continue
+            label = self._display_role(role).upper()
+            color = (
+                highlight
+                if role == "user"
+                else STATUS_COLOR
+                if role == "assistant"
+                else GOLD_COLOR
+                if role == "system"
+                else MUTED_COLOR
+            )
+            message = Text()
+            message.append(label, style=f"{color} bold")
+            item_model = item.get("model") if role == "assistant" else None
+            item_provider = item.get("provider") if role == "assistant" else None
+            display_model = format_model_display_name(
+                item_model if isinstance(item_model, str) else None,
+                provider=item_provider if isinstance(item_provider, str) else None,
+            )
+            if role == "assistant" and display_model:
+                message.append(" (", style=TEXT_COLOR)
+                message.append(display_model, style=highlight)
+                message.append(")", style=TEXT_COLOR)
+            message.append("\n")
+            if not content and isinstance(reasoning, str) and reasoning:
+                message.append(reasoning, style=TEXT_COLOR)
+            if role == "system":
+                try:
+                    message.append_text(Text.from_markup(str(content)))
+                except Exception:
+                    message.append(str(content), style=TEXT_COLOR)
+            elif role != "assistant" or content:
+                message.append(str(content), style=TEXT_COLOR)
+
+            panel_background = (
+                CARD_BACKGROUND_COLOR
+                if role == "assistant"
+                else USER_MESSAGE_BACKGROUND_COLOR
+                if role == "user"
+                else SYSTEM_MESSAGE_BACKGROUND_COLOR
+            )
+            self._write_log_message(
+                log,
+                message,
+                scroll_end=False,
+                style=f"on {panel_background}",
+            )
+        for system_message in getattr(self, "_system_messages", {}).get(job.id, []):
+            try:
+                self._render_system_message(
+                    Text.from_markup(system_message), scroll_to_bottom=False
+                )
+            except Exception:
+                self._render_system_message(
+                    Text(system_message), scroll_to_bottom=False
+                )
+        if job.status in {"queued", "running"}:
+            generating_model = format_model_display_name(self._selected_model_name) or "model"
+            dots = "." * (self._generating_frame + 1)
+            message = Text()
+            message.append("NEXUS", style=f"{STATUS_COLOR} bold")
+            message.append(f" (", style=TEXT_COLOR)
+            message.append(f"{generating_model}", style=highlight)
+            message.append(f")\n\n", style=TEXT_COLOR)
+            message.append(f"Generating{dots}", style=TEXT_COLOR)
+            self._write_log_message(
+                log,
+                message,
+                scroll_end=False,
+                style=f"on {CARD_BACKGROUND_COLOR}",
+            )
+        if job.error:
+            self._write_log_message(
+                log,
+                f"[{ERROR_COLOR}][bold]Error:[/bold] "
+                f"{escape(str(job.error))}[/{ERROR_COLOR}]",
+                scroll_end=False,
+            )
+        self._render_question_panel(job)
+        self._displayed_job_id = job.id
+        self._rendered_scroll_messages = scroll_messages
+        if should_scroll_to_bottom:
+            log.call_after_refresh(self._scroll_log_to_bottom, log)
+        else:
+            log.call_after_refresh(
+                self._restore_log_scroll, log, previous_scroll_y
+            )
+        self._update_status_hints()
+        self._update_context_indicator(job)
+
+
+    def _show_inline_text_input(
+        self, title: str, placeholder: str, value: str = ""
+    ) -> None:
+        """Show the reusable inline input and focus its single-line editor."""
+        panel = self.query_one("#inline-text-input", InlineTextInputPanel)
+        panel.configure(title, placeholder, value)
+        panel.styles.display = "block"
+        panel.query_one("#inline-input").focus()
+
+
+    def _hide_inline_text_input(self, *, restore_focus: bool) -> None:
+        """Hide inline text entry and optionally return focus to the prompt."""
+        self.query_one("#inline-text-input", InlineTextInputPanel).styles.display = "none"
+        if restore_focus:
+            self._focus_prompt()
+
+
+    @staticmethod
+    def _scroll_log_to_bottom(log: RichLog) -> None:
+        """Scroll to the newest log content."""
+        log.scroll_to(y=log.max_scroll_y, animate=False, force=True)
+
+    @staticmethod
+    def _restore_log_scroll(log: RichLog, scroll_y: int) -> None:
+        """Preserve the reader's position after rebuilding an unchanged transcript."""
+        log.scroll_to(y=scroll_y, animate=False, force=True)
+
+
+    @staticmethod
+    def _job_status_color(status: str) -> str:
+        """Map job state to its semantic accent color."""
+        return {
+            "queued": STATUS_COLOR,
+            "running": STATUS_COLOR,
+            "awaiting_input": STATUS_COLOR,
+            "completed": highlight,
+            "failed": ERROR_COLOR,
+            "cancelled": MUTED_COLOR,
+        }.get(status, MUTED_COLOR)
+
+
+    @staticmethod
+    def _estimate_request_tokens(
+        history: list[dict],
+        *,
+        model: str | None = None,
+    ) -> int:
+        """Estimate how many tokens the current history occupies.
+
+        Uses litellm.token_counter when available, otherwise falls back to
+        a character-count heuristic (len(json) // 4).
+        """
+        if not history:
+            return 0
+        try:
+            from litellm import token_counter as _tc
+            if _tc is not None and model:
+                return int(_tc(model=model, messages=history))
+        except Exception:
+            pass
+        try:
+            import json as _json
+            return max(1, len(_json.dumps(history, ensure_ascii=False)) // 4)
+        except Exception:
+            return 0
+
+    def _update_context_indicator(self, job: JobState | None = None) -> None:
+        """Refresh the context-window usage label in the prompt box."""
+        indicator = self._safe_query_one("#context-indicator")
+        session_indicator = self._safe_query_one("#session-token-indicator")
+        if session_indicator is not None:
+            session_indicator.styles.display = "none" if job is None else "block"
+        if indicator is None:
+            return
+        if job is None:
+            indicator.update("")
+            indicator.styles.display = "none"
+            return
+
+        def _fmt_k(n: int) -> str:
+            """Format a token count compactly: 1500 → '1.5k', 42000 → '42k'."""
+            if n < 1000:
+                return str(n)
+            if n < 10_000:
+                return f"{n / 1000:.1f}k"
+            return f"{n // 1000}k"
+
+        tokens = job.latest_request_tokens
+        estimated_tokens = job.latest_request_estimated
+        if tokens is None:
+            if job.history:
+                tokens = self._estimate_request_tokens(
+                    job.history, model=getattr(self, "_selected_model_name", None)
+                )
+                estimated_tokens = True
+            else:
+                tokens = 0
+                estimated_tokens = False
+        limit: int | None = getattr(self, "_selected_model_context_window", None)
+
+        if limit:
+            pct = int(tokens / limit * 100)
+            text = f"ctx {'~' if estimated_tokens else ''}{_fmt_k(tokens)}/{_fmt_k(limit)} {pct}%"
+            if pct >= 85:
+                color = ERROR_COLOR
+            elif pct >= 60:
+                color = GOLD_COLOR
+            else:
+                color = MUTED_COLOR
+        else:
+            text = f"ctx {'~' if estimated_tokens else ''}{_fmt_k(tokens)}"
+            color = MUTED_COLOR
+
+        indicator.update(f"[{color}]{text}[/]")
+        indicator.styles.display = "block"
+        self._update_session_token_label(session_indicator, job, color)
+
+    def _update_session_token_label(self, indicator, job: JobState | None, color: str) -> None:
+        if indicator is None or job is None:
+            return
+
+        def _fmt_total(n: int) -> str:
+            if n < 1000:
+                return f"{n:,}"
+            return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+
+        if job.total_tokens is None:
+            if job.history:
+                total = self._estimate_request_tokens(
+                    job.history, model=getattr(self, "_selected_model_name", None)
+                )
+                value = f"~{_fmt_total(total)}"
+            else:
+                value = "0"
+        else:
+            value = f"{'~' if job.usage_estimated else ''}{_fmt_total(job.total_tokens)}"
+        indicator.update(f"[{color}]Total: {value} tokens[/]")
+
+    def _update_slash_overlay(self, input_text: str) -> None:
+        """Filter and display command suggestions for slash-prefixed input."""
+        self._filtered_slash_commands = filter_slash_commands(
+            self._slash_commands, input_text
+        )
+        if not self._filtered_slash_commands:
+            self._hide_slash_overlay()
+            return
+        self._slash_selected_index = min(
+            self._slash_selected_index, len(self._filtered_slash_commands) - 1
+        )
+        self._render_slash_overlay()
+        self.query_one("#slash-overlay", SelectablePanel).styles.display = "block"
+
+
+    def _hide_slash_overlay(self) -> None:
+        """Hide and clear slash command suggestions."""
+        try:
+            self.query_one("#slash-overlay", SelectablePanel).styles.display = "none"
+            self.query_one("#slash-command-list", ListView).clear()
+        except Exception:
+            return
+        self._slash_selected_index = 0
+
+
+    def _is_slash_overlay_visible(self) -> bool:
+        """Return whether command suggestions are currently visible."""
+        return self.query_one("#slash-overlay", SelectablePanel).styles.display != "none"
+
+
+    def _render_slash_overlay(self) -> None:
+        """Render the filtered slash command list."""
+        list_view = self.query_one("#slash-command-list", ListView)
+        list_view.clear()
+        for index, (command, description) in enumerate(self._filtered_slash_commands):
+            list_view.append(
+                SlashCommandItem(
+                    command,
+                    description,
+                    selected=index == self._slash_selected_index,
+                )
+            )
+        list_view.index = self._slash_selected_index
+
+
+    def _update_status_hints(self) -> None:
+        """Refresh persistent action/status hints text."""
+        connection = "connected" if self._is_connected is not False else "disconnected"
+        active_status: str = "none"
+        if self.active_job_id and (active := self.jobs.get(self.active_job_id)):
+            active_status = f"{active.id[:8]}:{active.status}"
+        hint = f"Esc back · {connection} · active {active_status}"
+        try:
+            self.query_one("#status-hints", Label).update(hint)
+        except Exception:
+            return
