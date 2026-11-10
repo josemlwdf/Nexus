@@ -111,6 +111,18 @@ def init_db(db_path: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_model_requests_job_id "
             "ON model_requests(job_id, id)"
         )
+        conn.execute("""CREATE TABLE IF NOT EXISTS execution_registry (
+            id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, objective TEXT NOT NULL,
+            resource_ids TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL,
+            dependencies TEXT NOT NULL DEFAULT '[]', verification TEXT, result TEXT,
+            child_job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_execution_registry_conversation ON execution_registry(conversation_id, created_at)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS execution_registry_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, registry_job_id TEXT NOT NULL,
+            changes TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_execution_registry_history_job ON execution_registry_history(registry_job_id,id)")
         request_columns = {row["name"] for row in conn.execute("PRAGMA table_info(model_requests)")}
         for name, declaration in (("input_tokens", "INTEGER"), ("output_tokens", "INTEGER"),
                                   ("input_estimated", "INTEGER NOT NULL DEFAULT 1"),
@@ -252,7 +264,7 @@ def mark_interrupted_subagents_failed(db_path: str) -> list[dict[str, Any]]:
 def append_subagent_summary(
     db_path: str, parent_job_id: str, child_job_id: str, summary: str
 ) -> bool:
-    """Append one child result to parent history, guarded against duplicate delivery."""
+    """Store one child result as internal parent context, guarded against duplicates."""
     with _DB_LOCK, db_connection(db_path) as conn:
         child = conn.execute(
             "SELECT parent_job_id,status,error,output FROM jobs WHERE id=?", (child_job_id,)
@@ -263,12 +275,19 @@ def append_subagent_summary(
         if not child or child["parent_job_id"] != parent_job_id or not parent:
             return False
         history = json.loads(parent["history"] or "[]")
-        marker = f"Subagent result ({child_job_id}):"
-        if any(item.get("role") == "assistant" and str(item.get("content", "")).startswith(marker)
-               for item in history if isinstance(item, dict)):
+        if any(
+            item.get("system_type") == "subagent_result"
+            and item.get("child_job_id") == child_job_id
+            for item in history if isinstance(item, dict)
+        ):
             return False
         detail = summary or child["output"] or child["error"] or "No summary returned."
-        history.append({"role": "assistant", "content": f"{marker}\n{detail}"})
+        history.append({
+            "role": "assistant",
+            "system_type": "subagent_result",
+            "child_job_id": child_job_id,
+            "content": f"Subagent result ({child_job_id}):\n{detail}",
+        })
         # Live workers keep ownership of running parents; restart recovery
         # explicitly requeues stale parents after collecting child failures.
         next_status = parent["status"]
@@ -282,15 +301,117 @@ def append_subagent_summary(
 def delete_job(db_path: str, job_id: str) -> bool:
     """Delete one persisted job and return whether it existed."""
     with _DB_LOCK, db_connection(db_path) as conn:
+        registry_ids = [r[0] for r in conn.execute("SELECT id FROM execution_registry WHERE conversation_id=?", (job_id,)).fetchall()]
+        if registry_ids:
+            placeholders = ",".join("?" for _ in registry_ids)
+            conn.execute(f"DELETE FROM execution_registry_history WHERE registry_job_id IN ({placeholders})", registry_ids)
+        conn.execute("DELETE FROM execution_registry WHERE conversation_id = ?", (job_id,))
         conn.execute("DELETE FROM steering_messages WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM model_requests WHERE job_id = ?", (job_id,))
         cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
     return cursor.rowcount > 0
 
 
+def manage_execution_registry(db_path: str, conversation_id: str, action: str, **args: Any) -> dict[str, Any]:
+    """Validate and execute one conversation-scoped registry operation."""
+    allowed = {"action", "conversation_id", "id", "objective", "resource_ids", "status", "dependencies", "verification", "result"}
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        raise ValueError("invalid_conversation_id")
+    if set(args) - (allowed - {"action", "conversation_id"}):
+        raise ValueError("invalid_fields")
+    if action not in {"list", "get", "create", "update"}:
+        raise ValueError("invalid_action")
+    if get_job(db_path, conversation_id) is None:
+        raise ValueError("conversation_not_found")
+    conversation = get_job(db_path, conversation_id)
+    if conversation.get("parent_job_id") is not None:
+        raise ValueError("conversation_not_found")
+    if action in {"get", "update"} and (not isinstance(args.get("id"), str) or not args["id"].strip()):
+        raise ValueError("registry_id_required")
+    if action == "create" and set(args) - {"objective", "resource_ids", "status", "dependencies", "verification", "result"}:
+        raise ValueError("invalid_fields")
+    if action == "update" and set(args) - {"id", "objective", "resource_ids", "status", "dependencies", "verification", "result"}:
+        raise ValueError("invalid_fields")
+    if action == "list" and args:
+        raise ValueError("invalid_fields")
+    if action == "get" and set(args) != {"id"}:
+        raise ValueError("invalid_fields")
+    if action == "create":
+        objective = args.get("objective")
+        if not isinstance(objective, str) or not objective.strip(): raise ValueError("invalid_objective")
+        status = args.get("status", "planned")
+        if not isinstance(status, str) or not status.strip(): raise ValueError("invalid_status")
+        for key in ("verification", "result"):
+            if key in args and args[key] is not None and not isinstance(args[key], str): raise ValueError("invalid_" + key)
+        rid = str(uuid.uuid4()); now = _utc_now_iso()
+        resources = args.get("resource_ids", []); deps = args.get("dependencies", [])
+        if not isinstance(resources, list) or not all(isinstance(x,str) and x.strip() for x in resources): raise ValueError("invalid_resource_ids")
+        if not isinstance(deps, list) or not all(isinstance(x,str) and x.strip() for x in deps): raise ValueError("invalid_dependencies")
+        with _DB_LOCK, db_connection(db_path) as conn:
+            conn.execute("INSERT INTO execution_registry VALUES (?,?,?,?,?,?,?,?,?,?,?)", (rid,conversation_id,objective.strip(),json.dumps(resources),status,json.dumps(deps),args.get("verification"),args.get("result"),None,now,now))
+            conn.execute("INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",(rid,json.dumps(args),now))
+        action, args = "get", {"id": rid}
+    with db_connection(db_path) as conn:
+        if action == "list":
+            rows = conn.execute("SELECT * FROM execution_registry WHERE conversation_id=? ORDER BY created_at,id",(conversation_id,)).fetchall()
+            return {"jobs": [_registry_view(conn, row) for row in rows], "coordination": _registry_coordination(rows)}
+        row = conn.execute("SELECT * FROM execution_registry WHERE conversation_id=? AND id=?",(conversation_id,args["id"])).fetchone()
+    if not row: raise ValueError("registry_job_not_found")
+    if action == "get":
+        with db_connection(db_path) as conn: return _registry_view(conn,row)
+    changes = {k:v for k,v in args.items() if k != "id"}
+    if not changes: raise ValueError("no_updates")
+    now = _utc_now_iso()
+    for key in ("resource_ids", "dependencies"):
+        if key in changes:
+            if not isinstance(changes[key],list) or not all(isinstance(x,str) and x.strip() for x in changes[key]): raise ValueError("invalid_"+key)
+            changes[key] = json.dumps(changes[key])
+    fields = {"objective","resource_ids","status","dependencies","verification","result"}
+    if set(changes)-fields: raise ValueError("invalid_fields")
+    if "objective" in changes and (not isinstance(changes["objective"],str) or not changes["objective"].strip()): raise ValueError("invalid_objective")
+    if "status" in changes and (not isinstance(changes["status"],str) or not changes["status"].strip()): raise ValueError("invalid_status")
+    for key in ("verification", "result"):
+        if key in changes and changes[key] is not None and not isinstance(changes[key],str): raise ValueError("invalid_" + key)
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("UPDATE execution_registry SET "+",".join(f"{k}=?" for k in changes)+",updated_at=? WHERE id=?",(*changes.values(),now,args["id"]))
+        conn.execute("INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",(args["id"],json.dumps(args),now))
+        row = conn.execute("SELECT * FROM execution_registry WHERE id=?",(args["id"],)).fetchone()
+        return _registry_view(conn,row)
+
+
+def link_child_execution(db_path: str, conversation_id: str, child_job_id: str, objective: str) -> str:
+    """Create the registry record for an automatically spawned worker."""
+    now = _utc_now_iso(); rid = str(uuid.uuid4())
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("INSERT INTO execution_registry VALUES (?,?,?,?,?,?,?,?,?,?,?)", (rid,conversation_id,objective,"[]","running","[]",None,None,child_job_id,now,now))
+        conn.execute("INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",(rid,json.dumps({"status":"running","child_job_id":child_job_id}),now))
+    return rid
+
+
+def _registry_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row); item["resource_ids"] = json.loads(item["resource_ids"]); item["dependencies"] = json.loads(item["dependencies"])
+    item["history"] = [dict(h) for h in conn.execute("SELECT changes,created_at FROM execution_registry_history WHERE registry_job_id=? ORDER BY id",(item["id"],))]
+    item["unresolved_dependencies"] = [d for d in item["dependencies"] if not conn.execute("SELECT 1 FROM execution_registry WHERE id=? AND conversation_id=?",(d,item["conversation_id"])).fetchone()]
+    child = conn.execute("SELECT status,output,error FROM jobs WHERE id=?",(item["child_job_id"],)).fetchone() if item["child_job_id"] else None
+    item["worker"] = dict(child) if child else None
+    return item
+
+
+def _registry_coordination(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    owners: dict[str,list[str]] = {}; ids={r["id"] for r in rows}
+    unresolved=[]
+    for r in rows:
+        for resource in json.loads(r["resource_ids"]): owners.setdefault(resource,[]).append(r["id"])
+        for dep in json.loads(r["dependencies"]):
+            if dep not in ids: unresolved.append({"job_id":r["id"],"dependency":dep})
+    return {"overlapping_resources":{k:v for k,v in owners.items() if len(v)>1},"unresolved_dependencies":unresolved}
+
+
 def delete_all_jobs(db_path: str) -> int:
     """Delete all persisted jobs and return the number removed."""
     with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("DELETE FROM execution_registry_history")
+        conn.execute("DELETE FROM execution_registry")
         conn.execute("DELETE FROM steering_messages")
         conn.execute("DELETE FROM model_requests")
         cursor = conn.execute("DELETE FROM jobs")
@@ -434,7 +555,7 @@ def list_jobs_by_status(db_path: str, *, status: str) -> list[str]:
     """Return job IDs matching a given status."""
     with db_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT id FROM jobs WHERE status = ? ORDER BY created_at ASC", (status,)
+            "SELECT id FROM jobs WHERE status = ? AND parent_job_id IS NULL ORDER BY created_at ASC", (status,)
         ).fetchall()
     return [row["id"] for row in rows]
 
@@ -444,7 +565,7 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
     safe_limit = max(1, min(int(limit), 500))
     with db_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (safe_limit,)
+            "SELECT * FROM jobs WHERE parent_job_id IS NULL ORDER BY created_at DESC LIMIT ?", (safe_limit,)
         ).fetchall()
 
     jobs: list[dict[str, Any]] = []

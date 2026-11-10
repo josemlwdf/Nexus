@@ -75,7 +75,7 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
         seen["calls"] = int(seen["calls"]) + 1
         summaries = [
             item for item in history
-            if item.get("role") == "assistant" and str(item.get("content", "")).startswith("Subagent result (")
+            if item.get("system_type") == "subagent_result"
         ]
         if not summaries:
             receipts = []
@@ -117,13 +117,26 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
     assert int(seen["calls"]) >= 3
     from agent_backend.app.database import list_subagent_jobs
     children = list_subagent_jobs(db_path, parent["id"])
-    assert children == []
+    assert len(children) == 2
+    assert all(child["parent_job_id"] == parent["id"] for child in children)
+    from agent_backend.app.database import manage_execution_registry
+    registry = manage_execution_registry(db_path, parent["id"], "list")
+    linked = {entry["child_job_id"]: entry for entry in registry["jobs"] if entry["child_job_id"]}
+    assert set(linked) == {child["id"] for child in children}
+    assert all(entry["conversation_id"] == parent["id"] for entry in linked.values())
+    assert all(entry["worker"]["status"] == "completed" for entry in linked.values())
+    assert all(entry["status"] == "running" for entry in linked.values())
     summaries = [
         item["content"] for item in stored["history"]
-        if item.get("role") == "assistant" and item.get("content", "").startswith("Subagent result (")
+        if item.get("system_type") == "subagent_result"
     ]
     assert len(summaries) == 2
     assert all("Created " in summary for summary in summaries)
+    assert all(
+        item.get("role") == "assistant"
+        for item in stored["history"]
+        if item.get("system_type") == "subagent_result"
+    )
     assert not any(
         "subagent_interrupted_by_backend_restart" in item.get("content", "")
         for item in stored["history"]

@@ -36,6 +36,11 @@ from .tools.send_message import (
 )
 
 SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
+EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
+EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {"type":"object","properties":{
+    "action":{"type":"string","enum":["list","get","create","update"]},"conversation_id":{"type":"string"},"id":{"type":"string"},
+    "objective":{"type":"string"},"resource_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string"},
+    "dependencies":{"type":"array","items":{"type":"string"}},"verification":{},"result":{}},"required":["action","conversation_id"],"additionalProperties":False}
 NATIVE_TOOL_NAMES = tuple(
     sorted(
         (
@@ -43,6 +48,7 @@ NATIVE_TOOL_NAMES = tuple(
             SEND_MESSAGE_TOOL_NAME,
             SCRATCHPAD_TOOL_NAME,
             SPAWN_SUBAGENT_TOOL_NAME,
+            EXECUTION_REGISTRY_TOOL_NAME,
         )
     )
 )
@@ -934,6 +940,8 @@ def run_agent_loop(
     cancellation_checker: Callable[[], bool] | None = None,
     is_parent_agent: bool = False,
     spawn_subagent_callback: Callable[[dict[str, Any]], Any] | None = None,
+    execution_registry_callback: Callable[[dict[str, Any]], Any] | None = None,
+    execution_registry_conversation_id: str | None = None,
     handy_coder_categories: list[str] | None = None,
     handy_coder_capability_map: dict[str, list[str]] | None = None,
     coordinator_working_path: str | None = None,
@@ -997,6 +1005,8 @@ def run_agent_loop(
                 "name"
             ]
     if is_parent_agent:
+        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage execution coordination jobs for this conversation.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
+        tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
         # Coordinators retain their assembled native and MCP tools, and may
         # also delegate bounded tasks. Children receive the full MCP tool set
         # from the subagent runtime and never receive this tool.
@@ -1385,6 +1395,16 @@ def run_agent_loop(
                             })
                             _append_tool_usage_event(messages, call, result)
                             record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
+                            continue
+                        if raw_name == EXECUTION_REGISTRY_TOOL_NAME and is_parent_agent:
+                            if execution_registry_callback is None:
+                                raise ValueError("execution_registry_unavailable")
+                            if args.get("conversation_id") != execution_registry_conversation_id:
+                                raise ValueError("invalid_conversation_id")
+                            result = execution_registry_callback(args)
+                            messages.append({"role":"tool","tool_call_id":call.get("id"),"content":_message_content_to_text(result)})
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({"type":"tool_outcome","name":raw_name,"failed":False})
                             continue
                         if (
                             is_parent_agent

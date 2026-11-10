@@ -213,6 +213,10 @@ def test_init_db_migrates_existing_jobs_table(tmp_path) -> None:
     created = create_job(db_path, "legacy")
     assert get_job(db_path, created["id"])["pending_question"] is None
     assert get_job(db_path, created["id"])["scratchpad"] == ""
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry'").fetchone()
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry_history'").fetchone()
 
 
 def test_thinking_level_survives_creation_retrieval_and_resume(tmp_path) -> None:
@@ -371,3 +375,60 @@ def test_interrupted_subagents_are_failed_and_summaries_append_once(tmp_path) ->
     stored_parent = get_job(db_path, parent["id"])
     assert stored_parent["status"] == "queued"
     assert stored_parent["history"][-1]["content"].endswith("interrupted")
+    assert stored_parent["history"][-1]["role"] == "assistant"
+    assert stored_parent["history"][-1]["system_type"] == "subagent_result"
+def test_execution_registry_persists_reports_coordination_and_cascades(tmp_path):
+    from agent_backend.app.database import delete_job, db_connection, manage_execution_registry
+
+    db_path = str(tmp_path / "registry.db")
+    init_db(db_path)
+    conversation = create_job(db_path, "coordinate")
+    first = manage_execution_registry(db_path, conversation["id"], "create", objective="Build API", resource_ids=["src/api"], status="active")
+    second = manage_execution_registry(db_path, conversation["id"], "create", objective="Review API", resource_ids=["src/api"], dependencies=["missing"])
+    assert first["history"]
+    listing = manage_execution_registry(db_path, conversation["id"], "list")
+    assert listing["coordination"]["overlapping_resources"] == {"src/api": [first["id"], second["id"]]}
+    assert listing["coordination"]["unresolved_dependencies"] == [{"job_id": second["id"], "dependency": "missing"}]
+    manage_execution_registry(db_path, conversation["id"], "update", id=first["id"], status="done", result="verified")
+    init_db(db_path)
+    updated = manage_execution_registry(db_path, conversation["id"], "get", id=first["id"])
+    assert updated["status"] == "done" and updated["result"] == "verified" and len(updated["history"]) == 2
+    assert delete_job(db_path, conversation["id"])
+    with db_connection(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM execution_registry").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM execution_registry_history").fetchone()[0] == 0
+
+
+def test_execution_registry_rejects_invalid_action_fields_and_conversation(tmp_path):
+    from agent_backend.app.database import manage_execution_registry
+
+    db_path = str(tmp_path / "registry-invalid.db")
+    init_db(db_path)
+    conversation = create_job(db_path, "coordinate")
+    for action, kwargs, error in (("bogus", {}, "invalid_action"), ("create", {"objective":"x", "unexpected":1}, "invalid_fields")):
+        try:
+            manage_execution_registry(db_path, conversation["id"], action, **kwargs)
+        except ValueError as exc:
+            assert str(exc) == error
+        else:
+            raise AssertionError("invalid registry request accepted")
+    try:
+        manage_execution_registry(db_path, "unknown-conversation", "list")
+    except ValueError as exc:
+        assert str(exc) == "conversation_not_found"
+    else:
+        raise AssertionError("unknown conversation accepted")
+
+
+def test_execution_registry_exposes_linked_worker_state(tmp_path):
+    from agent_backend.app.database import create_subagent_job, link_child_execution, manage_execution_registry
+
+    db_path = str(tmp_path / "registry-worker.db")
+    init_db(db_path)
+    parent = create_job(db_path, "coordinate")
+    child = create_subagent_job(db_path, parent_job_id=parent["id"], goal="work", selected_categories=[], working_path=str(tmp_path), thinking_level="low")
+    registry_id = link_child_execution(db_path, parent["id"], child["id"], "work")
+    update_job(db_path, child["id"], status="completed", output="worker result")
+    view = manage_execution_registry(db_path, parent["id"], "get", id=registry_id)
+    assert view["status"] == "running"
+    assert view["worker"] == {"status": "completed", "output": "worker result", "error": None}

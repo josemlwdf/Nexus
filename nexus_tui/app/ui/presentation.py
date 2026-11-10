@@ -204,6 +204,11 @@ class NexusPresentation(App):
             if (role := str(item.get("role", "unknown"))) in {"user", "assistant"}
             and item.get("content")
             and not item.get("is_question_answer")
+            and item.get("system_type") != "subagent_result"
+            and not (
+                role == "assistant"
+                and str(item.get("content", "")).startswith("Subagent result (")
+            )
         ]
         previous_scroll_messages = (
             getattr(self, "_rendered_scroll_messages", [])
@@ -354,6 +359,10 @@ class NexusPresentation(App):
 
             # Tool events render with their matched result; legacy notices are ignored.
             if role == "system" and item.get("system_type") == "tool_usage":
+                continue
+            if item.get("system_type") == "subagent_result":
+                continue
+            if role == "assistant" and str(content).startswith("Subagent result ("):
                 continue
             if role == "system" and str(content).startswith("Agent used "):
                 continue

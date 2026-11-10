@@ -15,6 +15,7 @@ def load_agent_prompts(config_path: str) -> dict[str, str]:
 
     sections: dict[str, list[str]] = {}
     current: str | None = None
+    
     for line in content.splitlines():
         if line.startswith("## "):
             heading = line[3:].strip()

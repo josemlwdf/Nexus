@@ -25,7 +25,8 @@ from .database import (
     update_task_context,
     append_subagent_summary,
     create_subagent_job,
-    delete_job,
+    link_child_execution,
+    manage_execution_registry,
     mark_interrupted_subagents_failed,
 )
 from .llm import update_configured_model
@@ -175,8 +176,6 @@ class JobWorkerManager:
                         error=None,
                     )
                 parents_to_resume.add(parent_id)
-            if parent_id:
-                delete_job(self.db_path, child["id"])
         for parent_id in parents_to_resume:
             self.enqueue(parent_id)
 
@@ -418,6 +417,7 @@ class JobWorkerManager:
                 working_path=working_path,
                 thinking_level=arguments["thinking_level"],
             )
+            link_child_execution(self.db_path, job_id, child["id"], arguments["goal"])
             context = multiprocessing.get_context("spawn")
             receiver, sender = context.Pipe(duplex=True)
             child_kwargs = {
@@ -488,10 +488,7 @@ class JobWorkerManager:
                         if child:
                             summary = child.get("output") or child.get("error") or f"Child exited with code {process.exitcode}."
                             append_subagent_summary(self.db_path, job_id, child_id, summary)
-                            # The parent history now owns the result; remove the
-                            # temporary child session so it does not appear in
-                            # the user's session list.
-                            delete_job(self.db_path, child_id)
+                            # Keep the persisted worker row for registry views.
                     with self._subagents_lock:
                         if not self._subagents.get(job_id):
                             self._subagents.pop(job_id, None)
@@ -549,6 +546,10 @@ class JobWorkerManager:
                 is_parent_agent=job.get("parent_job_id") is None,
                 spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
+                execution_registry_callback=lambda args: manage_execution_registry(
+                    self.db_path, job_id, args["action"], **{k:v for k,v in args.items() if k not in {"action","conversation_id"}}
+                ) if job.get("parent_job_id") is None else None,
+                execution_registry_conversation_id=job_id,
             )
 
             # A coordinator cannot finish before its children. Every child
@@ -655,4 +656,3 @@ class JobWorkerManager:
                     self.db_path, parent_job_id, child_id,
                     child.get("output") or child.get("error") or "Stopped by parent.",
                 )
-                delete_job(self.db_path, child_id)

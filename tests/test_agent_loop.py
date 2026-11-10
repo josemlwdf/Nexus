@@ -438,6 +438,7 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
         "get_tool_details",
         "invoke_tool",
     ]
+    assert "manage_execution_registry" not in function_names
     scratchpad_tool = observed["tools"][2]["function"]
     assert "Keep concise task notes" in scratchpad_tool["description"]
     assert "replace the whole scratchpad" in scratchpad_tool["description"]
@@ -468,12 +469,29 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
         "ask_question", "send_message", "update_scratchpad",
-        "get_capabilities", "spawn_subagent",
+        "get_capabilities", "manage_execution_registry", "spawn_subagent",
     ]
     assert tools[-1]["function"]["parameters"]["required"] == [
         "goal", "categories", "working_path", "thinking_level"
     ]
     assert "enum" not in tools[-1]["function"]["parameters"]["properties"]["categories"]["items"]
+
+
+def test_registry_tool_rejects_wrong_conversation_id(monkeypatch) -> None:
+    calls = 0
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices":[{"message":{"tool_calls":[{"id":"registry-call","type":"function","function":{"name":"manage_execution_registry","arguments":json.dumps({"action":"list","conversation_id":"wrong"})}}]}}]}
+        return {"choices":[{"message":{"content":"done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    invoked = []
+    result = run_agent_loop(prompt="coordinate", history=[{"role":"user","content":"coordinate"}], is_parent_agent=True,
+        execution_registry_conversation_id="right", execution_registry_callback=lambda args: invoked.append(args))
+    assert result["status"] == "completed"
+    assert invoked == []
+    assert any("invalid_conversation_id" in item.get("content", "") for item in result["history"] if item.get("role") == "tool")
 
 
 def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -> None:
@@ -582,11 +600,11 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
         "send_message",
         "update_scratchpad",
         "get_capabilities",
+        "manage_execution_registry",
         "spawn_subagent",
     ]
-    assert observed["tools"][-2]["function"]["parameters"] == {
-        "type": "object", "properties": {}, "additionalProperties": True
-    }
+    assert observed["tools"][-2]["function"]["name"] == "manage_execution_registry"
+    assert observed["tools"][-2]["function"]["parameters"]["required"] == ["action", "conversation_id"]
     assert tool_calls == []
 
 
