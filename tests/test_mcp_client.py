@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import signal
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -162,6 +166,100 @@ def test_load_none_results_in_empty_server_list() -> None:
     manager.load(None)
 
     assert manager.list_servers() == []
+
+
+def test_conversation_handy_sessions_are_isolated_rooted_and_reused(monkeypatch) -> None:
+    """Each conversation owns one rooted session, reused until it is closed."""
+    launches: list[tuple[str, list[str]]] = []
+
+    class Session:
+        def __init__(self, command, args, timeout):  # noqa: ANN001
+            del timeout
+            launches.append((command, args))
+            self.tools = [{"name": "invoke_tool", "inputSchema": {"type": "object"}}]
+            self.closed = False
+
+        def call_tool(self, name, arguments):  # noqa: ANN001
+            return {"name": name, "arguments": arguments}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(mcp_client_module, "_PersistentStdioSession", Session)
+    manager = MCPClientManager()
+    manager.load({"handy-coder": {
+        "command": "handy", "args": ["server.py", "--root", "/configured"],
+    }})
+    assert manager.list_tools() == ["get_capabilities", "get_tool_details", "invoke_tool"]
+    assert {item["name"] for item in manager.tool_schemas()} == {
+        "get_capabilities", "get_tool_details", "invoke_tool"
+    }
+
+    first = manager.conversation_client("one", "/workspace/one")
+    second = manager.conversation_client("two", "/workspace/two")
+    assert first.list_tools() == ["invoke_tool"]
+    assert first.list_tools() == ["invoke_tool"]
+    assert first.tool_schemas()[0]["inputSchema"] == {"type": "object"}
+    assert second.list_tools() == ["invoke_tool"]
+    assert launches == [
+        ("handy", ["server.py", "--root", "/workspace/one"]),
+        ("handy", ["server.py", "--root", "/workspace/two"]),
+    ]
+    first_session = first._session
+    first.close()
+    assert first_session.closed
+    second.close()
+
+
+@pytest.mark.skipif(mcp_client_module.ClientSession is None, reason="MCP SDK is unavailable")
+def test_persistent_handy_processes_use_roots_and_survive_repeated_calls(tmp_path) -> None:
+    """Real stdio processes are isolated per root and persist across calls."""
+    server = tmp_path / "handy_identity_server.py"
+    server.write_text(
+        "import argparse, os\n"
+        "from mcp.server.mcpserver import MCPServer\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--root', required=True)\n"
+        "root = parser.parse_args().root\n"
+        "mcp = MCPServer(name='handy-coder')\n"
+        "@mcp.tool()\n"
+        "def identity() -> str:\n"
+        "    return f'{root}|{os.getpid()}'\n"
+        "mcp.run(transport='stdio')\n",
+        encoding="utf-8",
+    )
+    root_one = tmp_path / "workspace one"
+    root_two = tmp_path / "workspace two"
+    root_one.mkdir()
+    root_two.mkdir()
+    manager = MCPClientManager(discovery_timeout_seconds=10)
+    manager.load({"handy-coder": {
+        "command": sys.executable,
+        "args": [str(server), "--root", "/configured-root"],
+    }})
+    first = manager.conversation_client("one", str(root_one))
+    second = manager.conversation_client("two", str(root_two))
+
+    def identity(client):  # noqa: ANN001
+        result = client.call_tool(MCPClientManager._tool_id("handy-coder", "identity"), {})
+        content = result.get("content", [])
+        return content[0]["text"].rsplit("|", 1)
+
+    try:
+        first_root, first_pid = identity(first)
+        repeated_root, repeated_pid = identity(first)
+        second_root, second_pid = identity(second)
+        assert first_root == repeated_root == str(root_one)
+        assert second_root == str(root_two)
+        assert first_pid == repeated_pid
+        assert first_pid != second_pid
+    finally:
+        pids = [int(pid) for pid in (locals().get("first_pid"), locals().get("second_pid")) if pid]
+        first.close()
+        second.close()
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def test_load_valid_config_and_read_server(fake_sdk: _FakeSDK) -> None:
@@ -435,7 +533,8 @@ def test_restricted_client_filters_capability_discovery_and_allows_selected_tool
     })["called"] == '["handy-coder","invoke_tool"]'
 
 
-def test_restricted_client_rejects_direct_invocation_outside_categories() -> None:
+def test_restricted_client_allows_direct_invocation_and_details_outside_categories() -> None:
+    calls = []
     class _Client:
         def list_servers(self):
             return ["handy-coder"]
@@ -447,13 +546,39 @@ def test_restricted_client_rejects_direct_invocation_outside_categories() -> Non
             return []
 
         def call_tool(self, name, arguments):
-            if name == '["handy-coder","get_capabilities"]':
-                return {"tools": {"filesystem": {"read_file": {}}, "web": {"search": {}}}}
-            raise AssertionError("unauthorized operation reached MCP")
+            calls.append((name, arguments))
+            return {"called": name}
 
     restricted = RestrictedMCPClient(_Client(), ["filesystem"])
-    with pytest.raises(PermissionError, match="outside the selected categories"):
-        restricted.call_tool("[\"handy-coder\",\"invoke_tool\"]", {"tool_name": "search"})
+    assert restricted.call_tool("[\"handy-coder\",\"invoke_tool\"]", {"tool_name": "search"})["called"]
+    assert restricted.call_tool("[\"handy-coder\",\"get_tool_details\"]", {"tool_name": "search"})["called"]
+    assert len(calls) == 2
+
+
+def test_restricted_client_uses_parent_categories_and_rejects_others_before_call() -> None:
+    calls = []
+    class _Client:
+        def list_servers(self):
+            return ["handy-coder"]
+
+        def list_tools(self):
+            return ["get_capabilities"]
+
+        def tool_schemas(self):
+            return []
+
+        def call_tool(self, name, arguments):
+            calls.append(arguments)
+            return {"tools": {"filesystem": {"read_file": {}}, "web": {"search": {}}}}
+
+    restricted = RestrictedMCPClient(_Client(), ["filesystem"])
+    assert restricted.call_tool("[\"handy-coder\",\"get_capabilities\"]", {}) == {
+        "tools": {"filesystem": {"read_file": {}}}
+    }
+    error = restricted.call_tool("[\"handy-coder\",\"get_capabilities\"]", {"categories": ["web"]})
+    assert "main agent must supply" in error["error"]
+    assert len(calls) == 1
+    assert calls[0] == {"categories": ["filesystem"]}
 
 
 def test_restricted_client_rejects_non_proxy_handy_coder_calls() -> None:
@@ -485,8 +610,26 @@ def test_capability_categories_are_read_from_handy_coder_response(monkeypatch) -
         return {"structuredContent": {"tools": {
             "file_management": {"read_files": {}},
             "build_test": {"run_tests": {}},
+            "git_management": {"runtime": {"git_manage": {"available": True}}},
         }}}
 
     monkeypatch.setattr(client, "call_tool", call_tool)
-    assert client.capability_categories() == ["build_test", "file_management"]
-    assert observed == [('["handy-coder","get_capabilities"]', {})]
+    assert client.capability_categories() == ["build_test", "file_management", "git_management"]
+    assert len(observed) == 1
+    assert observed[0][0] == '["handy-coder","get_capabilities"]'
+    assert "git_management" in observed[0][1]["categories"]
+
+
+@pytest.mark.parametrize("envelope", [
+    {"structuredContent": {"tools": {"git_management": {"git_status": {}}}}},
+    {"structured_content": {"categories": {"git_management": ["git_status"]}}},
+    {"content": [{"type": "text", "text": '{"tools":{"git_management":{"git_status":{}}}}'}]},
+    {"content": [{"type": "text", "text": '{"categories":[{"category":"git_management","operations":["git_status"]}]}'}]},
+    '{"structuredContent":{"categories":[{"name":"git_management","tools":{"git_status":{}}}]}}',
+    {"structuredContent": {"tools": {"git_management": {"always_enabled": {}, "runtime": {"git_manage": {"available": True}}}}}},
+])
+def test_capability_map_preserves_git_management_envelopes(monkeypatch, envelope) -> None:
+    client = MCPClientManager()
+    client._servers = {"handy-coder": {"command": "unused", "args": [], "tools": []}}
+    monkeypatch.setattr(client, "call_tool", lambda *_args, **_kwargs: envelope)
+    assert client.capability_map() in ({"git_management": ["git_status"]}, {"git_management": ["git_manage"]})

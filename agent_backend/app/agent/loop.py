@@ -35,24 +35,25 @@ from .tools.send_message import (
     validate_send_message_arguments,
 )
 
+SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
 NATIVE_TOOL_NAMES = tuple(
     sorted(
         (
             QUESTION_TOOL_NAME,
             SEND_MESSAGE_TOOL_NAME,
             SCRATCHPAD_TOOL_NAME,
+            SPAWN_SUBAGENT_TOOL_NAME,
         )
     )
 )
 HANDY_CODER_PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
 )
-SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
 SPAWN_SUBAGENT_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "goal": {"type": "string", "minLength": 1, "description": "The child agent's concrete task."},
-        "categories": {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "description": "Handy Coder categories the child may use."},
+        "categories": {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "description": "Handy Coder categories relevant to the task. The child retains access to all configured MCP tools."},
         "working_path": {"type": "string", "minLength": 1, "description": "Absolute working directory for the child."},
         "thinking_level": {"type": "string", "enum": ["none", "low", "medium", "high"]},
     },
@@ -66,6 +67,12 @@ PROXY_ROUTING_GUIDANCE = (
     "only through invoke_tool. A running child is not a result: wait until the "
     "child completes, then inspect its reported result or failure before making "
     "claims to the user."
+)
+PARENT_PROXY_ROUTING_GUIDANCE = (
+    "Handy Coder get_capabilities may be used to inspect available categories and "
+    "operations. Do not call get_tool_details or invoke_tool from the main agent; "
+    "delegate work that needs either operation to a subagent with spawn_subagent, "
+    "then wait for the child's result before reporting."
 )
 
 def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
@@ -120,6 +127,23 @@ def _is_proxy_tool_reference(name: Any) -> bool:
             and qualified[1] in HANDY_CODER_PROXY_NAMES
         )
     return False
+
+def _is_subagent_only_proxy_tool(name: Any) -> bool:
+    """Return whether a tool reference targets a subagent-only Handy Coder tool."""
+    if name in {"invoke_tool", "get_tool_details"}:
+        return True
+    if not isinstance(name, str):
+        return False
+    try:
+        qualified = json.loads(name)
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(qualified, list)
+        and len(qualified) == 2
+        and qualified[0] == "handy-coder"
+        and qualified[1] in {"invoke_tool", "get_tool_details"}
+    )
 
 def _to_plain_data(value: Any) -> Any:
     """Recursively convert SDK response objects into JSON-safe Python data."""
@@ -369,7 +393,7 @@ def _to_litellm_tool_schemas(
         used.add(builtin_name)
     # Keep the tools payload byte-stable across turns so provider caches can
     # reuse the same prefix when the discovered tool set has not changed.
-    published_proxy_names: set[str] = set()
+    published_tool_ids: set[str] = set()
     for item in sorted(
         tool_schemas,
         key=lambda tool: (
@@ -380,15 +404,25 @@ def _to_litellm_tool_schemas(
         ),
     ):
         raw_name = item.get("name")
-        if (
-            not isinstance(raw_name, str)
-            or raw_name not in HANDY_CODER_PROXY_NAMES
-            or item.get("server") != "handy-coder"
-            or raw_name in published_proxy_names
-        ):
+        server_name = item.get("server")
+        if not isinstance(raw_name, str) or not raw_name or not isinstance(server_name, str):
             continue
-        published_proxy_names.add(raw_name)
-        function_name_source = raw_name
+        # Handy Coder's underlying operations are descriptive capabilities,
+        # not provider-callable tools. Expose only its proxy entry points;
+        # operations must be reached through invoke_tool.
+        if server_name.casefold() == "handy-coder" and raw_name not in HANDY_CODER_PROXY_NAMES:
+            continue
+        tool_id = item.get("tool_id")
+        if not isinstance(tool_id, str):
+            tool_id = raw_name
+        if tool_id in published_tool_ids:
+            continue
+        published_tool_ids.add(tool_id)
+        # Keep the Handy Coder proxy names stable. Qualify other server tools
+        # so same-named tools from different MCP servers remain distinct.
+        function_name_source = (
+            raw_name if server_name == "handy-coder" else f"{server_name}_{raw_name}"
+        )
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", function_name_source)
         name = re.sub(r"_+", "_", name).strip("_") or "mcp_tool"
         if not name[0].isalpha():
@@ -400,10 +434,9 @@ def _to_litellm_tool_schemas(
             name = f"{base[: 64 - len(tail)]}{tail}"
             suffix += 1
         used.add(name)
-        tool_id = item.get("tool_id")
-        lookup[name] = tool_id if isinstance(tool_id, str) else raw_name
+        lookup[name] = tool_id
         schema = item.get("inputSchema", item.get("input_schema"))
-        description = item.get("description") or f"MCP tool: {raw_name}"
+        description = item.get("description") or f"MCP tool {server_name}.{raw_name}"
         definitions.append(
             {
                 "type": "function",
@@ -558,32 +591,48 @@ def _provider_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return provider_messages
 
 
-def _append_tool_usage_message(
-    messages: list[dict[str, Any]], content: str, insertion_index: int | None = None
+def _append_tool_usage_event(
+    messages: list[dict[str, Any]], call: dict[str, Any], result: dict[str, Any]
 ) -> None:
-    """Append a UI-only tool notice, grouping adjacent tool activity together."""
-    if not content:
-        return
-    end = len(messages) if insertion_index is None else max(0, insertion_index + 1)
-    last_boundary = -1
-    for index, message in enumerate(messages[:end]):
-        if message.get("role") == "user" or (
-            message.get("role") == "assistant"
-            and message.get("content")
-            and not message.get("tool_calls")
-        ):
-            last_boundary = index
-    notices = [
-        message
-        for message in messages[last_boundary + 1 : end]
-        if message.get("role") == "system" and message.get("system_type") == "tool_usage"
-    ]
-    if notices:
-        if content not in notices[-1].get("content", ""):
-            notices[-1]["content"] += "\n" + content
-        return
-    entry = {"role": "system", "content": content, "system_type": "tool_usage"}
-    messages.insert(end, entry)
+    """Persist one client-only outcome event, grouped by adjacent tool turn."""
+    call_id = str(call.get("id") or "")
+    name, arguments, _proxy = _extract_tool_call_info(call)
+    event = {
+        "tool_call_id": call_id,
+        "name": name or "tool",
+        "arguments": arguments,
+        "status": "ERROR" if _is_tool_result_failure({"content": result}) else "SUCCESS",
+    }
+    boundary = max(
+        (index for index, item in enumerate(messages)
+         if item.get("role") == "user" or
+         (item.get("role") == "assistant" and item.get("content") and not item.get("tool_calls"))),
+        default=-1,
+    )
+    # Reuse the tool group since the last user or completed assistant message;
+    # the event IDs preserve distinct calls across multiple model rounds.
+    group = next(
+        (item for item in reversed(messages[boundary + 1:])
+         if item.get("role") == "system" and item.get("system_type") == "tool_usage"),
+        None,
+    )
+    if group is not None:
+        group.setdefault("events", []).append(event)
+        group["content"] = "\n".join(
+            _tool_usage_notice(item["name"], item["arguments"])
+            for item in group["events"]
+            if _tool_usage_notice(item["name"], item["arguments"])
+        )
+        messages.remove(group)
+        messages.append(group)
+    else:
+        messages.append({
+            "role": "system",
+            "system_type": "tool_usage",
+            "tool_call_batch": "tool-turn",
+            "events": [event],
+            "content": _tool_usage_notice(name, arguments),
+        })
 
 
 def _tool_usage_notice(name: str, arguments: dict[str, Any]) -> str:
@@ -676,6 +725,8 @@ def _is_tool_result_failure(message: dict[str, Any]) -> bool:
     if isinstance(outcome, dict):
         if outcome.get("isError") is True or outcome.get("is_error") is True:
             return True
+        if outcome.get("error_code"):
+            return True
         if bool(outcome.get("error")):
             return True
         status = str(outcome.get("status", "")).lower()
@@ -714,8 +765,8 @@ def _prune_superseded_tool_attempts(
         if message.get("role") == "tool" and message.get("tool_call_id"):
             result_by_id[str(message["tool_call_id"])] = message
 
-    attempts: list[tuple[str, str, str | None, bool]] = []
-    for message in messages:
+    attempts: list[tuple[str, str, str | None, bool, int]] = []
+    for batch_index, message in enumerate(messages):
         if message.get("role") != "assistant":
             continue
         for call in message.get("tool_calls") or []:
@@ -729,16 +780,16 @@ def _prune_superseded_tool_attempts(
             if not tool_name:
                 continue
             failed = _is_tool_result_failure(result)
-            attempts.append((call_id, tool_name, proxy_name, failed))
+            attempts.append((call_id, tool_name, proxy_name, failed, batch_index))
 
     remove_ids: set[str] = set()
     for index, older in enumerate(attempts):
-        older_id, older_name, _older_proxy, older_failed = older
+        older_id, older_name, _older_proxy, older_failed, older_batch = older
         if not older_failed:
             continue
         for newer in attempts[index + 1 :]:
-            _newer_id, newer_name, newer_proxy, newer_failed = newer
-            if not newer_failed:
+            _newer_id, newer_name, newer_proxy, newer_failed, newer_batch = newer
+            if newer_batch != older_batch and not newer_failed:
                 if newer_name == older_name:
                     remove_ids.add(older_id)
                     break
@@ -783,8 +834,8 @@ def _prune_duplicate_tool_calls(
         if message.get("role") == "tool" and message.get("tool_call_id"):
             result_by_id[str(message["tool_call_id"])] = message
 
-    completed: list[tuple[str, str, str]] = []
-    for message in messages:
+    completed: list[tuple[str, str, str, int]] = []
+    for batch_index, message in enumerate(messages):
         if message.get("role") != "assistant":
             continue
         for call in message.get("tool_calls") or []:
@@ -797,18 +848,18 @@ def _prune_duplicate_tool_calls(
             if not tool_name:
                 continue
             args_key = json.dumps(args, sort_keys=True, ensure_ascii=False)
-            completed.append((call_id, tool_name, args_key))
+            completed.append((call_id, tool_name, args_key, batch_index))
 
-    seen: dict[tuple[str, str], str] = {}
-    for call_id, name, args_key in reversed(completed):
+    latest_batch: dict[tuple[str, str], int] = {}
+    for call_id, name, args_key, batch_index in reversed(completed):
         key = (name, args_key)
-        if key not in seen:
-            seen[key] = call_id
+        if key not in latest_batch:
+            latest_batch[key] = batch_index
 
     remove_ids: set[str] = {
         call_id
-        for call_id, name, args_key in completed
-        if seen.get((name, args_key)) != call_id
+        for call_id, name, args_key, batch_index in completed
+        if latest_batch.get((name, args_key)) != batch_index
     }
 
     if not remove_ids:
@@ -878,6 +929,7 @@ def run_agent_loop(
     context_checkpoint: int = 0,
     thinking_level: str | None = None,
     context_budget_tokens: int = 20000,
+    agent_prompt: str = "",
     context_updater: Callable[[dict[str, Any], int], None] | None = None,
     cancellation_checker: Callable[[], bool] | None = None,
     is_parent_agent: bool = False,
@@ -902,10 +954,25 @@ def run_agent_loop(
     }
     active_checkpoint = context_checkpoint
     if mcp_tool_schemas:
-        litellm_tools, tool_lookup = _to_litellm_tool_schemas(mcp_tool_schemas)
+        provider_schemas = [
+            item for item in mcp_tool_schemas
+            if not (
+                is_parent_agent
+                and str(item.get("server", "")).casefold() == "handy-coder"
+                and item.get("name") in {"invoke_tool", "get_tool_details"}
+            )
+        ]
+        litellm_tools, tool_lookup = _to_litellm_tool_schemas(provider_schemas)
     else:
         ordered_mcp_tools = sorted(
-            {name for name in (mcp_tools or []) if name in HANDY_CODER_PROXY_NAMES},
+            {
+                name for name in (mcp_tools or [])
+                if name in HANDY_CODER_PROXY_NAMES
+                and (
+                    not is_parent_agent
+                    or name not in {"invoke_tool", "get_tool_details"}
+                )
+            },
             key=lambda name: str(name).casefold(),
         )
         litellm_tools = _to_litellm_tools(ordered_mcp_tools)
@@ -931,29 +998,13 @@ def run_agent_loop(
             ]
     if is_parent_agent:
         # Coordinators retain their assembled native and MCP tools, and may
-        # also delegate bounded tasks. Children receive category-filtered MCP
-        # schemas from the subagent runtime and never receive this tool.
+        # also delegate bounded tasks. Children receive the full MCP tool set
+        # from the subagent runtime and never receive this tool.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
-        capability_map = handy_coder_capability_map or {}
-        operation_map = {
-            category: sorted(set(operations))
-            for category, operations in capability_map.items()
-            if operations
-        }
-        available_categories = sorted(
-            operation_map if capability_map else set(handy_coder_categories or [])
-        )
-        if available_categories:
-            coordinator_schema["properties"]["categories"]["items"]["enum"] = available_categories
         category_note = (
-            " Live Handy Coder category-to-operation map: "
-            + json.dumps(operation_map, ensure_ascii=False, sort_keys=True)
-            + ". Choose a category that contains the operation needed for the "
-            "requested task; do not select a category such as _hint when it "
-            "contains no matching operation. Wait for child completion and "
+            " Choose relevant Handy Coder categories to guide the child's work; "
+            "the child can invoke tools across all configured categories. Wait for child completion and "
             "report only its actual result or failure."
-            if available_categories
-            else " No Handy Coder categories are currently available."
         )
         if coordinator_working_path:
             coordinator_schema["properties"]["working_path"]["default"] = coordinator_working_path
@@ -965,7 +1016,7 @@ def run_agent_loop(
             "type": "function",
             "function": {
                 "name": SPAWN_SUBAGENT_TOOL_NAME,
-                "description": "Start a child agent with a goal, Handy Coder categories, absolute working directory, and thinking effort." + category_note,
+                "description": "Start a child agent with a goal, Handy Coder categories, absolute working directory, and thinking effort. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities." + category_note,
                 "parameters": coordinator_schema,
             },
         })
@@ -1029,6 +1080,7 @@ def run_agent_loop(
                 scratchpad=active_scratchpad,
                 budget=context_budget_tokens,
                 thinking_level=thinking_level,
+                agent_prompt=agent_prompt,
                 recorder=(lambda payload: model_request_recorder({"thinking_level": "default", **payload})) if model_request_recorder else None,
             )
             if context_updater is not None:
@@ -1049,13 +1101,20 @@ def run_agent_loop(
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
+                    if agent_prompt:
+                        request_messages.insert(0, {"role": "system", "content": agent_prompt})
+                    proxy_guidance = (
+                        PARENT_PROXY_ROUTING_GUIDANCE
+                        if is_parent_agent
+                        else PROXY_ROUTING_GUIDANCE
+                    )
                     if proxy_tools_available and not any(
                         item.get("role") == "system"
-                        and item.get("content") == PROXY_ROUTING_GUIDANCE
+                        and item.get("content") == proxy_guidance
                         for item in request_messages
                     ):
                         request_messages.insert(
-                            0, {"role": "system", "content": PROXY_ROUTING_GUIDANCE}
+                            0, {"role": "system", "content": proxy_guidance}
                         )
                     if active_checkpoint or active_context.get("summaries"):
                         request_messages.insert(
@@ -1224,10 +1283,6 @@ def run_agent_loop(
                         args = json.loads(function.get("arguments") or "{}")
                         if not isinstance(args, dict):
                             raise ValueError("tool arguments must be an object")
-                        _append_tool_usage_message(
-                            messages,
-                            _tool_usage_notice(str(raw_name or ""), args),
-                        )
                         if raw_name == QUESTION_TOOL_NAME:
                             question = validate_question_arguments(args)
                             return {
@@ -1258,6 +1313,7 @@ def run_agent_loop(
                                     "content": _message_content_to_text(result),
                                 }
                             )
+                            _append_tool_usage_event(messages, call, result)
                             record_progress(
                                 {
                                     "type": "tool_outcome",
@@ -1287,6 +1343,7 @@ def run_agent_loop(
                                     "content": _message_content_to_text(result),
                                 }
                             )
+                            _append_tool_usage_event(messages, call, result)
                             record_progress(
                                 {
                                     "type": "tool_outcome",
@@ -1305,7 +1362,7 @@ def run_agent_loop(
                             if not isinstance(goal, str) or not goal.strip():
                                 raise ValueError("goal must be a non-empty string")
                             if not isinstance(categories, list) or not all(
-                                isinstance(item, str) and item for item in categories
+                                isinstance(item, str) and item.strip() for item in categories
                             ):
                                 raise ValueError("categories must be an array of category names")
                             if not isinstance(working_path, str) or not working_path:
@@ -1326,10 +1383,27 @@ def run_agent_loop(
                                 "tool_call_id": call.get("id"),
                                 "content": _message_content_to_text(normalize_tool_result_for_model(result)),
                             })
+                            _append_tool_usage_event(messages, call, result)
                             record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
                             continue
                         if (
-                            _is_proxy_tool_reference(raw_name)
+                            is_parent_agent
+                            and _is_subagent_only_proxy_tool(raw_name)
+                        ):
+                            result: dict = {
+                                "error": (
+                                    f"Nexus rejected Handy Coder {raw_name} from the main agent. "
+                                    "Only subagents may use invoke_tool and get_tool_details. "
+                                    "Use spawn_subagent to delegate the requested task, then "
+                                    "wait for and report the child's result."
+                                ),
+                                "error_code": "handy_coder_tool_requires_subagent",
+                            }
+                        elif (
+                            (
+                                _is_proxy_tool_reference(raw_name)
+                                or raw_name in tool_lookup.values()
+                            )
                             and tool_executor is not None
                         ):
                             result = tool_executor(raw_name, args)
@@ -1382,6 +1456,7 @@ def run_agent_loop(
                             "content": _message_content_to_text(model_result),
                         }
                     )
+                    _append_tool_usage_event(messages, call, model_result)
                     record_progress(
                         {
                             "type": "tool_outcome",

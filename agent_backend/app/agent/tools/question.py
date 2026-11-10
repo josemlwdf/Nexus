@@ -13,10 +13,16 @@ class AskQuestionArguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(..., description="The question to ask user.")
-    options: list[str] = Field(..., description="Choices user can pick.")
-    recommended: str = Field(..., description="Best pick. Must match one option.")
+    options: list[str] = Field(
+        default_factory=list,
+        description="Choices user can pick. Use an empty list for an open-ended question.",
+    )
+    recommended: str = Field(
+        default="",
+        description="Best pick. Must match one option; leave empty when there are no options.",
+    )
 
-    @field_validator("question", "recommended")
+    @field_validator("question")
     @classmethod
     def _strip_and_validate_text(cls, value: str) -> str:
         cleaned = value.strip()
@@ -24,11 +30,14 @@ class AskQuestionArguments(BaseModel):
             raise ValueError("must be a non-empty string")
         return cleaned
 
+    @field_validator("recommended")
+    @classmethod
+    def _strip_recommended(cls, value: str) -> str:
+        return value.strip()
+
     @field_validator("options")
     @classmethod
     def _normalize_options(cls, value: list[str]) -> list[str]:
-        if not value:
-            raise ValueError("must include at least one option")
         cleaned: list[str] = []
         for item in value:
             if not isinstance(item, str):
@@ -41,6 +50,8 @@ class AskQuestionArguments(BaseModel):
 
     @model_validator(mode="after")
     def _validate_recommended_option(self) -> "AskQuestionArguments":
+        if not self.options and not self.recommended:
+            return self
         if self.recommended not in self.options:
             raise ValueError("recommended must match one of the options")
         return self

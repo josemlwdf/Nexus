@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
@@ -29,6 +30,7 @@ def _serialize_job(job: dict) -> dict:
         "status": job["status"],
         "prompt": job["prompt"],
         "thinking_level": job.get("thinking_level"),
+        "working_directory": job.get("workspace_root", "/"),
         "history": job.get("history", []),
         "output": job.get("output"),
         "error": job.get("error"),
@@ -56,14 +58,18 @@ def create_blueprint(
     @bp.get("/mcp")
     def get_mcp_endpoint() -> tuple:
         """Return configured MCP servers and available MCP/native tools."""
+        job_id = request.args.get("job_id")
+        conversation_mcp = worker_manager.get_conversation_mcp(job_id) if job_id else None
+        client = conversation_mcp or mcp_client
+        payload = {
+            "servers": client.list_server_configs(),
+            "tools": client.list_tools(),
+            "native_tools": list(NATIVE_TOOL_NAMES),
+        }
+        if conversation_mcp is not None:
+            payload["schemas"] = conversation_mcp.tool_schemas()
         return (
-            jsonify(
-                {
-                    "servers": mcp_client.list_server_configs(),
-                    "tools": mcp_client.list_tools(),
-                    "native_tools": list(NATIVE_TOOL_NAMES),
-                }
-            ),
+            jsonify(payload),
             200,
         )
 
@@ -135,6 +141,7 @@ def create_blueprint(
     @bp.delete("/jobs")
     def delete_all_jobs_endpoint() -> tuple:
         """Delete every persisted conversation."""
+        worker_manager.close_all_conversation_mcp()
         return jsonify({"deleted": delete_all_jobs(db_path)}), 200
 
     @bp.post("/jobs")
@@ -152,7 +159,13 @@ def create_blueprint(
         ):
             return jsonify({"error": "'thinking_level' must be one of: none, low, medium, high."}), 400
 
-        job = create_job(db_path, prompt=prompt, thinking_level=thinking_level)
+        workspace_root = body.get("working_directory", "/")
+        if not isinstance(workspace_root, str) or not Path(workspace_root).is_absolute():
+            return jsonify({"error": "'working_directory' must be an absolute path."}), 400
+        if not Path(workspace_root).is_dir():
+            return jsonify({"error": "'working_directory' must be an existing directory."}), 400
+        workspace_root = str(Path(workspace_root).resolve())
+        job = create_job(db_path, prompt=prompt, thinking_level=thinking_level, workspace_root=workspace_root)
         worker_manager.enqueue(job["id"])
 
         return jsonify({"job_id": job["id"], "status": job["status"]}), 202
@@ -204,6 +217,7 @@ def create_blueprint(
     @bp.delete("/jobs/<job_id>")
     def delete_job_endpoint(job_id: str) -> tuple:
         """Delete one persisted conversation."""
+        worker_manager.close_conversation_mcp(job_id)
         if not delete_job(db_path, job_id):
             return jsonify({"error": "job_not_found"}), 404
         return jsonify({"deleted": job_id}), 200

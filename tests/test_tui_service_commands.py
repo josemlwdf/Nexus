@@ -39,9 +39,13 @@ def test_service_install_start_restart_uninstall(monkeypatch, tmp_path):
 
     assert "Installed and started" in app._manage_service("install")
     contents = unit.read_text()
-    assert f'WorkingDirectory="{tmp_path / "workspace"}"' in contents
+    assert f"WorkingDirectory={tmp_path / 'workspace'}" in contents
     assert "ExecStart=" in contents and "service.py" in contents
-    assert calls[-2:] == [["daemon-reload"], ["enable", "--now", "nexus.service"]]
+    assert calls[-3:] == [
+        ["daemon-reload"],
+        ["enable", "--now", "nexus.service"],
+        ["restart", "nexus.service"],
+    ]
 
     app._manage_service("start")
     app._manage_service("restart")

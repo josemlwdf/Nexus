@@ -60,7 +60,7 @@ def _safe_cut(messages: list[dict[str, Any]], checkpoint: int, retain: int = 6) 
 
 def compact_if_needed(*, model_entry: dict[str, Any], providers: list[dict[str, Any]], context: dict[str, Any], checkpoint: int,
                       history: list[dict[str, Any]], scratchpad: str, budget: int, recorder=None,
-                      thinking_level: str | None = None) -> tuple[dict[str, Any], int]:
+                      thinking_level: str | None = None, agent_prompt: str = "") -> tuple[dict[str, Any], int]:
     """Summarize the oldest complete prefix using the configured provider sequence."""
     model = _resolve_litellm_model(model=model_entry["model"], provider=model_entry["provider"])
     # The threshold is based only on the transcript not yet summarized. A
@@ -80,8 +80,10 @@ def compact_if_needed(*, model_entry: dict[str, Any], providers: list[dict[str, 
     for entry in providers:
         try:
             from litellm import completion
+            request_messages = ([{"role": "system", "content": agent_prompt}] if agent_prompt else [])
+            request_messages.append({"role": "user", "content": prompt})
             kwargs: dict[str, Any] = {"model": _resolve_litellm_model(model=entry["model"], provider=entry["provider"]),
-                                      "messages": [{"role": "user", "content": prompt}], "response_format": {"type": "json_object"}}
+                                      "messages": request_messages, "response_format": {"type": "json_object"}}
             if thinking_level == "none":
                 kwargs["think"] = False
             elif thinking_level in {"low", "medium", "high"}:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -131,7 +132,10 @@ class NexusHttpMixin:
     async def _create_job(self, prompt: str) -> str:
         """POST /jobs and return new job id."""
         assert self.client is not None
-        response = await self.client.post("/jobs", json={"prompt": prompt})
+        response = await self.client.post(
+            "/jobs",
+            json={"prompt": prompt, "working_directory": getattr(self, "startup_directory", str(Path.cwd()))},
+        )
         if response.status_code != 202:
             raise RuntimeError(
                 f"create session failed ({response.status_code}): {response.text}"
@@ -303,7 +307,9 @@ class NexusHttpMixin:
         self._log_view_mode = "conversation"
         try:
             assert self.client is not None
-            response = await self.client.get("/mcp")
+            active_job_id = getattr(self, "active_job_id", None)
+            params = {"job_id": active_job_id} if active_job_id else None
+            response = await self.client.get("/mcp", params=params)
             response.raise_for_status()
             payload = response.json()
 
@@ -337,7 +343,13 @@ class NexusHttpMixin:
                     (str(tool) for tool in server.get("tools", []) or []),
                     key=str.casefold,
                 ):
-                    message.append(f"- {tool} (MCP {server_name})\n")
+                    access = (
+                        "subagent-only"
+                        if server_name.casefold() == "handy-coder"
+                        and tool in {"invoke_tool", "get_tool_details"}
+                        else f"MCP {server_name}"
+                    )
+                    message.append(f"- {tool} ({access})\n")
             self._write_system_message(message)
         except Exception as exc:  # pragma: no cover - UI fallback path
             self._write_system_message(Text(f"Failed to load MCP info: {exc}"))

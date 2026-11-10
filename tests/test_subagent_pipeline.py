@@ -57,7 +57,11 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
         worker_count=1,
         subagent_process_target=_pipeline_child_target,
     )
-    monkeypatch.setattr(MCPClientManager, "capability_categories", lambda _self: ["file_management"])
+    monkeypatch.setattr(
+        MCPClientManager,
+        "capability_map",
+        lambda _self: {"file_management": []},
+    )
     fast_marker = tmp_path / "fast-child-result.txt"
     slow_marker = tmp_path / "slow-child-result.txt"
     seen: dict[str, object] = {"calls": 0}
@@ -113,6 +117,14 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
     assert int(seen["calls"]) >= 3
     from agent_backend.app.database import list_subagent_jobs
     children = list_subagent_jobs(db_path, parent["id"])
-    assert len(children) == 2
-    assert all(child["status"] == "completed" for child in children)
-    assert all(child["working_path"] == str(tmp_path) for child in children)
+    assert children == []
+    summaries = [
+        item["content"] for item in stored["history"]
+        if item.get("role") == "assistant" and item.get("content", "").startswith("Subagent result (")
+    ]
+    assert len(summaries) == 2
+    assert all("Created " in summary for summary in summaries)
+    assert not any(
+        "subagent_interrupted_by_backend_restart" in item.get("content", "")
+        for item in stored["history"]
+    )

@@ -38,6 +38,12 @@ def app_client(tmp_path, monkeypatch) -> None:
         ),
         encoding="utf-8",
     )
+    prompt_dir = tmp_path / "prompts"
+    prompt_dir.mkdir()
+    prompt_dir.joinpath("prompts.md").write_text(
+        Path(__file__).resolve().parents[1].joinpath("prompts", "prompts.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
 
     monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))

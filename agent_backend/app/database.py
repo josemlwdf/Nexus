@@ -50,6 +50,7 @@ def init_db(db_path: str) -> None:
                 parent_job_id TEXT,
                 selected_categories TEXT NOT NULL DEFAULT '[]',
                 working_path TEXT,
+                workspace_root TEXT NOT NULL DEFAULT '/',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -73,6 +74,7 @@ def init_db(db_path: str) -> None:
             ("parent_job_id", "TEXT"),
             ("selected_categories", "TEXT NOT NULL DEFAULT '[]'"),
             ("working_path", "TEXT"),
+            ("workspace_root", "TEXT NOT NULL DEFAULT '/'"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
@@ -117,7 +119,7 @@ def init_db(db_path: str) -> None:
                 conn.execute(f"ALTER TABLE model_requests ADD COLUMN {name} {declaration}")
 
 
-def create_job(db_path: str, prompt: str, thinking_level: str | None = None) -> dict[str, Any]:
+def create_job(db_path: str, prompt: str, thinking_level: str | None = None, workspace_root: str = "/") -> dict[str, Any]:
     """Create job function."""
     now = _utc_now_iso()
     job_id = str(uuid.uuid4())
@@ -126,10 +128,10 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None) -> 
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, workspace_root, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
             """,
-            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(empty_task_context()), thinking_level, now, now),
+            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(empty_task_context()), thinking_level, workspace_root, now, now),
         )
 
     return {
@@ -148,6 +150,7 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None) -> 
         "parent_job_id": None,
         "selected_categories": [],
         "working_path": None,
+        "workspace_root": workspace_root,
         "created_at": now,
         "updated_at": now,
     }

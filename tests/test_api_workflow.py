@@ -11,6 +11,13 @@ from agent_backend.app.agent.mcp_client import MCPClientManager
 import agent_backend.app.routes as routes
 
 
+def _install_test_prompts(config_path: Path) -> None:
+    directory = config_path.parent / "prompts"
+    directory.mkdir(exist_ok=True)
+    source = Path(__file__).resolve().parents[1] / "prompts" / "prompts.md"
+    (directory / "prompts.md").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+
+
 def test_health_endpoint_reports_status_and_configured_workers(app_client) -> None:
     """Test health endpoint reports status and configured workers function."""
     app, client = app_client
@@ -36,7 +43,7 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     assert payload == {
         "servers": [],
         "tools": [],
-        "native_tools": ["ask_question", "send_message", "update_scratchpad"],
+        "native_tools": ["ask_question", "send_message", "spawn_subagent", "update_scratchpad"],
     }
 
 
@@ -75,6 +82,7 @@ def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
 
     monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
 
+    _install_test_prompts(config_path)
     app = create_app()
     app.config["TESTING"] = True
 
@@ -123,6 +131,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
 
     monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
 
+    _install_test_prompts(config_path)
     app = create_app()
     app.config["TESTING"] = True
 
@@ -142,7 +151,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                     }
                 ],
                 "tools": ["discovered_tool"],
-                "native_tools": ["ask_question", "send_message", "update_scratchpad"],
+                "native_tools": ["ask_question", "send_message", "spawn_subagent", "update_scratchpad"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -183,6 +192,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
 
     monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
 
+    _install_test_prompts(config_path)
     app = create_app()
     app.config["TESTING"] = True
 
@@ -202,7 +212,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                     }
                 ],
                 "tools": [],
-                "native_tools": ["ask_question", "send_message", "update_scratchpad"],
+                "native_tools": ["ask_question", "send_message", "spawn_subagent", "update_scratchpad"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -261,6 +271,7 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
     monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
     monkeypatch.setattr(loop_module, "completion", _fake_completion)
 
+    _install_test_prompts(config_path)
     app = create_app()
     app.config["TESTING"] = True
 
@@ -280,8 +291,7 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
                 item["function"]["name"] for item in tools_payload
             ] == [
                 "ask_question", "send_message", "update_scratchpad",
-                "get_capabilities", "get_tool_details", "invoke_tool",
-                "spawn_subagent",
+                "get_capabilities", "spawn_subagent",
             ]
             assert "Start a child agent" in tools_payload[-1]["function"]["description"]
     finally:
@@ -630,6 +640,73 @@ def test_create_job_accepts_thinking_levels_and_defaults_to_provider(app_client)
         assert fetched["thinking_level"] == level
         assert get_job(app.extensions["agent_backend"]["db_path"], job_id)["thinking_level"] == level
     assert len(enqueued) == 5
+
+
+def test_create_job_persists_api_default_and_requested_workspace_root(app_client, tmp_path) -> None:
+    app, client = app_client
+    manager = app.extensions["agent_backend"]["worker_manager"]
+    manager.enqueue = lambda _job_id: None
+
+    default_response = client.post("/jobs", json={"prompt": "API default"})
+    assert default_response.status_code == 202
+    default_job = client.get(f"/jobs/{default_response.get_json()['job_id']}").get_json()
+    assert default_job["working_directory"] == "/"
+
+    requested_response = client.post(
+        "/jobs", json={"prompt": "requested", "working_directory": str(tmp_path)}
+    )
+    assert requested_response.status_code == 202
+    requested_job = client.get(f"/jobs/{requested_response.get_json()['job_id']}").get_json()
+    assert requested_job["working_directory"] == str(tmp_path.resolve())
+
+    assert client.post(
+        "/jobs", json={"prompt": "bad", "working_directory": str(tmp_path / "missing")}
+    ).status_code == 400
+
+
+def test_deleting_conversation_closes_its_handy_session(app_client) -> None:
+    app, client = app_client
+    manager = app.extensions["agent_backend"]["worker_manager"]
+    manager.enqueue = lambda _job_id: None
+    created = client.post("/jobs", json={"prompt": "delete"}).get_json()
+
+    class Session:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    session = Session()
+    manager._conversation_mcp[created["job_id"]] = session
+    response = client.delete(f"/jobs/{created['job_id']}")
+
+    assert response.status_code == 200
+    assert session.closed
+
+
+def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(app_client) -> None:
+    app, client = app_client
+    manager = app.extensions["agent_backend"]["worker_manager"]
+    configured = app.extensions["agent_backend"]["mcp_client"]
+    configured.load({"handy-coder": {"command": "handy", "args": []}})
+    before = client.get("/mcp").get_json()
+    assert before["tools"] == ["get_capabilities", "get_tool_details", "invoke_tool"]
+
+    class ConversationSession:
+        def list_server_configs(self):
+            return [{"name": "handy-coder", "tools": ["invoke_tool"], "discovery": "live"}]
+
+        def list_tools(self):
+            return ["invoke_tool"]
+
+        def tool_schemas(self):
+            return [{"server": "handy-coder", "name": "invoke_tool", "inputSchema": {"type": "object"}}]
+
+    manager._conversation_mcp["session-id"] = ConversationSession()
+    after = client.get("/mcp?job_id=session-id").get_json()
+    assert after["tools"] == ["invoke_tool"]
+    assert after["servers"][0]["discovery"] == "live"
+    assert after["schemas"][0]["inputSchema"] == {"type": "object"}
 
 
 @pytest.mark.parametrize("level", ["invalid", "", 1, [], {}])

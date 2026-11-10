@@ -286,6 +286,85 @@ def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None
     asyncio.run(run_test())
 
 
+def test_prompt_submitted_after_wait_routes_to_selected_running_job(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state(
+            {"id": "running-selected", "status": "running", "prompt": "First", "history": []}
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+        responded: list[tuple[str, str]] = []
+        created: list[str] = []
+
+        async def respond(job_id: str, text: str):
+            responded.append((job_id, text))
+            return app.jobs[job_id]
+
+        async def create(text: str) -> str:
+            created.append(text)
+            return "unexpected"
+
+        monkeypatch.setattr(app, "_respond_to_job", respond)
+        monkeypatch.setattr(app, "_create_job", create)
+        monkeypatch.setattr(app, "_start_progress_listener", lambda _job_id: None)
+
+        async with app.run_test() as pilot:
+            app._busy = False
+            app.submit_prompt_text("Steer this session")
+            await pilot.pause()
+            assert responded == [(job.id, "Steer this session")]
+            assert created == []
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_prompt_submitted_to_queued_job_waits_then_steers_same_job(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state(
+            {"id": "queued-selected", "status": "queued", "prompt": "First", "history": []}
+        )
+        running = app._to_job_state(
+            {"id": job.id, "status": "running", "prompt": "First", "history": []}
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+        statuses: list[str] = []
+        responded: list[tuple[str, str]] = []
+        created: list[str] = []
+
+        async def get_job(job_id: str):
+            statuses.append(job_id)
+            return running
+
+        async def respond(job_id: str, text: str):
+            responded.append((job_id, text))
+            return running
+
+        async def create(text: str) -> str:
+            created.append(text)
+            return "unexpected"
+
+        monkeypatch.setattr(app, "_get_job", get_job)
+        monkeypatch.setattr(app, "_respond_to_job", respond)
+        monkeypatch.setattr(app, "_create_job", create)
+        monkeypatch.setattr(app, "_start_progress_listener", lambda _job_id: None)
+
+        async with app.run_test() as pilot:
+            app.submit_prompt_text("Steer queued session")
+            await pilot.pause(0.3)
+            assert statuses == [job.id]
+            assert responded == [(job.id, "Steer queued session")]
+            assert created == []
+            app.client = None
+
+    asyncio.run(run_test())
+
+
 def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
     monkeypatch,
 ) -> None:

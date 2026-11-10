@@ -2,7 +2,11 @@
 
 from agent_backend.app import create_app
 
-app = create_app()
+# ``spawn`` re-imports the main module under this name in child processes.
+# Keep those imports free of backend startup side effects (including recovery
+# of child jobs that are still running in the parent process).
+if __name__ != "__mp_main__":
+    app = create_app()
 
 
 def main() -> None:

@@ -14,16 +14,17 @@ def run_subagent_process(
     child_job_id: str,
     working_path: str,
     selected_categories: list[str],
-    mcp_servers: dict[str, dict[str, Any]],
+    mcp_tools: list[str],
+    mcp_tool_schemas: list[dict[str, Any]],
     model: str,
     provider: str,
     llm_providers: list[dict[str, Any]],
     context_budget_tokens: int,
+    agent_prompt: str = "",
 ) -> None:
     """Run one child in its own process, persisting its final result."""
     from ..database import get_job, update_job
     from .loop import run_agent_loop
-    from .mcp_client import MCPClientManager
 
     child = get_job(db_path, child_job_id)
     if child is None:
@@ -33,20 +34,33 @@ def run_subagent_process(
     try:
         os.chdir(working_path)
         update_job(db_path, child_job_id, status="running", history=child["history"], output="Child started.", error=None)
-        mcp = MCPClientManager()
-        mcp.load(mcp_servers)
-        restricted = mcp.restricted_to_categories(selected_categories)
+        def call_parent_tool(name: str, arguments: dict[str, Any]) -> Any:
+            request_id = os.urandom(12).hex()
+            result_pipe.send({"type": "tool_call", "id": request_id,
+                              "name": name, "arguments": arguments})
+            while True:
+                response = result_pipe.recv()
+                if isinstance(response, dict) and response.get("id") == request_id:
+                    if "error" in response:
+                        raise RuntimeError(response["error"])
+                    return response.get("result")
+
         result = run_agent_loop(
             prompt=child["prompt"],
             history=child["history"],
             model=model,
             provider=provider,
             llm_providers=llm_providers,
-            mcp_tools=restricted.list_tools(),
-            mcp_tool_schemas=restricted.tool_schemas(),
-            tool_executor=restricted.call_tool,
+            # Children inherit the parent's complete MCP tool surface. Handy
+            # Coder's invoke_tool dispatcher is the supported way to reach its
+            # underlying operations, and must remain available for every
+            # category rather than being narrowed to spawn-time selections.
+            mcp_tools=mcp_tools,
+            mcp_tool_schemas=mcp_tool_schemas,
+            tool_executor=call_parent_tool,
             thinking_level=child.get("thinking_level"),
             context_budget_tokens=context_budget_tokens,
+            agent_prompt=agent_prompt,
             is_parent_agent=False,
         )
         status = result.get("status", "failed")
@@ -73,4 +87,8 @@ def run_subagent_process(
         except Exception:
             pass
     finally:
+        try:
+            result_pipe.send({"type": "result"})
+        except (EOFError, OSError):
+            pass
         result_pipe.close()

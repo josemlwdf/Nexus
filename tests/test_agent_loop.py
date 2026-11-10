@@ -468,14 +468,12 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
         "ask_question", "send_message", "update_scratchpad",
-        "get_capabilities", "get_tool_details", "invoke_tool", "spawn_subagent",
+        "get_capabilities", "spawn_subagent",
     ]
     assert tools[-1]["function"]["parameters"]["required"] == [
         "goal", "categories", "working_path", "thinking_level"
     ]
-    assert tools[-1]["function"]["parameters"]["properties"]["categories"]["items"]["enum"] == [
-        "build_test", "file_management"
-    ]
+    assert "enum" not in tools[-1]["function"]["parameters"]["properties"]["categories"]["items"]
 
 
 def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -> None:
@@ -573,7 +571,8 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
         history=[{"role": "user", "content": "hello"}],
         mcp_tool_schemas=schemas,
         tool_executor=lambda name, args: tool_calls.append((name, args)) or {"ok": True},
-        is_parent_agent=False,
+        is_parent_agent=True,
+        handy_coder_categories=["git_management"],
     )
 
     assert result["status"] == "completed"
@@ -583,11 +582,12 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
         "send_message",
         "update_scratchpad",
         "get_capabilities",
-        "get_tool_details",
-        "invoke_tool",
+        "spawn_subagent",
     ]
-    assert observed["tools"][-1]["function"]["parameters"] == shared_schema
-    assert tool_calls == [('["handy-coder","invoke_tool"]', {})]
+    assert observed["tools"][-2]["function"]["parameters"] == {
+        "type": "object", "properties": {}, "additionalProperties": True
+    }
+    assert tool_calls == []
 
 
 def test_provider_schemas_compact_titles_without_losing_validation() -> None:
@@ -865,10 +865,15 @@ def test_scratchpad_tool_updates_memory_for_later_requests(monkeypatch) -> None:
         '{"content": "[stored in job scratchpad]"}'
     )
     assert "Decision: retain SQLite" not in stored_tool_call["function"]["arguments"]
-    assert not any(
-        message.get("system_type") == "tool_usage"
+    event = next(
+        event
         for message in result["history"]
+        if message.get("system_type") == "tool_usage"
+        for event in message.get("events", [])
     )
+    assert event["name"] == "update_scratchpad"
+    assert event["status"] == "SUCCESS"
+    assert event["arguments"] == {"content": "[stored in job scratchpad]"}
 
 
 def test_scratchpad_tool_arguments_validation() -> None:
@@ -1083,6 +1088,9 @@ def test_ask_question_arguments_validation() -> None:
     from agent_backend.app.agent.tools.question import validate_question_arguments
 
     assert validate_question_arguments({"question": "Pick", "options": ["A"], "recommended": "A"})["recommended"] == "A"
+    assert validate_question_arguments({"question": "Explain", "options": [], "recommended": ""}) == {
+        "question": "Explain", "options": [], "recommended": ""
+    }
     for invalid in ({}, {"question": "x", "options": [1], "recommended": "1"},
                     {"question": "x", "options": ["A"], "recommended": "B"}):
         with pytest.raises(ValueError):

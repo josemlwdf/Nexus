@@ -81,8 +81,11 @@ def test_start_reports_interrupted_children_and_resumes_parent(tmp_path, monkeyp
         stored = get_job(db_path, job_id)
         child_state = get_job(db_path, child["id"])
         assert stored is not None and stored["status"] == "queued"
-        assert child_state is not None and child_state["status"] == "failed"
-        assert any("subagent_interrupted_by_backend_restart" in item.get("content", "") for item in stored["history"])
+        assert child_state is None
+        assert any(
+            "subagent_interrupted_by_backend_restart" in item.get("content", "")
+            for item in stored["history"]
+        )
         resumed.set()
 
     monkeypatch.setattr(manager, "_run_job", run_job)
@@ -127,7 +130,7 @@ def test_cancelling_parent_terminates_active_child_process(tmp_path, monkeypatch
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert get_job(db_path, parent["id"])["status"] == "cancelled"
-    assert get_job(db_path, child_ids[0])["status"] == "cancelled"
+    assert get_job(db_path, child_ids[0]) is None
 
 
 def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> None:
@@ -145,6 +148,187 @@ def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> Non
 
     assert stored is not None
     assert stored["status"] == "completed"
+
+
+def test_run_job_accepts_advertised_git_management_category(tmp_path, monkeypatch) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    manager.mcp_client.capability_map = lambda: {"git_management": ["git_status"]}
+    import agent_backend.app.worker as worker_module
+
+    class FakeProcess:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, **_kwargs):
+            pass
+
+        exitcode = 0
+
+    class FakeReceiver:
+        def close(self):
+            pass
+
+        def poll(self):
+            return False
+
+    class FakeSender:
+        def close(self):
+            pass
+
+    class FakeContext:
+        def Pipe(self, **_kwargs):
+            return FakeReceiver(), FakeSender()
+
+        def Process(self, **kwargs):
+            return FakeProcess(**kwargs)
+
+    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
+    parent = create_job(db_path, prompt="delegate")
+    observed: list[dict] = []
+
+    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
+        del kwargs
+        if not observed:
+            receipt = spawn_subagent_callback({
+                "goal": "inspect git status",
+                "categories": ["git_management"],
+                "working_path": str(tmp_path.resolve()),
+                "thinking_level": "medium",
+            })
+            observed.append(get_job(db_path, receipt["child_job_id"]))
+        return {"status": "completed", "history": history, "output": "done"}
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
+    manager._run_job(parent["id"])
+
+    assert observed[0] is not None
+    assert observed[0]["selected_categories"] == ["git_management"]
+
+
+def test_run_job_accepts_unadvertised_subagent_category(tmp_path, monkeypatch) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    manager.mcp_client.capability_map = lambda: {"git_management": ["git_status"]}
+    import agent_backend.app.worker as worker_module
+
+    class FakeProcess:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, **_kwargs):
+            pass
+
+        exitcode = 0
+
+    class FakeReceiver:
+        def close(self):
+            pass
+
+        def poll(self):
+            return False
+
+    class FakeSender:
+        def close(self):
+            pass
+
+    class FakeContext:
+        def Pipe(self, **_kwargs):
+            return FakeReceiver(), FakeSender()
+
+        def Process(self, **kwargs):
+            return FakeProcess(**kwargs)
+
+    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
+    parent = create_job(db_path, prompt="delegate")
+    spawned: list[dict] = []
+
+    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
+        del kwargs
+        if not spawned:
+            receipt = spawn_subagent_callback({
+                "goal": "unknown task",
+                "categories": ["unknown_category"],
+                "working_path": str(tmp_path.resolve()),
+                "thinking_level": "medium",
+            })
+            spawned.append(get_job(db_path, receipt["child_job_id"]))
+        return {"status": "completed", "history": history, "output": "done"}
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
+    manager._run_job(parent["id"])
+
+    assert spawned[0]["selected_categories"] == ["unknown_category"]
+
+
+def test_run_job_accepts_categories_when_capability_discovery_is_empty(tmp_path, monkeypatch) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    manager.mcp_client.capability_map = lambda: {}
+    import agent_backend.app.worker as worker_module
+
+    class FakeProcess:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def join(self, **_kwargs):
+            pass
+
+        exitcode = 0
+
+    class FakeReceiver:
+        def close(self):
+            pass
+
+        def poll(self):
+            return False
+
+    class FakeSender:
+        def close(self):
+            pass
+
+    class FakeContext:
+        def Pipe(self, **_kwargs):
+            return FakeReceiver(), FakeSender()
+
+        def Process(self, **kwargs):
+            return FakeProcess(**kwargs)
+
+    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
+    parent = create_job(db_path, prompt="delegate")
+    spawned: list[dict] = []
+
+    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
+        del kwargs
+        if not spawned:
+            receipt = spawn_subagent_callback({
+                "goal": "unknown task",
+                "categories": ["unknown_category"],
+                "working_path": str(tmp_path.resolve()),
+                "thinking_level": "medium",
+            })
+            spawned.append(get_job(db_path, receipt["child_job_id"]))
+        return {"status": "completed", "history": history, "output": "done"}
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
+    manager._run_job(parent["id"])
+
+    assert spawned[0]["selected_categories"] == ["unknown_category"]
 
 
 def test_run_job_failure_handles_default_model_without_id(tmp_path, monkeypatch) -> None:
@@ -392,3 +576,111 @@ def test_run_job_uses_selected_entry_first_and_persists_successful_fallback(
     assert manager.selected_model == "one"
     assert saved["selected_model"] == "one"
     assert [entry["model"] for entry in saved["llm"]] == ["first", "second"]
+
+
+def test_model_refreshed_on_each_outer_loop_iteration(tmp_path, monkeypatch) -> None:
+    """Model change between outer loop iterations must be picked up on the next iteration.
+
+    Regression test for the bug where the model snapshot was captured once
+    before the ``while True`` loop, so stopping a job, changing the model,
+    and resuming would still use the original model.
+    """
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    mcp = MCPClientManager()
+    mcp.load({})
+    # Provide two providers so set_model_id can switch between them.
+    manager = JobWorkerManager(
+        db_path=db_path,
+        mcp_client=mcp,
+        worker_count=1,
+        llm_model="nvidia/nemotron-ultra",
+        llm_provider="openai",
+        llm_providers=[
+            {"id": "nemotron", "provider": "openai", "model": "nvidia/nemotron-ultra"},
+            {"id": "codex", "provider": "openai", "model": "openai/codex-mini"},
+        ],
+        selected_model="nemotron",
+    )
+    job = create_job(db_path, prompt="do something")
+
+    captured_models: list[str] = []
+    call_count = 0
+
+    def fake_run_agent_loop(*, history, model, **kwargs):
+        nonlocal call_count
+        del kwargs
+        captured_models.append(model)
+        call_count += 1
+        if call_count == 1:
+            # Simulate user changing model mid-job then sending a steer message
+            # so the outer loop continues.
+            manager.set_model_id("codex")
+            submit_human_response(db_path, job["id"], "continue with new model")
+            return {
+                "status": "completed",
+                "history": history + [{"role": "assistant", "content": "first"}],
+                "output": "first",
+                "error": None,
+            }
+        # Second iteration — should now use 'codex'.
+        return {
+            "status": "completed",
+            "history": history + [{"role": "assistant", "content": "second"}],
+            "output": "second",
+            "error": None,
+        }
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
+    manager._run_job(job["id"])
+
+    assert call_count == 2, "Expected two iterations of the outer loop"
+    assert captured_models[0] == "nvidia/nemotron-ultra", "First iteration must use original model"
+    assert captured_models[1] == "openai/codex-mini", "Second iteration must use the updated model"
+
+
+def test_subagent_mcp_rpc_uses_parent_conversation_client() -> None:
+    import multiprocessing
+    import threading
+
+    class ParentConversation:
+        def __init__(self):
+            self.calls = []
+
+        def call_tool(self, name, arguments):  # noqa: ANN001
+            self.calls.append((name, arguments))
+            return {"through": "parent", "name": name}
+
+    parent, child = multiprocessing.get_context("spawn").Pipe(duplex=True)
+    conversation = ParentConversation()
+    server = threading.Thread(
+        target=JobWorkerManager._serve_subagent_mcp, args=(parent, conversation)
+    )
+    server.start()
+    tool_id = '["handy-coder","invoke_tool"]'
+    child.send({"type": "tool_call", "id": "call-1", "name": tool_id, "arguments": {"operation": "read"}})
+    response = child.recv()
+    child.send({"type": "result"})
+    server.join(timeout=1)
+    parent.close()
+    child.close()
+
+    assert response == {"id": "call-1", "result": {"through": "parent", "name": tool_id}}
+    assert conversation.calls == [(tool_id, {"operation": "read"})]
+
+
+def test_worker_shutdown_closes_conversation_mcp(tmp_path) -> None:
+    _, manager = _make_manager(tmp_path)
+
+    class Session:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    session = Session()
+    manager._conversation_mcp["conversation"] = session
+    manager.stop()
+
+    assert session.closed
+    assert manager._conversation_mcp == {}

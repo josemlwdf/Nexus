@@ -402,7 +402,7 @@ def test_agent_loop_groups_tool_notices_across_multiple_rounds(monkeypatch) -> N
     assert "terminal_exec" in system_msgs[0]["content"]
 
 
-def test_tool_usage_messages_start_new_group_after_user_or_assistant_text() -> None:
+def test_tool_usage_events_start_new_group_after_user_or_assistant_text() -> None:
     boundaries = (
         {"role": "user", "content": "Please also inspect the tests."},
         {"role": "assistant", "content": "The first task is complete."},
@@ -425,22 +425,33 @@ def test_tool_usage_messages_start_new_group_after_user_or_assistant_text() -> N
             {
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [{"id": "call-2"}],
+                "tool_calls": [{
+                    "id": "call-2",
+                    "function": {"name": "read_files", "arguments": '{"path":"README.md"}'},
+                }],
             },
             {"role": "tool", "tool_call_id": "call-2", "content": "result"},
         ]
 
-        loop._append_tool_usage_message(messages, "second notice", len(messages) - 1)
+        loop._append_tool_usage_event(
+            messages,
+            messages[-2]["tool_calls"][0],
+            {"content": "result"},
+        )
 
         system_msgs = [
             item
             for item in messages
             if item.get("role") == "system" and item.get("system_type") == "tool_usage"
         ]
-        assert [item["content"] for item in system_msgs] == [
-            "first notice",
-            "second notice",
-        ]
+        assert len(system_msgs) == 2
+        assert system_msgs[0]["content"] == "first notice"
+        assert system_msgs[1]["events"] == [{
+            "tool_call_id": "call-2",
+            "name": "read_files",
+            "arguments": {"path": "README.md"},
+            "status": "SUCCESS",
+        }]
 
 
 def test_tui_renders_compact_tool_result_cards(monkeypatch) -> None:

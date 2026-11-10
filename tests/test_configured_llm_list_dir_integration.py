@@ -127,6 +127,12 @@ def test_a_configured_provider_uses_list_dir_directly_and_through_backend(
         }
         backend_config_path = tmp_path / f"backend-{provider['id']}.json"
         backend_config_path.write_text(json.dumps(backend_config), encoding="utf-8")
+        prompt_dir = tmp_path / "prompts"
+        prompt_dir.mkdir(exist_ok=True)
+        prompt_dir.joinpath("prompts.md").write_text(
+            (Path(__file__).resolve().parents[1] / "prompts" / "prompts.md").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
         monkeypatch.setenv("NEXUS_CONFIG_PATH", str(backend_config_path))
         monkeypatch.setenv("AGENT_DB_PATH", str(tmp_path / f"backend-{provider['id']}.db"))
         monkeypatch.setenv("NEXUS_MCP_DISCOVERY_TIMEOUT_SECONDS", "15")

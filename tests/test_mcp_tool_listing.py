@@ -13,14 +13,15 @@ def test_mcp_info_lists_native_then_each_server_alphabetically() -> None:
         def json(self) -> dict:
             return {
                 "servers": [
+                    {"name": "handy-coder", "tools": ["invoke_tool", "get_tool_details"]},
                     {"name": "mcp-y", "tools": ["zeta", "alpha"]},
                     {"name": "mcp-x", "tools": ["second", "first"]},
                 ],
-                "native_tools": ["send_message", "ask_question"],
+                "native_tools": ["send_message", "ask_question", "spawn_subagent"],
             }
 
     class FakeClient:
-        async def get(self, _path: str) -> FakeResponse:
+        async def get(self, _path: str, **_kwargs) -> FakeResponse:
             return FakeResponse()
 
     class FakeUI:
@@ -36,6 +37,9 @@ def test_mcp_info_lists_native_then_each_server_alphabetically() -> None:
         assert available_tools.splitlines() == [
             "- ask_question (Nexus)",
             "- send_message (Nexus)",
+            "- spawn_subagent (Nexus)",
+            "- get_tool_details (subagent-only)",
+            "- invoke_tool (subagent-only)",
             "- first (MCP mcp-x)",
             "- second (MCP mcp-x)",
             "- alpha (MCP mcp-y)",

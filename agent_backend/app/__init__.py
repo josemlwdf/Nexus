@@ -19,6 +19,7 @@ def create_app() -> Flask:
 
     from .agent.mcp_client import MCPClientManager
     from .config import load_runtime_config
+    from .prompts import load_agent_prompts
     from .database import init_db
     from .routes import create_blueprint
     from .worker import BACKEND_LOG, JobWorkerManager, configure_logging
@@ -52,6 +53,7 @@ def create_app() -> Flask:
     )
     configure_logging(config_path)
     runtime_config = load_runtime_config(config_path)
+    agent_prompts = load_agent_prompts(config_path)
 
     db_path = os.getenv("AGENT_DB_PATH", runtime_config.db_path)
     worker_count = int(
@@ -89,6 +91,7 @@ def create_app() -> Flask:
         selected_model=runtime_config.selected_model,
         config_path=config_path,
         context_budget_tokens=runtime_config.context_budget_tokens,
+        agent_prompts=agent_prompts,
     )
     worker_manager.start()
     # Werkzeug starts the app twice in debug mode; only its serving child owns workers.

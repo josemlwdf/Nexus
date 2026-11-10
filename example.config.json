@@ -29,7 +29,9 @@
       "name": "handy-coder",
       "command": "/opt/handy-coder-mcp/.venv/bin/python",
       "args": [
-        "/opt/handy-coder-mcp/handy_coder_mcp.py"
+        "/opt/handy-coder-mcp/handy_coder_mcp.py",
+        "--root",
+        "/path/to/project"
       ]
     }
   ],

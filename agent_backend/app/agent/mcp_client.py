@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import threading
+from contextlib import AsyncExitStack
 from typing import Any, Literal
 
 try:
@@ -17,6 +20,7 @@ except ImportError:  # pragma: no cover - exercised via fallback behavior
 
 _DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 3.0
 _DEFAULT_TOOL_CALL_TIMEOUT_SECONDS = 120.0
+LOGGER = logging.getLogger("nexus.backend")
 
 DiscoveryStatus = Literal["live", "fallback"]
 
@@ -85,7 +89,12 @@ class MCPClientManager:
                     f"MCP server '{name}' tools must contain non-empty strings"
                 )
 
-            fallback_tools = [{"name": tool} for tool in tools_metadata]
+            configured_tools = list(tools_metadata)
+            if name.casefold() == "handy-coder":
+                configured_tools = sorted(set(configured_tools) | {
+                    "get_capabilities", "get_tool_details", "invoke_tool"
+                })
+            fallback_tools = [{"name": tool} for tool in configured_tools]
             validated[name] = {
                 "command": command,
                 "args": [str(arg) for arg in args],
@@ -104,6 +113,20 @@ class MCPClientManager:
 
         tool_index = {}
         for name, config in servers.items():
+            if name.casefold() == "handy-coder":
+                # Handy Coder is conversation-scoped. Keep proxy names visible
+                # before a conversation starts; its real schemas are learned
+                # from that conversation's persistent process.
+                validated[name] = {
+                    **validated[name],
+                    "tools": sorted(set(validated[name]["tools"]) | {
+                        "get_capabilities", "get_tool_details", "invoke_tool"
+                    }),
+                    "discovery": "fallback",
+                }
+                for tool_name in validated[name]["tools"]:
+                    tool_index[self._tool_id(name, tool_name)] = (name, tool_name, {})
+                continue
             discovered_tools, discovery = self._discover_tools_for_server(
                 command=config["command"],
                 args=[str(arg) for arg in config.get("args", [])],
@@ -112,6 +135,8 @@ class MCPClientManager:
             tools_metadata = config.get("tools", [])
             if not discovered_tools and tools_metadata:
                 discovered_tools = [{"name": tool} for tool in tools_metadata]
+            if not discovered_tools:
+                discovered_tools = [{"name": tool} for tool in validated[name]["tools"]]
 
             tool_list = [tool["name"] if isinstance(tool, dict) else tool for tool in discovered_tools]
             validated[name] = {**validated[name], "tools": tool_list, "discovery": discovery}
@@ -205,6 +230,10 @@ class MCPClientManager:
         """Return a configured MCP server by name."""
         return self._servers.get(name)
 
+    def conversation_client(self, job_id: str, root: str) -> "ConversationMCPClient":
+        """Create an isolated Handy Coder session for one conversation."""
+        return ConversationMCPClient(self, job_id, root)
+
     def restricted_to_categories(self, categories: list[str]) -> "RestrictedMCPClient":
         """Return a child-facing view restricted to Handy Coder categories."""
         return RestrictedMCPClient(self, categories)
@@ -222,8 +251,18 @@ class MCPClientManager:
         if server is None:
             return {}
         try:
-            result = self.call_tool(self._tool_id(server, "get_capabilities"), {})
-        except Exception:
+            # Handy Coder returns only a usage hint for an empty request. Ask
+            # for its category sections so this is a live allowlist.
+            result = self.call_tool(self._tool_id(server, "get_capabilities"), {
+                "categories": [
+                    "ai_coordination", "workspace_context", "file_management",
+                    "code_analysis", "build_test", "web", "system", "image",
+                    "git_management", "skills", "planning", "documentation",
+                    "communication",
+                ]
+            })
+        except Exception as exc:
+            LOGGER.warning("failed to discover Handy Coder capabilities: %s", exc)
             return {}
         categories = RestrictedMCPClient._category_tools(result)
         operation_map: dict[str, list[str]] = {}
@@ -330,6 +369,169 @@ class MCPClientManager:
         return [names[name] for name in sorted(names)]
 
 
+class _PersistentStdioSession:
+    """Keep one MCP stdio process and SDK session alive on a private event loop."""
+
+    def __init__(self, command: str, args: list[str], timeout: float) -> None:
+        self.command = command
+        self.args = args
+        self.timeout = timeout
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._session: Any = None
+        self._error: BaseException | None = None
+        self.tools: list[dict[str, Any]] = []
+        self._thread = threading.Thread(target=self._run, name="handy-coder-session", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout):
+            self.close()
+            raise TimeoutError("Handy Coder MCP session startup timed out")
+        if self._error:
+            raise RuntimeError("Handy Coder MCP session failed to start") from self._error
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._serve())
+        except BaseException as exc:
+            self._error = exc
+            self._ready.set()
+        finally:
+            loop.close()
+
+    async def _serve(self) -> None:
+        if ClientSession is None or StdioServerParameters is None or stdio_client is None:
+            raise RuntimeError("mcp SDK is not available")
+        async with AsyncExitStack() as stack:
+            read_stream, write_stream = await stack.enter_async_context(
+                stdio_client(StdioServerParameters(command=self.command, args=self.args))
+            )
+            self._session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+            await self._session.initialize()
+            self.tools = MCPClientManager._extract_tool_names(await self._session.list_tools())
+            self._ready.set()
+            await asyncio.to_thread(self._stop.wait)
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if not self._loop or not self._session:
+            raise RuntimeError("Handy Coder MCP session is not running")
+        future = asyncio.run_coroutine_threadsafe(self._session.call_tool(name, arguments), self._loop)
+        result = future.result(timeout=self.timeout)
+        return result.model_dump(mode="json") if hasattr(result, "model_dump") else str(result)
+
+    def close(self) -> None:
+        if self._thread.is_alive():
+            self._stop.set()
+            self._thread.join(timeout=2)
+
+
+class ConversationMCPClient:
+    """Conversation-scoped tool view using a persistent Handy Coder process."""
+
+    def __init__(self, base: MCPClientManager, job_id: str, root: str) -> None:
+        self._base = base
+        self.job_id = job_id
+        self.root = root
+        self._session: _PersistentStdioSession | None = None
+        self._lock = threading.RLock()
+        self._startup_failed = False
+
+    def _handy_name(self) -> str | None:
+        return next((name for name in self._base.list_servers() if name.casefold() == "handy-coder"), None)
+
+    @staticmethod
+    def _root_args(args: list[str], root: str) -> list[str]:
+        result: list[str] = []
+        skip = False
+        for arg in args:
+            if skip:
+                skip = False
+                continue
+            if arg == "--root":
+                skip = True
+            elif arg.startswith("--root="):
+                continue
+            else:
+                result.append(arg)
+        result.extend(["--root", root])
+        return result
+
+    def start(self) -> None:
+        with self._lock:
+            if self._session is not None or self._startup_failed or self._handy_name() is None:
+                return
+            config = self._base.get_server(self._handy_name())
+            assert config is not None
+            try:
+                self._session = _PersistentStdioSession(
+                    config["command"], self._root_args(config["args"], self.root),
+                    self._base._discovery_timeout_seconds,
+                )
+            except Exception as exc:
+                self._startup_failed = True
+                LOGGER.warning("failed to start Handy Coder for conversation %s: %s", self.job_id, exc)
+
+    def close(self) -> None:
+        with self._lock:
+            session, self._session = self._session, None
+        if session:
+            session.close()
+
+    def list_tools(self) -> list[str]:
+        self.start()
+        if self._session is None:
+            return self._base.list_tools()
+        handy = {item["name"] for item in self._session.tools} if self._session else set()
+        return sorted((set(self._base.list_tools()) - self._configured_handy_tools()) | handy)
+
+    def _configured_handy_tools(self) -> set[str]:
+        name = self._handy_name()
+        config = self._base.get_server(name) if name else None
+        return set(config.get("tools", [])) if config else set()
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        self.start()
+        if self._session is None:
+            return self._base.tool_schemas()
+        handy_name = self._handy_name()
+        schemas = [item for item in self._base.tool_schemas() if item["server"] != handy_name]
+        if handy_name and self._session:
+            schemas.extend({"server": handy_name, "name": item["name"],
+                            "tool_id": MCPClientManager._tool_id(handy_name, item["name"]),
+                            "inputSchema": item.get("inputSchema", {}),
+                            "description": item.get("description", "")} for item in self._session.tools)
+        return schemas
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        try:
+            parsed = json.loads(name)
+        except (TypeError, ValueError):
+            parsed = None
+        handy_name = self._handy_name()
+        tool_name = parsed[1] if isinstance(parsed, list) and len(parsed) == 2 else name
+        server_name = parsed[0] if isinstance(parsed, list) and len(parsed) == 2 else None
+        if handy_name and (server_name == handy_name or (server_name is None and tool_name in self._configured_handy_tools())):
+            self.start()
+            if self._session is None:
+                raise ValueError("Handy Coder MCP server is unavailable")
+            return self._session.call_tool(tool_name, arguments)
+        return self._base.call_tool(name, arguments)
+
+    def list_server_configs(self) -> list[dict[str, Any]]:
+        configs = self._base.list_server_configs()
+        handy_name = self._handy_name()
+        if handy_name and self._session:
+            discovered = {item["name"] for item in self._session.tools}
+            for item in configs:
+                if item["name"] == handy_name:
+                    item["tools"] = sorted(discovered)
+                    item["discovery"] = "live"
+        return configs
+
+
 class RestrictedMCPClient:
     """A child-facing MCP view restricted to Handy Coder capability groups.
 
@@ -356,18 +558,22 @@ class RestrictedMCPClient:
     @staticmethod
     def _payload(result: Any) -> Any:
         """Unwrap common MCP envelopes and JSON text blocks."""
+        if isinstance(result, str):
+            try:
+                return RestrictedMCPClient._payload(json.loads(result))
+            except (TypeError, ValueError):
+                return result
         if isinstance(result, dict):
             for key in ("structuredContent", "structured_content"):
-                if isinstance(result.get(key), (dict, list)):
-                    return result[key]
+                if key in result:
+                    return RestrictedMCPClient._payload(result[key])
             content = result.get("content")
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and isinstance(block.get("text"), str):
-                        try:
-                            return json.loads(block["text"])
-                        except (TypeError, ValueError):
-                            pass
+                        payload = RestrictedMCPClient._payload(block["text"])
+                        if isinstance(payload, (dict, list)):
+                            return payload
         return result
 
     @classmethod
@@ -376,6 +582,30 @@ class RestrictedMCPClient:
         if not isinstance(payload, dict):
             return {}
         categories = payload.get("tools", payload.get("categories", payload))
+        # Some MCP servers encode categories as a list of named groups.
+        if isinstance(categories, list):
+            categories = {
+                item.get("name", item.get("category", item.get("id"))):
+                    item.get("tools", item.get("operations", item.get("capabilities", [])))
+                for item in categories
+                if isinstance(item, dict)
+                and isinstance(item.get("name", item.get("category", item.get("id"))), str)
+            }
+        if isinstance(categories, dict):
+            normalized: dict[str, Any] = {}
+            for category, group in categories.items():
+                if isinstance(group, dict) and any(
+                    key in group for key in ("always_enabled", "runtime")
+                ):
+                    operations: dict[str, Any] = {}
+                    for section in ("always_enabled", "runtime"):
+                        tools = group.get(section)
+                        if isinstance(tools, dict):
+                            operations.update(tools)
+                    normalized[str(category)] = operations
+                else:
+                    normalized[str(category)] = group
+            categories = normalized
         return categories if isinstance(categories, dict) else {}
 
     @classmethod
@@ -397,12 +627,13 @@ class RestrictedMCPClient:
                     membership.setdefault(name, set()).add(str(category))
         return membership
 
-    def _raw_capabilities(self) -> Any:
+    def _raw_capabilities(self, categories: list[str]) -> Any:
         server = self._handy_server()
         if server is None:
             raise ValueError("Handy Coder MCP server is unavailable")
         return self._client.call_tool(
-            MCPClientManager._tool_id(server, "get_capabilities"), {}
+            MCPClientManager._tool_id(server, "get_capabilities"),
+            {"categories": categories},
         )
 
     def list_tools(self) -> list[str]:
@@ -423,13 +654,13 @@ class RestrictedMCPClient:
         description = item.get("description", "")
         if item.get("name") == "get_capabilities":
             return (
-                f"{description} Only selected categories are returned: "
-                f"{', '.join(sorted(self._categories))}."
+                f"{description} You may request only categories supplied by the "
+                "main agent; omitting categories discovers that supplied list."
             )
         return description
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """Enforce the category allowlist at the final tool execution boundary."""
+        """Restrict discovery categories while proxying other calls unchanged."""
         try:
             parsed = json.loads(name)
         except (TypeError, ValueError):
@@ -442,19 +673,27 @@ class RestrictedMCPClient:
             if tool_name not in self.PROXY_TOOLS:
                 raise PermissionError("Handy Coder tool is not exposed to child agents")
             if tool_name == "get_capabilities":
-                return self._filtered_capabilities(self._raw_capabilities())
-            if tool_name in {"invoke_tool", "get_tool_details"}:
-                target = self._target_tool(arguments)
-                if not target:
-                    raise PermissionError("Handy Coder operation name is required")
-                capabilities = self._raw_capabilities()
-                categories = self._tool_categories(capabilities).get(target, set())
-                if not categories.intersection(self._categories):
-                    raise PermissionError(
-                        f"Handy Coder operation '{target}' is outside the selected categories "
-                        f"{sorted(self._categories)}; available operations by selected category: "
-                        f"{self._selected_capability_context(capabilities)}"
-                    )
+                requested = arguments.get("categories")
+                if requested is None:
+                    requested = sorted(self._categories)
+                if not isinstance(requested, list) or not all(
+                    isinstance(category, str) and category.strip()
+                    for category in requested
+                ):
+                    return {"error": "categories must be an array of category names"}
+                requested = list(dict.fromkeys(category.strip() for category in requested))
+                denied = [category for category in requested if category not in self._categories]
+                if denied:
+                    return {
+                        "error": (
+                            f"Requested categories {denied} were not supplied by the main agent. "
+                            "The main agent must supply those categories when spawning you."
+                        ),
+                        "error_code": "category_not_supplied_by_parent",
+                    }
+                return self._filtered_capabilities(
+                    self._raw_capabilities(requested), set(requested)
+                )
         return self._client.call_tool(name, arguments)
 
     def _selected_capability_context(self, result: Any) -> dict[str, list[str]]:
@@ -479,7 +718,7 @@ class RestrictedMCPClient:
                 return target
         return None
 
-    def _filtered_capabilities(self, result: Any) -> Any:
+    def _filtered_capabilities(self, result: Any, allowed: set[str] | None = None) -> Any:
         payload = self._payload(result)
         if not isinstance(payload, dict):
             return result
@@ -487,7 +726,7 @@ class RestrictedMCPClient:
         filtered = {
             category: tools
             for category, tools in categories.items()
-            if category in self._categories
+            if category in (self._categories if allowed is None else allowed)
         }
         # Preserve unrelated response metadata, replacing the category map at
         # the same location used by the upstream response.

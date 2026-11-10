@@ -77,6 +77,11 @@ def test_run_tests_timeout_result_survives_backend_job(
     }
     config_path = tmp_path / "nexus-config.json"
     config_path.write_text(json.dumps(test_config), encoding="utf-8")
+    prompt_dir = tmp_path / "prompts"
+    prompt_dir.mkdir()
+    prompt_dir.joinpath("prompts.md").write_text(
+        (root / "prompts" / "prompts.md").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("AGENT_DB_PATH", str(tmp_path / "backend.db"))
     # Handy Coder's process runner defaults to 30 seconds. Nexus must allow

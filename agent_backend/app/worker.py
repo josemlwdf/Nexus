@@ -25,7 +25,7 @@ from .database import (
     update_task_context,
     append_subagent_summary,
     create_subagent_job,
-    list_subagent_jobs,
+    delete_job,
     mark_interrupted_subagents_failed,
 )
 from .llm import update_configured_model
@@ -68,6 +68,7 @@ class JobWorkerManager:
         selected_model: str | None = None,
         config_path: str | None = None,
         context_budget_tokens: int = 20000,
+        agent_prompts: dict[str, str] | None = None,
         subagent_process_target: Any = None,
     ) -> None:
         """Init function."""
@@ -80,6 +81,7 @@ class JobWorkerManager:
         self.selected_model = selected_model
         self.config_path = config_path
         self.context_budget_tokens = context_budget_tokens
+        self.agent_prompts = agent_prompts or {"main_agent": "", "subagent": ""}
         self.subagent_process_target = subagent_process_target
         configure_logging(config_path)
         self._responsive: set[str] = set()
@@ -96,8 +98,37 @@ class JobWorkerManager:
         self._probe_start_lock = threading.Lock()
         self._probe_thread: threading.Thread | None = None
         self._cancel_events: dict[str, threading.Event] = {}
-        self._subagents: dict[str, dict[str, tuple[Any, Any]]] = {}
+        self._subagents: dict[str, dict[str, tuple[Any, Any, Any]]] = {}
         self._subagents_lock = threading.Lock()
+        self._conversation_mcp: dict[str, Any] = {}
+        self._conversation_mcp_lock = threading.Lock()
+
+    def close_conversation_mcp(self, job_id: str) -> None:
+        with self._conversation_mcp_lock:
+            client = self._conversation_mcp.pop(job_id, None)
+        if client is not None and hasattr(client, "close"):
+            client.close()
+
+    def close_all_conversation_mcp(self) -> None:
+        with self._conversation_mcp_lock:
+            job_ids = list(self._conversation_mcp)
+        for job_id in job_ids:
+            self.close_conversation_mcp(job_id)
+
+    def _conversation_client(self, job: dict[str, Any]) -> Any:
+        with self._conversation_mcp_lock:
+            client = self._conversation_mcp.get(job["id"])
+            if client is None:
+                client = self.mcp_client.conversation_client(
+                    job["id"], job.get("workspace_root") or "/"
+                )
+                self._conversation_mcp[job["id"]] = client
+        client.start()
+        return client
+
+    def get_conversation_mcp(self, job_id: str) -> Any | None:
+        with self._conversation_mcp_lock:
+            return self._conversation_mcp.get(job_id)
 
     def cancel_job(self, job_id: str) -> bool:
         """Request cancellation for a running job or cancel a queued job."""
@@ -144,6 +175,8 @@ class JobWorkerManager:
                         error=None,
                     )
                 parents_to_resume.add(parent_id)
+            if parent_id:
+                delete_job(self.db_path, child["id"])
         for parent_id in parents_to_resume:
             self.enqueue(parent_id)
 
@@ -169,6 +202,7 @@ class JobWorkerManager:
     def stop(self) -> None:
         """Stop worker threads cleanly."""
         self._stop_event.set()
+        self.close_all_conversation_mcp()
         with self._subagents_lock:
             parent_ids = list(self._subagents)
         for parent_id in parent_ids:
@@ -341,7 +375,6 @@ class JobWorkerManager:
         job = get_job(self.db_path, job_id)
         if not job or job["status"] != "queued":
             return
-
         update_job(
             self.db_path,
             job_id,
@@ -350,13 +383,7 @@ class JobWorkerManager:
             output="Job started.",
             error=None,
         )
-
-        with self._model_lock:
-            model = self.llm_model
-            provider = self.llm_provider
-            providers = deepcopy(self.llm_providers)
-            selected_model = self.selected_model
-        providers.sort(key=lambda item: item.get("id") != selected_model)
+        conversation_mcp = self._conversation_client(job)
 
         history = job["history"]
         scratchpad = job.get("scratchpad") or ""
@@ -373,21 +400,6 @@ class JobWorkerManager:
             update_job_scratchpad(self.db_path, job_id, content)
             scratchpad = content
 
-        coordinator_capabilities: dict[str, list[str]] = {}
-        if job.get("parent_job_id") is None:
-            try:
-                coordinator_capabilities = self.mcp_client.capability_map()
-                if not coordinator_capabilities:
-                    # Keep compatibility with injected clients that implement
-                    # the older category-only capability interface.
-                    coordinator_capabilities = {
-                        category: []
-                        for category in self.mcp_client.capability_categories()
-                    }
-            except Exception:
-                BACKEND_LOG.exception("failed to read Handy Coder categories job_id=%s", job_id)
-        coordinator_categories = sorted(coordinator_capabilities)
-        has_live_capability_map = any(coordinator_capabilities.values())
         coordinator_working_path = os.getcwd()
 
         def spawn_subagent(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -395,20 +407,6 @@ class JobWorkerManager:
             from .agent.subagent_runtime import run_subagent_process
 
             categories = arguments["categories"]
-            if not set(categories).issubset(coordinator_categories):
-                raise ValueError(
-                    "selected_category_is_not_available_from_get_capabilities; "
-                    f"available category operations: {coordinator_capabilities}"
-                )
-            empty_categories = [
-                category for category in categories
-                if not coordinator_capabilities.get(category)
-            ] if has_live_capability_map else []
-            if empty_categories:
-                raise ValueError(
-                    f"selected categories expose no operations: {empty_categories}; "
-                    f"available category operations: {coordinator_capabilities}"
-                )
             working_path = str(Path(arguments["working_path"]).resolve())
             if not Path(working_path).is_dir():
                 raise ValueError("working_path_must_be_existing_directory")
@@ -420,27 +418,21 @@ class JobWorkerManager:
                 working_path=working_path,
                 thinking_level=arguments["thinking_level"],
             )
-            parent_mcp_servers = {
-                item["name"]: {
-                    "command": item["command"],
-                    "args": item.get("args", []),
-                    "tools": item.get("tools", []),
-                }
-                for item in self.mcp_client.list_server_configs()
-            }
             context = multiprocessing.get_context("spawn")
-            receiver, sender = context.Pipe(duplex=False)
+            receiver, sender = context.Pipe(duplex=True)
             child_kwargs = {
                     "result_pipe": sender,
                     "db_path": self.db_path,
                     "child_job_id": child["id"],
                     "working_path": working_path,
                     "selected_categories": categories,
-                    "mcp_servers": parent_mcp_servers,
+                    "mcp_tools": conversation_mcp.list_tools(),
+                    "mcp_tool_schemas": conversation_mcp.tool_schemas(),
                     "model": model,
                     "provider": provider,
                     "llm_providers": providers,
                     "context_budget_tokens": self.context_budget_tokens,
+                    "agent_prompt": self.agent_prompts["subagent"],
                 }
             process = context.Process(
                 target=_subagent_process_entry,
@@ -457,8 +449,15 @@ class JobWorkerManager:
                 append_subagent_summary(self.db_path, job_id, child["id"], str(exc))
                 raise
             sender.close()
+            rpc_thread = threading.Thread(
+                target=self._serve_subagent_mcp,
+                args=(receiver, conversation_mcp),
+                name=f"subagent-mcp-{child['id'][:8]}",
+                daemon=True,
+            )
+            rpc_thread.start()
             with self._subagents_lock:
-                self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver)
+                self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver, rpc_thread)
             return {"child_job_id": child["id"], "status": "running"}
 
         def collect_finished_subagents(*, wait_for_one: bool) -> bool:
@@ -466,19 +465,15 @@ class JobWorkerManager:
             while True:
                 with self._subagents_lock:
                     children = list(self._subagents.get(job_id, {}).items())
-                finished: list[tuple[str, Any, Any]] = []
-                for child_id, (process, receiver) in children:
+                finished: list[tuple[str, Any, Any, Any]] = []
+                for child_id, (process, receiver, rpc_thread) in children:
                     if not process.is_alive():
                         process.join(timeout=0.1)
-                        finished.append((child_id, process, receiver))
+                        finished.append((child_id, process, receiver, rpc_thread))
                 if finished:
-                    for child_id, process, receiver in finished:
+                    for child_id, process, receiver, rpc_thread in finished:
                         child = get_job(self.db_path, child_id)
-                        if receiver.poll():
-                            try:
-                                receiver.recv()
-                            except (EOFError, OSError):
-                                pass
+                        rpc_thread.join(timeout=1)
                         receiver.close()
                         with self._subagents_lock:
                             self._subagents.get(job_id, {}).pop(child_id, None)
@@ -493,6 +488,10 @@ class JobWorkerManager:
                         if child:
                             summary = child.get("output") or child.get("error") or f"Child exited with code {process.exitcode}."
                             append_subagent_summary(self.db_path, job_id, child_id, summary)
+                            # The parent history now owns the result; remove the
+                            # temporary child session so it does not appear in
+                            # the user's session list.
+                            delete_job(self.db_path, child_id)
                     with self._subagents_lock:
                         if not self._subagents.get(job_id):
                             self._subagents.pop(job_id, None)
@@ -508,20 +507,28 @@ class JobWorkerManager:
                 self._cancel_subagents(job_id)
 
         while True:
+            with self._model_lock:
+                model = self.llm_model
+                provider = self.llm_provider
+                providers = deepcopy(self.llm_providers)
+                selected_model = self.selected_model
+            providers.sort(key=lambda item: item.get("id") != selected_model)
+
             result: dict[str, Any] = run_agent_loop(
                 prompt=job["prompt"],
                 history=history,
                 model=model,
                 provider=provider,
                 llm_providers=providers,
-                mcp_tools=self.mcp_client.list_tools(),
-                mcp_tool_schemas=self.mcp_client.tool_schemas(),
-                tool_executor=self.mcp_client.call_tool,
+                mcp_tools=conversation_mcp.list_tools(),
+                mcp_tool_schemas=conversation_mcp.tool_schemas(),
+                tool_executor=conversation_mcp.call_tool,
                 scratchpad=scratchpad,
                 task_context=task_context,
                 context_checkpoint=context_checkpoint,
                 thinking_level=job.get("thinking_level"),
                 context_budget_tokens=self.context_budget_tokens,
+                agent_prompt=self.agent_prompts["main_agent"],
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
                 scratchpad_updater=persist_scratchpad,
@@ -541,8 +548,6 @@ class JobWorkerManager:
                 progress_publisher=lambda event: self.publish_progress(job_id, event),
                 is_parent_agent=job.get("parent_job_id") is None,
                 spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
-                handy_coder_categories=coordinator_categories if job.get("parent_job_id") is None else None,
-                handy_coder_capability_map=(coordinator_capabilities if has_live_capability_map else None) if job.get("parent_job_id") is None else None,
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
             )
 
@@ -608,11 +613,32 @@ class JobWorkerManager:
         with self._subagents_lock:
             return bool(self._subagents.get(parent_job_id))
 
+    @staticmethod
+    def _serve_subagent_mcp(connection: Any, client: Any) -> None:
+        """Serve child tool calls through its parent conversation's MCP session."""
+        if not callable(getattr(connection, "recv", None)):
+            return
+        try:
+            while True:
+                message = connection.recv()
+                if not isinstance(message, dict) or message.get("type") == "result":
+                    return
+                if message.get("type") != "tool_call":
+                    continue
+                try:
+                    result = client.call_tool(message["name"], message.get("arguments", {}))
+                    response = {"id": message.get("id"), "result": result}
+                except Exception as exc:
+                    response = {"id": message.get("id"), "error": f"{type(exc).__name__}: {exc}"}
+                connection.send(response)
+        except (EOFError, OSError):
+            return
+
     def _cancel_subagents(self, parent_job_id: str) -> None:
         """Terminate active child processes belonging to one parent job."""
         with self._subagents_lock:
             children = list(self._subagents.pop(parent_job_id, {}).items())
-        for child_id, (process, receiver) in children:
+        for child_id, (process, receiver, rpc_thread) in children:
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=2)
@@ -620,12 +646,13 @@ class JobWorkerManager:
                     process.kill()
                     process.join(timeout=1)
             receiver.close()
+            rpc_thread.join(timeout=1)
             child = get_job(self.db_path, child_id)
             if child and child.get("status") in {"queued", "running"}:
                 update_job(self.db_path, child_id, status="cancelled", output="Stopped by parent.", error=None)
-            # Keep the terminal child record for job history and inspection.
             if child:
                 append_subagent_summary(
                     self.db_path, parent_job_id, child_id,
                     child.get("output") or child.get("error") or "Stopped by parent.",
                 )
+                delete_job(self.db_path, child_id)

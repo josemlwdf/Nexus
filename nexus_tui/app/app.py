@@ -76,6 +76,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         """Init function."""
         super().__init__()
         self.settings = settings
+        self.startup_directory = str(Path.cwd())
         self.api_base_url = settings.api_base_url.rstrip("/")
         self.client: httpx.AsyncClient | None = None
         self.jobs: dict[str, JobState] = {}
@@ -146,6 +147,16 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def _systemd_unit_path() -> Path:
         return Path.home() / ".config" / "systemd" / "user" / "nexus.service"
 
+    @staticmethod
+    def _service_python(service_path: Path) -> Path:
+        """Use the workspace environment so the service has project dependencies."""
+        workspace_python = service_path.parent / ".venv" / "bin" / "python"
+        if workspace_python.is_file():
+            # Keep the venv path itself; resolving its interpreter symlink makes
+            # Python ignore the environment and load only system packages.
+            return workspace_python.absolute()
+        return Path(sys.executable).resolve()
+
     def _run_systemctl(self, *args: str) -> None:
         if platform.system() != "Linux":
             raise RuntimeError("Backend service commands require Linux with systemd.")
@@ -171,12 +182,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             service_path = self._service_path().resolve()
             if not service_path.is_file():
                 raise RuntimeError(f"Could not find backend entry point: {service_path}")
-            python = Path(sys.executable).resolve()
+            python = self._service_python(service_path)
             quote = lambda value: '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
             contents = (
                 "[Unit]\nDescription=Nexus Agent Backend\nAfter=default.target\n\n"
                 "[Service]\nType=simple\n"
-                f"WorkingDirectory={quote(service_path.parent)}\n"
+                f"WorkingDirectory={service_path.parent}\n"
                 f"ExecStart={quote(python)} {quote(service_path)}\n"
                 "Restart=on-failure\n\n[Install]\nWantedBy=default.target\n"
             )
@@ -184,6 +195,8 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             unit.write_text(contents, encoding="utf-8")
             self._run_systemctl("daemon-reload")
             self._run_systemctl("enable", "--now", "nexus.service")
+            # `enable --now` leaves an already-running unit on its old command.
+            self._run_systemctl("restart", "nexus.service")
             return f"Installed and started {unit}."
         if action == "uninstall":
             self._run_systemctl("disable", "--now", "nexus.service")
@@ -298,7 +311,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         if text and self._busy and not text.startswith("/") and not self.active_job_id:
             self._deferred_steering.append(text)
             return
-        if text and self._busy and not text.startswith("/") and self.active_job_id:
+        if text and not text.startswith("/") and self.active_job_id:
             active_job = self.jobs.get(self.active_job_id)
             if active_job and active_job.status in {"queued", "running"}:
                 asyncio.create_task(self._steer_active_job(self.active_job_id, text))
@@ -589,6 +602,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             if text.strip():
                 self._pending_prompt_scroll = True
                 log.call_after_refresh(self._scroll_log_to_bottom, log)
+            selected_job = self.jobs.get(self.active_job_id or "")
+            if selected_job and selected_job.status in {"queued", "running"}:
+                await self._steer_active_job(selected_job.id, text)
+                return
             reusable_active_job = self._get_reusable_active_job()
             if reusable_active_job is not None:
                 updated = await self._respond_to_job(reusable_active_job.id, text)

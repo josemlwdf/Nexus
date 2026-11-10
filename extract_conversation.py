@@ -119,6 +119,10 @@ def get_model_requests(db_path: Path, job_id: str) -> list[dict[str, Any]]:
             ) from exc
         if not isinstance(request, dict):
             raise ValueError(f"Conversation {job_id} has an invalid recorded request")
+        # Context-compaction snapshots historically added this bookkeeping
+        # field after capturing the LiteLLM kwargs. It is not a LiteLLM
+        # completion argument, so omit it from the exported request payload.
+        request.pop("thinking_level", None)
         requests.append(request)
     return requests
 
