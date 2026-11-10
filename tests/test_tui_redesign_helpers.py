@@ -9,6 +9,7 @@ from nexus_tui.app.app import (
     NexusTUI,
     filter_conversation_entries,
     filter_slash_commands,
+    is_slash_command,
 )
 from nexus_tui.app.config import TUISettings
 
@@ -38,6 +39,17 @@ def test_filter_slash_commands_returns_all_for_bare_slash() -> None:
     result = filter_slash_commands(commands, "/")
 
     assert result == commands
+
+
+def test_slash_followed_by_space_or_symbol_is_prompt_text() -> None:
+    """Slash input starts a command only when a command name follows it."""
+    commands = [("/help", "Show command help")]
+
+    for prompt in ("/ hello", "/+hello", "//hello"):
+        assert not is_slash_command(prompt)
+        assert filter_slash_commands(commands, prompt) == []
+
+    assert is_slash_command("/help")
 
 
 def test_filter_slash_commands_matches_command_and_description() -> None:

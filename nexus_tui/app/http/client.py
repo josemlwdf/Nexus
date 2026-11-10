@@ -304,7 +304,6 @@ class NexusHttpMixin:
 
     async def _show_mcp_info(self) -> None:
         """Fetch and render configured MCP servers and tools."""
-        self._log_view_mode = "conversation"
         try:
             assert self.client is not None
             active_job_id = getattr(self, "active_job_id", None)

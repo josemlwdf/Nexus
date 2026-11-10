@@ -82,6 +82,11 @@ Supported sections:
 - `extras`: reserved object for future configuration
 
 Environment variables still override file values (`AGENT_DB_PATH`, `AGENT_WORKER_THREADS`).
+The backend also runs a daemon cleanup thread that removes subagent conversations
+whose parent conversation has been deleted, including any nested subagents. Main
+conversations and subagents with an existing parent are retained. The default
+cleanup interval is one hour and can be changed with
+`AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS`.
 
 Example:
 

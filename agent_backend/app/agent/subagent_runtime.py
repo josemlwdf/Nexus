@@ -21,6 +21,7 @@ def run_subagent_process(
     llm_providers: list[dict[str, Any]],
     context_budget_tokens: int,
     agent_prompt: str = "",
+    conversation_id: str | None = None,
 ) -> None:
     """Run one child in its own process, persisting its final result."""
     from ..database import get_job, update_job
@@ -37,7 +38,7 @@ def run_subagent_process(
         def call_parent_tool(name: str, arguments: dict[str, Any]) -> Any:
             request_id = os.urandom(12).hex()
             result_pipe.send({"type": "tool_call", "id": request_id,
-                              "name": name, "arguments": arguments})
+                              "name": name, "arguments": arguments, "agent_id": child_job_id})
             while True:
                 response = result_pipe.recv()
                 if isinstance(response, dict) and response.get("id") == request_id:
@@ -62,6 +63,8 @@ def run_subagent_process(
             context_budget_tokens=context_budget_tokens,
             agent_prompt=agent_prompt,
             is_parent_agent=False,
+            execution_registry_callback=lambda arguments: call_parent_tool("manage_execution_registry", arguments),
+            execution_registry_conversation_id=conversation_id,
         )
         status = result.get("status", "failed")
         if status not in {"completed", "failed", "awaiting_input", "cancelled"}:

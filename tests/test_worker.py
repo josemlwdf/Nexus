@@ -81,7 +81,7 @@ def test_start_reports_interrupted_children_and_resumes_parent(tmp_path, monkeyp
         stored = get_job(db_path, job_id)
         child_state = get_job(db_path, child["id"])
         assert stored is not None and stored["status"] == "queued"
-        assert child_state is None
+        assert child_state is not None and child_state["status"] == "failed"
         assert any(
             "subagent_interrupted_by_backend_restart" in item.get("content", "")
             for item in stored["history"]
@@ -130,7 +130,7 @@ def test_cancelling_parent_terminates_active_child_process(tmp_path, monkeypatch
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert get_job(db_path, parent["id"])["status"] == "cancelled"
-    assert get_job(db_path, child_ids[0]) is None
+    assert get_job(db_path, child_ids[0])["status"] == "cancelled"
 
 
 def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> None:

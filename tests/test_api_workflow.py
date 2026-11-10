@@ -43,7 +43,7 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     assert payload == {
         "servers": [],
         "tools": [],
-        "native_tools": ["ask_question", "send_message", "spawn_subagent", "update_scratchpad"],
+        "native_tools": ["ask_question", "manage_execution_registry", "send_message", "spawn_subagent", "update_scratchpad"],
     }
 
 
@@ -151,7 +151,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                     }
                 ],
                 "tools": ["discovered_tool"],
-                "native_tools": ["ask_question", "send_message", "spawn_subagent", "update_scratchpad"],
+                "native_tools": ["ask_question", "manage_execution_registry", "send_message", "spawn_subagent", "update_scratchpad"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -212,7 +212,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                     }
                 ],
                 "tools": [],
-                "native_tools": ["ask_question", "send_message", "spawn_subagent", "update_scratchpad"],
+                "native_tools": ["ask_question", "manage_execution_registry", "send_message", "spawn_subagent", "update_scratchpad"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -291,7 +291,7 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
                 item["function"]["name"] for item in tools_payload
             ] == [
                 "ask_question", "send_message", "update_scratchpad",
-                "get_capabilities", "spawn_subagent",
+                "get_capabilities", "manage_execution_registry", "spawn_subagent",
             ]
             assert "Start a child agent" in tools_payload[-1]["function"]["description"]
     finally:

@@ -37,6 +37,7 @@ from .shared import (
     # Backward-compat re-exports consumed by existing tests
     filter_conversation_entries,
     filter_slash_commands,
+    is_slash_command,
 )
 from .ui.widgets import ConfirmationPanel, CopyMessageItem, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, QuestionItem, SelectablePanel, SlashCommandItem
 from .ui.screens import (
@@ -93,8 +94,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._jobs_loaded = False
         self._displayed_job_id: str | None = None
         self._rendered_scroll_messages: list[tuple[str, str]] = []
+        self._rendered_visible_messages: list[tuple[str, str, str, str]] = []
         self._pending_prompt_scroll = False
         self._system_messages: dict[str, list[str]] = {}
+        self._transient_command_output = None
         self._log_view_mode = "conversation"
         self._generating_frame = 0
         self._selected_model_name: str | None = None
@@ -297,21 +300,22 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             command, _ = self._filtered_slash_commands[self._slash_selected_index]
             self._suppress_slash_overlay_update = True
             prompt.text = command
+            prompt.move_cursor(prompt.document.end)
             self._hide_slash_overlay()
             prompt.focus()
             return
 
         text = value.strip()
-        if text and not self._busy and not text.startswith("/"):
+        if text and not self._busy and not is_slash_command(text):
             self._prompt_history.append(text)
             del self._prompt_history[:-10]
         self._reset_prompt_history_navigation()
         prompt.clear()
         self._hide_slash_overlay()
-        if text and self._busy and not text.startswith("/") and not self.active_job_id:
+        if text and self._busy and not is_slash_command(text) and not self.active_job_id:
             self._deferred_steering.append(text)
             return
-        if text and not text.startswith("/") and self.active_job_id:
+        if text and not is_slash_command(text) and self.active_job_id:
             active_job = self.jobs.get(self.active_job_id)
             if active_job and active_job.status in {"queued", "running"}:
                 asyncio.create_task(self._steer_active_job(self.active_job_id, text))
@@ -476,6 +480,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         if isinstance(event.item, SlashCommandItem):
             command_input = self.query_one("#command-input", PromptTextArea)
             command_input.text = event.item.command
+            command_input.move_cursor(command_input.document.end)
             self._hide_slash_overlay()
             command_input.focus()
             return
@@ -587,10 +592,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 )
                 return
             if text == "/help":
-                self._log_view_mode = "help"
                 self._render_help()
                 return
-            if text.startswith("/"):
+            if is_slash_command(text):
                 log.write(
                     f"[{STATUS_COLOR}]Unknown command:[/{STATUS_COLOR}] "
                     f"{text} (try /help)",
@@ -600,6 +604,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
 
             self._log_view_mode = "conversation"
             if text.strip():
+                self._transient_command_output = None
                 self._pending_prompt_scroll = True
                 log.call_after_refresh(self._scroll_log_to_bottom, log)
             selected_job = self.jobs.get(self.active_job_id or "")

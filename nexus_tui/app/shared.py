@@ -56,7 +56,7 @@ def filter_slash_commands(
 ) -> list[tuple[str, str]]:
     """Return slash commands matching current command-input text."""
     stripped = text.strip()
-    if not stripped.startswith("/"):
+    if not is_slash_command(stripped):
         return []
     needle = stripped[1:].lower()
     if not needle:
@@ -75,6 +75,12 @@ def filter_slash_commands(
         for command, description in commands
         if needle in description.lower()
     ]
+
+
+def is_slash_command(text: str) -> bool:
+    """Return whether text starts with a slash command name."""
+    stripped = text.lstrip()
+    return len(stripped) > 1 and stripped[0] == "/" and stripped[1].isalpha()
 
 
 def filter_conversation_entries(

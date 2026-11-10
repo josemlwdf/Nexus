@@ -417,7 +417,7 @@ class JobWorkerManager:
                 working_path=working_path,
                 thinking_level=arguments["thinking_level"],
             )
-            link_child_execution(self.db_path, job_id, child["id"], arguments["goal"])
+            rid = link_child_execution(self.db_path, job_id, child["id"], arguments["goal"])
             context = multiprocessing.get_context("spawn")
             receiver, sender = context.Pipe(duplex=True)
             child_kwargs = {
@@ -433,6 +433,7 @@ class JobWorkerManager:
                     "llm_providers": providers,
                     "context_budget_tokens": self.context_budget_tokens,
                     "agent_prompt": self.agent_prompts["subagent"],
+                    "conversation_id": job_id,
                 }
             process = context.Process(
                 target=_subagent_process_entry,
@@ -451,14 +452,14 @@ class JobWorkerManager:
             sender.close()
             rpc_thread = threading.Thread(
                 target=self._serve_subagent_mcp,
-                args=(receiver, conversation_mcp),
+                args=(receiver, conversation_mcp, self.db_path, job_id),
                 name=f"subagent-mcp-{child['id'][:8]}",
                 daemon=True,
             )
             rpc_thread.start()
             with self._subagents_lock:
                 self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver, rpc_thread)
-            return {"child_job_id": child["id"], "status": "running"}
+            return {"child_job_id": child["id"], "id": child["id"], "registry_id": rid, "status": "running"}
 
         def collect_finished_subagents(*, wait_for_one: bool) -> bool:
             """Append completed child results; optionally wait for one result."""
@@ -547,9 +548,9 @@ class JobWorkerManager:
                 spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
                 execution_registry_callback=lambda args: manage_execution_registry(
-                    self.db_path, job_id, args["action"], **{k:v for k,v in args.items() if k not in {"action","conversation_id"}}
-                ) if job.get("parent_job_id") is None else None,
-                execution_registry_conversation_id=job_id,
+                    self.db_path, job.get("parent_job_id") or job_id, args["action"], owner=job_id, **{k:v for k,v in args.items() if k not in {"action","conversation_id"}}
+                ),
+                execution_registry_conversation_id=job.get("parent_job_id") or job_id,
             )
 
             # A coordinator cannot finish before its children. Every child
@@ -615,7 +616,7 @@ class JobWorkerManager:
             return bool(self._subagents.get(parent_job_id))
 
     @staticmethod
-    def _serve_subagent_mcp(connection: Any, client: Any) -> None:
+    def _serve_subagent_mcp(connection: Any, client: Any, db_path: str | None = None, conversation_id: str | None = None) -> None:
         """Serve child tool calls through its parent conversation's MCP session."""
         if not callable(getattr(connection, "recv", None)):
             return
@@ -627,7 +628,13 @@ class JobWorkerManager:
                 if message.get("type") != "tool_call":
                     continue
                 try:
-                    result = client.call_tool(message["name"], message.get("arguments", {}))
+                    if message["name"] == "manage_execution_registry" and db_path and conversation_id:
+                        from .database import manage_execution_registry
+                        arguments = message.get("arguments", {})
+                        child_id = message.get("agent_id")
+                        result = manage_execution_registry(db_path, conversation_id, arguments["action"], owner=child_id, **{k:v for k,v in arguments.items() if k not in {"action", "conversation_id"}})
+                    else:
+                        result = client.call_tool(message["name"], message.get("arguments", {}))
                     response = {"id": message.get("id"), "result": result}
                 except Exception as exc:
                     response = {"id": message.get("id"), "error": f"{type(exc).__name__}: {exc}"}

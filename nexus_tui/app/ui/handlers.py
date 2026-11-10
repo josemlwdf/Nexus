@@ -424,7 +424,6 @@ class NexusHandlersMixin:
 
     def _render_help(self) -> None:
         """Render slash command help in the log pane."""
-        self._log_view_mode = "conversation"
         message = Text("Slash commands\n\n")
         for command, description in self._slash_commands:
             if command == "/service":
@@ -441,10 +440,18 @@ class NexusHandlersMixin:
         self._write_system_message(message)
 
     def _write_system_message(self, content: Text) -> None:
-        """Append a system-role panel to the conversation log."""
-        conversation_id = self.active_job_id or "__new_conversation__"
-        self._system_messages.setdefault(conversation_id, []).append(content.plain)
-        self._render_system_message(content)
+        """Show command output until the conversation receives another message."""
+        log = self.query_one("#log-output", RichLog)
+        job = self.jobs.get(self.active_job_id or "")
+        if job is not None:
+            # Rebuild from the transcript so repeated commands replace their
+            # previous output without hiding older conversation messages.
+            self._transient_command_output = None
+            self._render_job(job)
+        else:
+            log.clear()
+        self._transient_command_output = content
+        self._render_system_message(content, scroll_to_bottom=True)
 
     def _render_system_message(
         self, content: Text, *, scroll_to_bottom: bool = False

@@ -471,6 +471,8 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
         "ask_question", "send_message", "update_scratchpad",
         "get_capabilities", "manage_execution_registry", "spawn_subagent",
     ]
+    assert tools[-2]["function"]["parameters"]["required"] == ["action"]
+    assert "conversation_id" in tools[-2]["function"]["parameters"]["properties"]
     assert tools[-1]["function"]["parameters"]["required"] == [
         "goal", "categories", "working_path", "thinking_level"
     ]
@@ -489,6 +491,73 @@ def test_registry_tool_rejects_wrong_conversation_id(monkeypatch) -> None:
     invoked = []
     result = run_agent_loop(prompt="coordinate", history=[{"role":"user","content":"coordinate"}], is_parent_agent=True,
         execution_registry_conversation_id="right", execution_registry_callback=lambda args: invoked.append(args))
+    assert result["status"] == "completed"
+    assert invoked == []
+    assert any("invalid_conversation_id" in item.get("content", "") for item in result["history"] if item.get("role") == "tool")
+
+
+def test_registry_tool_resolves_omitted_conversation_id_from_runtime_context(monkeypatch) -> None:
+    calls = 0
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices":[{"message":{"tool_calls":[{"id":"registry-call","type":"function","function":{"name":"manage_execution_registry","arguments":json.dumps({"action":"list"})}}]}}]}
+        return {"choices":[{"message":{"content":"done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    invoked = []
+    result = run_agent_loop(
+        prompt="coordinate",
+        history=[{"role":"user","content":"coordinate"}],
+        is_parent_agent=True,
+        execution_registry_conversation_id="trusted-active-conv",
+        execution_registry_callback=lambda args: invoked.append(args) or {"jobs": []},
+    )
+    assert result["status"] == "completed"
+    assert invoked == [{"action": "list", "conversation_id": "trusted-active-conv"}]
+    tool_messages = [item for item in result["history"] if item.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    assert "jobs" in tool_messages[0]["content"]
+
+
+def test_registry_tool_accepts_matching_conversation_id(monkeypatch) -> None:
+    calls = 0
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices":[{"message":{"tool_calls":[{"id":"registry-call","type":"function","function":{"name":"manage_execution_registry","arguments":json.dumps({"action":"list","conversation_id":"trusted-active-conv"})}}]}}]}
+        return {"choices":[{"message":{"content":"done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    invoked = []
+    result = run_agent_loop(
+        prompt="coordinate",
+        history=[{"role":"user","content":"coordinate"}],
+        is_parent_agent=True,
+        execution_registry_conversation_id="trusted-active-conv",
+        execution_registry_callback=lambda args: invoked.append(args) or {"jobs": []},
+    )
+    assert result["status"] == "completed"
+    assert invoked == [{"action": "list", "conversation_id": "trusted-active-conv"}]
+
+
+def test_registry_tool_fails_when_omitted_and_no_runtime_context(monkeypatch) -> None:
+    calls = 0
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices":[{"message":{"tool_calls":[{"id":"registry-call","type":"function","function":{"name":"manage_execution_registry","arguments":json.dumps({"action":"list"})}}]}}]}
+        return {"choices":[{"message":{"content":"done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    invoked = []
+    result = run_agent_loop(
+        prompt="coordinate",
+        history=[{"role":"user","content":"coordinate"}],
+        is_parent_agent=True,
+        execution_registry_conversation_id=None,
+        execution_registry_callback=lambda args: invoked.append(args),
+    )
     assert result["status"] == "completed"
     assert invoked == []
     assert any("invalid_conversation_id" in item.get("content", "") for item in result["history"] if item.get("role") == "tool")
@@ -604,7 +673,7 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
         "spawn_subagent",
     ]
     assert observed["tools"][-2]["function"]["name"] == "manage_execution_registry"
-    assert observed["tools"][-2]["function"]["parameters"]["required"] == ["action", "conversation_id"]
+    assert observed["tools"][-2]["function"]["parameters"]["required"] == ["action"]
     assert tool_calls == []
 
 

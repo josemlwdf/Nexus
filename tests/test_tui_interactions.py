@@ -11,7 +11,7 @@ from textual.widgets import RichLog
 from nexus_tui.app.app import NexusTUI
 from nexus_tui.app.config import TUISettings
 from nexus_tui.app.shared import HIGHLIGHT, STATUS_COLOR, TEXT_COLOR
-from nexus_tui.app.ui.widgets import ConfirmationPanel, SelectablePanel
+from nexus_tui.app.ui.widgets import ConfirmationPanel, PromptTextArea, SelectablePanel
 
 
 def _settings() -> TUISettings:
@@ -245,6 +245,124 @@ def test_transcript_refresh_preserves_position_until_message_is_added(monkeypatc
     asyncio.run(run_test())
 
 
+def test_command_output_survives_refresh_and_clears_on_next_message(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state(
+            {
+                "id": "command-output-job",
+                "status": "running",
+                "prompt": "Original prompt",
+                "history": [
+                    {"role": "user", "content": "Original prompt"},
+                    {"role": "assistant", "content": "Older reply"},
+                ],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+        rendered: list[str] = []
+        write_log_message = app._write_log_message
+
+        def capture_log_message(log, message, **kwargs) -> None:
+            rendered.append(message.plain if isinstance(message, Text) else str(message))
+            write_log_message(log, message, **kwargs)
+
+        monkeypatch.setattr(app, "_write_log_message", capture_log_message)
+
+        async with app.run_test() as pilot:
+            app._render_job(job)
+            await app._submit_text("/help")
+            await pilot.pause()
+            assert app._log_view_mode == "conversation"
+            assert app._transient_command_output.plain.startswith("Slash commands")
+            assert any("Older reply" in message for message in rendered)
+            assert any("Slash commands" in message for message in rendered)
+
+            app._animate_generating()
+            await pilot.pause()
+            assert app._transient_command_output.plain.startswith("Slash commands")
+
+            job.history.append({"role": "assistant", "content": "A new reply"})
+            app._render_job(job)
+            await pilot.pause()
+            assert app._transient_command_output is None
+
+            app._write_system_message(Text("Command output before reasoning"))
+            job.history.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Visible reasoning update",
+                }
+            )
+            app._render_job(job)
+            await pilot.pause()
+            assert app._transient_command_output is None
+
+            app._write_system_message(Text("Command output before tool call"))
+            job.history.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "question-1",
+                            "function": {
+                                "name": "ask_question",
+                                "arguments": '{"question": "Choose one"}',
+                            },
+                        }
+                    ],
+                }
+            )
+            app._render_job(job)
+            await pilot.pause()
+            assert app._transient_command_output is None
+
+            app._write_system_message(Text("Another command output"))
+
+            async def steer(_job_id: str, _text: str) -> None:
+                return None
+
+            monkeypatch.setattr(app, "_steer_active_job", steer)
+            await app._submit_text("Next user prompt")
+            assert app._transient_command_output is None
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_mcp_output_is_shown_without_existing_conversation(monkeypatch) -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"servers": [], "native_tools": ["search"]}
+
+    class Client:
+        async def get(self, *_args, **_kwargs) -> Response:
+            return Response()
+
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test() as pilot:
+            app.client = Client()
+            await app._submit_text("/mcp")
+            await pilot.pause()
+            assert app._transient_command_output is not None
+            assert "MCP Servers" in app._transient_command_output.plain
+            assert "search (Nexus)" in app._transient_command_output.plain
+            assert app._log_view_mode == "conversation"
+            app.client = None
+
+    asyncio.run(run_test())
+
+
 def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None:
     async def run_test() -> None:
         app = NexusTUI(_settings())
@@ -433,6 +551,24 @@ def test_slash_command_action_returns_focus_to_prompt(monkeypatch) -> None:
         async with app.run_test():
             await app._submit_text("/help")
             assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_enter_autocomplete_places_cursor_after_completed_command(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+
+        async with app.run_test():
+            prompt = app.query_one("#command-input", PromptTextArea)
+            prompt.text = "/he"
+            app._update_slash_overlay(prompt.text)
+            app.submit_prompt_text(prompt.text)
+
+            assert prompt.text == "/help"
+            assert prompt.cursor_location == prompt.document.end
             app.client = None
 
     asyncio.run(run_test())

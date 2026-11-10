@@ -220,7 +220,51 @@ class NexusPresentation(App):
             or previous_scroll_messages[index] != message
             for index, message in enumerate(scroll_messages)
         )
-        should_scroll_to_bottom = has_new_message or self._pending_prompt_scroll
+
+        visible_messages = [
+            (
+                role,
+                str(item.get("content") or ""),
+                str(item.get("reasoning_content") or "")
+                if role == "assistant"
+                else "",
+                json.dumps(item.get("tool_calls") or [], sort_keys=True)
+                if role == "assistant"
+                else "",
+            )
+            for item in job.history
+            if (role := str(item.get("role", "unknown"))) in {"user", "assistant"}
+            and not item.get("is_question_answer")
+            and item.get("system_type") != "subagent_result"
+            and not (
+                role == "assistant"
+                and str(item.get("content", "")).startswith("Subagent result (")
+            )
+            and (
+                item.get("content")
+                or (
+                    role == "assistant"
+                    and (item.get("reasoning_content") or item.get("tool_calls"))
+                )
+            )
+        ]
+        previous_visible_messages = (
+            getattr(self, "_rendered_visible_messages", [])
+            if not is_new_displayed_job
+            else []
+        )
+        has_new_visible_message = not is_new_displayed_job and any(
+            index >= len(previous_visible_messages)
+            or previous_visible_messages[index] != message
+            for index, message in enumerate(visible_messages)
+        )
+        if has_new_visible_message:
+            self._transient_command_output = None
+        should_scroll_to_bottom = (
+            has_new_message
+            or self._pending_prompt_scroll
+            or self._transient_command_output is not None
+        )
         self._pending_prompt_scroll = False
         log.clear()
         history = job.history
@@ -429,6 +473,9 @@ class NexusPresentation(App):
                 self._render_system_message(
                     Text(system_message), scroll_to_bottom=False
                 )
+        transient_output = getattr(self, "_transient_command_output", None)
+        if transient_output is not None:
+            self._render_system_message(transient_output, scroll_to_bottom=False)
         if job.status in {"queued", "running"}:
             generating_model = format_model_display_name(self._selected_model_name) or "model"
             dots = "." * (self._generating_frame + 1)
@@ -454,6 +501,7 @@ class NexusPresentation(App):
         self._render_question_panel(job)
         self._displayed_job_id = job.id
         self._rendered_scroll_messages = scroll_messages
+        self._rendered_visible_messages = visible_messages
         if should_scroll_to_bottom:
             log.call_after_refresh(self._scroll_log_to_bottom, log)
         else:

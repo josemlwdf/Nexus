@@ -21,6 +21,7 @@ def create_app() -> Flask:
     from .config import load_runtime_config
     from .prompts import load_agent_prompts
     from .database import init_db
+    from .database import delete_orphaned_subagent_jobs
     from .routes import create_blueprint
     from .worker import BACKEND_LOG, JobWorkerManager, configure_logging
 
@@ -70,6 +71,39 @@ def create_app() -> Flask:
 
     init_db(db_path)
 
+    cleanup_interval_raw = os.getenv("AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS", "3600")
+    try:
+        cleanup_interval = max(1.0, float(cleanup_interval_raw))
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Invalid AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS; using 3600 seconds"
+        )
+        cleanup_interval = 3600.0
+
+    cleanup_stop = threading.Event()
+
+    def cleanup_orphaned_subagents() -> None:
+        while not cleanup_stop.is_set():
+            try:
+                removed = delete_orphaned_subagent_jobs(db_path)
+                if removed:
+                    logging.getLogger(__name__).info(
+                        "Removed %d orphaned subagent conversation(s)", len(removed)
+                    )
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Periodic orphaned subagent cleanup failed"
+                )
+            if cleanup_stop.wait(cleanup_interval):
+                return
+
+    cleanup_thread = threading.Thread(
+        target=cleanup_orphaned_subagents,
+        name="orphaned-subagent-cleanup",
+        daemon=True,
+    )
+    cleanup_thread.start()
+
     mcp_client = MCPClientManager()
     # MCP stdio discovery may start package managers or wait on remote servers.
     # Keep startup responsive and let configured tool names work immediately.
@@ -115,6 +149,8 @@ def create_app() -> Flask:
         "mcp_client": mcp_client,
         "runtime_config": runtime_config,
         "config_path": config_path,
+        "orphan_cleanup_thread": cleanup_thread,
+        "orphan_cleanup_stop": cleanup_stop,
     }
 
     @app.get("/health")
@@ -128,4 +164,5 @@ def create_app() -> Flask:
         }, 200
 
     atexit.register(worker_manager.stop)
+    atexit.register(cleanup_stop.set)
     return app

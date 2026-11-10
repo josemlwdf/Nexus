@@ -37,10 +37,28 @@ from .tools.send_message import (
 
 SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
 EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
-EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {"type":"object","properties":{
-    "action":{"type":"string","enum":["list","get","create","update"]},"conversation_id":{"type":"string"},"id":{"type":"string"},
-    "objective":{"type":"string"},"resource_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string"},
-    "dependencies":{"type":"array","items":{"type":"string"}},"verification":{},"result":{}},"required":["action","conversation_id"],"additionalProperties":False}
+EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["list", "get", "create", "update"]},
+        "conversation_id": {
+            "type": "string",
+            "description": "Optional active conversation identifier. Resolved from trusted runtime context when omitted.",
+        },
+        "id": {"type": "string"},
+        "objective": {"type": "string"},
+        "resource_ids": {"type": "array", "items": {"type": "string"}},
+        "status": {"type": "string", "enum": ["pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"]},
+        "dependencies": {"type": "array", "items": {"type": "string"}},
+        "verification": {},
+        "result": {},
+        "parent_job_id": {"type": ["string", "null"], "description": "Parent registry record ID in this conversation."},
+        "child_job_id": {"type": ["string", "null"]},
+        "error": {"type": ["string", "null"]},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
 NATIVE_TOOL_NAMES = tuple(
     sorted(
         (
@@ -1007,9 +1025,7 @@ def run_agent_loop(
     if is_parent_agent:
         litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage execution coordination jobs for this conversation.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
         tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
-        # Coordinators retain their assembled native and MCP tools, and may
-        # also delegate bounded tasks. Children receive the full MCP tool set
-        # from the subagent runtime and never receive this tool.
+        # Coordinators retain their assembled tools and may delegate bounded tasks.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
         category_note = (
             " Choose relevant Handy Coder categories to guide the child's work; "
@@ -1396,12 +1412,21 @@ def run_agent_loop(
                             _append_tool_usage_event(messages, call, result)
                             record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
                             continue
-                        if raw_name == EXECUTION_REGISTRY_TOOL_NAME and is_parent_agent:
+                        if raw_name == EXECUTION_REGISTRY_TOOL_NAME:
                             if execution_registry_callback is None:
                                 raise ValueError("execution_registry_unavailable")
-                            if args.get("conversation_id") != execution_registry_conversation_id:
+                            provided_conv_id = args.get("conversation_id")
+                            if provided_conv_id is None:
+                                resolved_conv_id = execution_registry_conversation_id
+                            elif provided_conv_id != execution_registry_conversation_id:
                                 raise ValueError("invalid_conversation_id")
-                            result = execution_registry_callback(args)
+                            else:
+                                resolved_conv_id = provided_conv_id
+                            if not resolved_conv_id:
+                                raise ValueError("invalid_conversation_id")
+                            resolved_args = dict(args)
+                            resolved_args["conversation_id"] = resolved_conv_id
+                            result = execution_registry_callback(resolved_args)
                             messages.append({"role":"tool","tool_call_id":call.get("id"),"content":_message_content_to_text(result)})
                             _append_tool_usage_event(messages, call, result)
                             record_progress({"type":"tool_outcome","name":raw_name,"failed":False})
