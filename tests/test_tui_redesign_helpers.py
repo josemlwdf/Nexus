@@ -45,7 +45,7 @@ def test_slash_followed_by_space_or_symbol_is_prompt_text() -> None:
     """Slash input starts a command only when a command name follows it."""
     commands = [("/help", "Show command help")]
 
-    for prompt in ("/ hello", "/+hello", "//hello"):
+    for prompt in ("/ ", "/ hello", "/+hello", "//hello"):
         assert not is_slash_command(prompt)
         assert filter_slash_commands(commands, prompt) == []
 

@@ -56,6 +56,8 @@ def filter_slash_commands(
 ) -> list[tuple[str, str]]:
     """Return slash commands matching current command-input text."""
     stripped = text.strip()
+    if text == "/":
+        return commands
     if not is_slash_command(stripped):
         return []
     needle = stripped[1:].lower()

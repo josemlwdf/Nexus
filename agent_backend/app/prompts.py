@@ -17,7 +17,7 @@ def load_agent_prompts(config_path: str) -> dict[str, str]:
     current: str | None = None
     
     for line in content.splitlines():
-        if line.startswith("# ") or line.startswith("## "):
+        if line.startswith("## "):
             heading = line[3:].strip()
             if heading in {"main_agent", "subagent"}:
                 if heading in sections:
