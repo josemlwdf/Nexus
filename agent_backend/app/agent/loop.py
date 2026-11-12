@@ -601,6 +601,10 @@ def _append_tool_usage_event(
     """Persist one client-only outcome event, grouped by adjacent tool turn."""
     call_id = str(call.get("id") or "")
     name, arguments, _proxy = _extract_tool_call_info(call)
+    if name == SEND_MESSAGE_TOOL_NAME:
+        # The corresponding assistant content is the user-facing update. Do
+        # not persist this call as a system tool-usage event.
+        return
     event = {
         "tool_call_id": call_id,
         "name": name or "tool",

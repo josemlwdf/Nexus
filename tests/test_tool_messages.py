@@ -45,14 +45,17 @@ def test_scratchpad_tool_is_not_shown_in_conversation_tool_notices() -> None:
     ) == ""
 
 
-def test_send_message_body_uses_bright_text_color() -> None:
-    """The user-facing message body should be white rather than parameter violet."""
-    msg = format_tool_usage_system_message(
+def test_send_message_is_not_shown_in_tool_usage_system_messages() -> None:
+    """send_message content is displayed as an assistant update, not a tool notice."""
+    assert format_tool_usage_system_message(
         "send_message", {"message": "I am checking that now."}
-    )
+    ) == ""
 
-    assert "[#F4F4F4]I am checking that now.[/]" in msg
-    assert "[bold #7F64AF]I am checking that now.[/]" not in msg
+    # Also cover a proxy invocation, which is how MCP tools are often called.
+    assert format_tool_usage_system_message(
+        "invoke_tool",
+        {"tool_name": "send_message", "arguments": {"message": "Update"}},
+    ) == ""
 
 
 def test_nested_invoke_tool_dispatch() -> None:

@@ -1254,6 +1254,12 @@ def test_send_message_tool_keeps_loop_alive(monkeypatch) -> None:
     assert result["output"] == "done"
     assert any(message.get("role") == "assistant" and message.get("content") == "Ping user" for message in result["history"])
     assert any(message.get("tool_call_id") == "call-msg" for message in result["history"] if isinstance(message, dict))
+    assert not any(
+        message.get("role") == "system"
+        and message.get("system_type") == "tool_usage"
+        and "send_message" in message.get("content", "")
+        for message in result["history"]
+    )
 
 
 def test_send_message_arguments_validation() -> None:
