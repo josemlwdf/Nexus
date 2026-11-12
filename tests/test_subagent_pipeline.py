@@ -15,6 +15,7 @@ from agent_backend.app.worker import JobWorkerManager
 
 def _pipeline_child_target(result_pipe, **kwargs) -> None:  # noqa: ANN001
     """Test process target that performs a visible filesystem task."""
+    assert kwargs["agent_prompt"] == "Child prompt."
     child_id = kwargs["child_job_id"]
     path = Path(kwargs["working_path"])
     child = get_job(kwargs["db_path"], child_id)
@@ -56,6 +57,7 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
         mcp_client=mcp,
         worker_count=1,
         subagent_process_target=_pipeline_child_target,
+        agent_prompts={"main_agent": "Parent prompt.", "subagent": "Child prompt."},
     )
     monkeypatch.setattr(
         MCPClientManager,
@@ -111,10 +113,17 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
 
     stored = get_job(db_path, parent["id"])
     assert stored is not None and stored["status"] == "completed"
+    assert stored["parent_status"] == "active"
+    assert len(stored["outstanding_jobs"]) == 2
+    assert all(item["required_before_completion"] for item in stored["outstanding_jobs"])
+    assert all(item["status"] == "completed" for item in stored["outstanding_jobs"])
     assert stored["output"] == "Validated both child results."
     assert seen["validated"] is True
     assert seen["independent_resume"] is True
     assert int(seen["calls"]) >= 3
+    assert [receipt["id"] for receipt in seen["receipts"]] == [1, 2]
+    assert all(set(receipt) == {"id", "objective", "status"} for receipt in seen["receipts"])
+    assert all(isinstance(receipt["id"], int) and receipt["status"] == "running" for receipt in seen["receipts"])
     from agent_backend.app.database import list_subagent_jobs
     children = list_subagent_jobs(db_path, parent["id"])
     assert len(children) == 2
@@ -123,6 +132,9 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
     registry = manage_execution_registry(db_path, parent["id"], "list")
     linked = {entry["child_job_id"]: entry for entry in registry["jobs"] if entry["child_job_id"]}
     assert set(linked) == {child["id"] for child in children}
+    receipts_json = json.dumps(seen["receipts"])
+    assert all(child["id"] not in receipts_json for child in children)
+    assert all(entry["id"] not in receipts_json for entry in linked.values())
     assert all(entry["conversation_id"] == parent["id"] for entry in linked.values())
     assert all(entry["worker"]["status"] == "completed" for entry in linked.values())
     assert all(entry["status"] == "running" for entry in linked.values())

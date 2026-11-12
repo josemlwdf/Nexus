@@ -41,19 +41,14 @@ EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": ["list", "get", "create", "update"]},
-        "conversation_id": {
-            "type": "string",
-            "description": "Optional active conversation identifier. Resolved from trusted runtime context when omitted.",
-        },
-        "id": {"type": "string"},
+        "id": {"type": "integer", "description": "Optional short task number. Usually omit it when there is only one matching task."},
+        "task": {"type": "string", "description": "Exact task objective used to select a task for get or update when its number is unnecessary."},
         "objective": {"type": "string"},
         "resource_ids": {"type": "array", "items": {"type": "string"}},
         "status": {"type": "string", "enum": ["pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"]},
-        "dependencies": {"type": "array", "items": {"type": "string"}},
+        "dependencies": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Task numbers or exact task objectives."},
         "verification": {},
         "result": {},
-        "parent_job_id": {"type": ["string", "null"], "description": "Parent registry record ID in this conversation."},
-        "child_job_id": {"type": ["string", "null"]},
         "error": {"type": ["string", "null"]},
     },
     "required": ["action"],
@@ -84,21 +79,6 @@ SPAWN_SUBAGENT_TOOL_SCHEMA: dict[str, Any] = {
     "required": ["goal", "categories", "working_path", "thinking_level"],
     "additionalProperties": False,
 }
-PROXY_ROUTING_GUIDANCE = (
-    "Handy Coder capability and tool names are descriptive only; they are not "
-    "callable functions. Discover capabilities with get_capabilities, inspect "
-    "arguments with get_tool_details, and execute every underlying operation "
-    "only through invoke_tool. A running child is not a result: wait until the "
-    "child completes, then inspect its reported result or failure before making "
-    "claims to the user."
-)
-PARENT_PROXY_ROUTING_GUIDANCE = (
-    "Handy Coder get_capabilities may be used to inspect available categories and "
-    "operations. Do not call get_tool_details or invoke_tool from the main agent; "
-    "delegate work that needs either operation to a subagent with spawn_subagent, "
-    "then wait for the child's result before reporting."
-)
-
 def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
     """Return native tool definitions in stable alphabetical order."""
     entries: list = [
@@ -1023,7 +1003,7 @@ def run_agent_loop(
                 "name"
             ]
     if is_parent_agent:
-        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage execution coordination jobs for this conversation.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
+        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage tasks. Omit the task number when your current task is clear. For get or update, you may select by exact task objective; if selection is ambiguous, use one candidate's short integer ID. Conversation and child IDs are managed automatically.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
         tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
         # Coordinators retain their assembled tools and may delegate bounded tasks.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
@@ -1049,11 +1029,6 @@ def run_agent_loop(
         tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
     if not messages:
         messages: list = [{"role": "user", "content": prompt}]
-    proxy_tools_available = any(
-        item.get("function", {}).get("name") in HANDY_CODER_PROXY_NAMES
-        for item in litellm_tools
-    )
-
     def record_progress(event: dict[str, Any] | None = None) -> None:
         """Record progress function."""
         if history_updater is not None:
@@ -1129,19 +1104,6 @@ def run_agent_loop(
                     request_messages = _prune_duplicate_tool_calls(request_messages)
                     if agent_prompt:
                         request_messages.insert(0, {"role": "system", "content": agent_prompt})
-                    proxy_guidance = (
-                        PARENT_PROXY_ROUTING_GUIDANCE
-                        if is_parent_agent
-                        else PROXY_ROUTING_GUIDANCE
-                    )
-                    if proxy_tools_available and not any(
-                        item.get("role") == "system"
-                        and item.get("content") == proxy_guidance
-                        for item in request_messages
-                    ):
-                        request_messages.insert(
-                            0, {"role": "system", "content": proxy_guidance}
-                        )
                     if active_checkpoint or active_context.get("summaries"):
                         request_messages.insert(
                             0,

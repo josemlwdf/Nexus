@@ -32,7 +32,12 @@ def _make_manager(tmp_path) -> tuple:
     mcp = MCPClientManager()
     mcp.load({})
 
-    return db_path, JobWorkerManager(db_path=db_path, mcp_client=mcp, worker_count=1)
+    return db_path, JobWorkerManager(
+        db_path=db_path,
+        mcp_client=mcp,
+        worker_count=1,
+        agent_prompts={"main_agent": "Parent prompt.", "subagent": "Child prompt."},
+    )
 
 
 def test_start_leaves_stored_queued_jobs_until_explicit_enqueue(tmp_path, monkeypatch) -> None:
@@ -75,15 +80,32 @@ def test_start_reports_interrupted_children_and_resumes_parent(tmp_path, monkeyp
         working_path=str(tmp_path.resolve()),
         thinking_level="medium",
     )
+    completed_child = create_subagent_job(
+        db_path,
+        parent_job_id=parent["id"],
+        goal="completed child task",
+        selected_categories=["build_test"],
+        working_path=str(tmp_path.resolve()),
+        thinking_level="medium",
+    )
+    update_job(db_path, completed_child["id"], status="completed", output="finished before restart")
+    from agent_backend.app.database import set_parent_coordination_status
+    set_parent_coordination_status(db_path, parent["id"], "waiting_for_children")
     resumed = Event()
 
     def run_job(job_id: str) -> None:
         stored = get_job(db_path, job_id)
         child_state = get_job(db_path, child["id"])
         assert stored is not None and stored["status"] == "queued"
+        assert stored["parent_status"] == "active"
         assert child_state is not None and child_state["status"] == "failed"
+        assert get_job(db_path, completed_child["id"])["status"] == "completed"
         assert any(
             "subagent_interrupted_by_backend_restart" in item.get("content", "")
+            for item in stored["history"]
+        )
+        assert any(
+            "finished before restart" in item.get("content", "")
             for item in stored["history"]
         )
         resumed.set()
@@ -94,6 +116,97 @@ def test_start_reports_interrupted_children_and_resumes_parent(tmp_path, monkeyp
         assert resumed.wait(timeout=2)
     finally:
         manager.stop()
+
+
+def test_parent_wait_state_clears_before_child_result_is_processed(tmp_path, monkeypatch) -> None:
+    import agent_backend.app.worker as worker_module
+
+    from agent_backend.app.database import list_subagent_jobs
+
+    db_path, manager = _make_manager(tmp_path)
+    parent = create_job(db_path, prompt="coordinate")
+    created: dict[str, object] = {}
+    calls = 0
+
+    class Connection:
+        def close(self) -> None:
+            pass
+
+    class ChildProcess:
+        def __init__(self, *, args, **_kwargs) -> None:
+            self.child_id = args[1]["child_job_id"]
+            self.alive = False
+            self.exitcode = 0
+
+        def start(self) -> None:
+            self.alive = True
+            update_job(db_path, self.child_id, status="running")
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def join(self, timeout=None) -> None:
+            del timeout
+
+    class Context:
+        def Pipe(self, *, duplex):
+            assert duplex is True
+            return Connection(), Connection()
+
+        def Process(self, **kwargs):
+            process = ChildProcess(**kwargs)
+            created["process"] = process
+            return process
+
+    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda _name: Context())
+    monkeypatch.setattr(manager, "_serve_subagent_mcp", lambda *_args: None)
+
+    def observe_parent_wait(_seconds: float) -> None:
+        current_parent = get_job(db_path, parent["id"])
+        current_child = list_subagent_jobs(db_path, parent["id"])[0]
+        assert current_parent["parent_status"] == "waiting_for_children"
+        assert current_parent["status"] == "running"
+        assert current_child["status"] == "running"
+        update_job(db_path, current_child["id"], status="completed", output="Child finished.")
+        created["process"].alive = False
+
+    monkeypatch.setattr(worker_module.time, "sleep", observe_parent_wait)
+
+    def fake_loop(*, history, spawn_subagent_callback=None, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            spawn_subagent_callback({
+                "goal": "Build the API",
+                "categories": ["build_test"],
+                "working_path": str(tmp_path.resolve()),
+                "thinking_level": "low",
+            })
+            return {"status": "completed", "history": history, "output": "Child launched."}
+
+        resumed_parent = get_job(db_path, parent["id"])
+        assert resumed_parent["parent_status"] == "active"
+        assert any(
+            item.get("system_type") == "subagent_result" and "Child finished." in item.get("content", "")
+            for item in history
+        )
+        return {"status": "completed", "history": history, "output": "Validated child result."}
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
+    manager._run_job(parent["id"])
+
+    stored = get_job(db_path, parent["id"])
+    assert calls == 2
+    assert stored["status"] == "completed"
+    assert stored["parent_status"] == "active"
+    assert stored["outstanding_jobs"] == [
+        {
+            "job_id": list_subagent_jobs(db_path, parent["id"])[0]["id"],
+            "objective": "Build the API",
+            "status": "completed",
+            "required_before_completion": True,
+        }
+    ]
 
 
 def test_cancelling_parent_terminates_active_child_process(tmp_path, monkeypatch) -> None:
@@ -116,7 +229,8 @@ def test_cancelling_parent_terminates_active_child_process(tmp_path, monkeypatch
                 "working_path": str(tmp_path.resolve()),
                 "thinking_level": "none",
             })
-            child_ids.append(receipt["child_job_id"])
+            from agent_backend.app.database import list_subagent_jobs
+            child_ids.append(list_subagent_jobs(db_path, parent["id"])[-1]["id"])
         return {"status": "completed", "history": history, "output": "waiting"}
 
     monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
@@ -201,7 +315,8 @@ def test_run_job_accepts_advertised_git_management_category(tmp_path, monkeypatc
                 "working_path": str(tmp_path.resolve()),
                 "thinking_level": "medium",
             })
-            observed.append(get_job(db_path, receipt["child_job_id"]))
+            from agent_backend.app.database import list_subagent_jobs
+            observed.append(get_job(db_path, list_subagent_jobs(db_path, parent["id"])[-1]["id"]))
         return {"status": "completed", "history": history, "output": "done"}
 
     monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
@@ -262,7 +377,8 @@ def test_run_job_accepts_unadvertised_subagent_category(tmp_path, monkeypatch) -
                 "working_path": str(tmp_path.resolve()),
                 "thinking_level": "medium",
             })
-            spawned.append(get_job(db_path, receipt["child_job_id"]))
+            from agent_backend.app.database import list_subagent_jobs
+            spawned.append(get_job(db_path, list_subagent_jobs(db_path, parent["id"])[-1]["id"]))
         return {"status": "completed", "history": history, "output": "done"}
 
     monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
@@ -322,7 +438,8 @@ def test_run_job_accepts_categories_when_capability_discovery_is_empty(tmp_path,
                 "working_path": str(tmp_path.resolve()),
                 "thinking_level": "medium",
             })
-            spawned.append(get_job(db_path, receipt["child_job_id"]))
+            from agent_backend.app.database import list_subagent_jobs
+            spawned.append(get_job(db_path, list_subagent_jobs(db_path, parent["id"])[-1]["id"]))
         return {"status": "completed", "history": history, "output": "done"}
 
     monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
@@ -552,6 +669,12 @@ def test_run_job_uses_selected_entry_first_and_persists_successful_fallback(
         {"id": "one", "provider": "openai", "model": "first"},
         {"id": "two", "provider": "anthropic", "model": "second"},
     ], "selected_model": "two"}), encoding="utf-8")
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "prompts.md").write_text(
+        "## main_agent\nParent prompt.\n\n## subagent\nChild prompt.\n",
+        encoding="utf-8",
+    )
     mcp = MCPClientManager()
     mcp.load({})
     manager = JobWorkerManager(

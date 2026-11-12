@@ -26,8 +26,12 @@ from .database import (
     append_subagent_summary,
     create_subagent_job,
     link_child_execution,
-    manage_execution_registry,
+    manage_execution_registry_for_agent,
+    registry_agent_id,
     mark_interrupted_subagents_failed,
+    list_jobs_by_status,
+    list_subagent_jobs,
+    set_parent_coordination_status,
 )
 from .llm import update_configured_model
 from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
@@ -82,7 +86,17 @@ class JobWorkerManager:
         self.selected_model = selected_model
         self.config_path = config_path
         self.context_budget_tokens = context_budget_tokens
-        self.agent_prompts = agent_prompts or {"main_agent": "", "subagent": ""}
+        if not agent_prompts and config_path is not None:
+            # Keep the prompt source tied to the configured runtime even when
+            # this manager is constructed outside the Flask app factory.
+            from .prompts import load_agent_prompts
+
+            agent_prompts = load_agent_prompts(config_path)
+        self.agent_prompts = (
+            agent_prompts
+            if agent_prompts is not None
+            else {"main_agent": "", "subagent": ""}
+        )
         self.subagent_process_target = subagent_process_target
         configure_logging(config_path)
         self._responsive: set[str] = set()
@@ -162,21 +176,37 @@ class JobWorkerManager:
         parents_to_resume: set[str] = set()
         for child in interrupted:
             parent_id = child.get("parent_job_id")
-            if parent_id and append_subagent_summary(
-                self.db_path, parent_id, child["id"], child["error"]
-            ):
+            if parent_id:
+                parents_to_resume.add(parent_id)
+        # A child may have reached a terminal state before the backend stopped,
+        # while its parent was still waiting to collect the result.
+        for status in ("queued", "running"):
+            for parent_id in list_jobs_by_status(self.db_path, status=status):
                 parent = get_job(self.db_path, parent_id)
-                if parent:
-                    update_job(
+                if parent and parent.get("parent_status") == "waiting_for_children":
+                    parents_to_resume.add(parent_id)
+        for parent_id in parents_to_resume:
+            children = list_subagent_jobs(self.db_path, parent_id)
+            for child in children:
+                if child["status"] not in {"queued", "running"}:
+                    append_subagent_summary(
                         self.db_path,
                         parent_id,
-                        status="queued",
-                        history=parent["history"],
-                        output="Subagent interrupted by backend restart.",
-                        error=None,
+                        child["id"],
+                        child.get("output") or child.get("error") or "No summary returned.",
                     )
-                parents_to_resume.add(parent_id)
-        for parent_id in parents_to_resume:
+            parent = get_job(self.db_path, parent_id)
+            if not parent:
+                continue
+            set_parent_coordination_status(self.db_path, parent_id, "active")
+            update_job(
+                self.db_path,
+                parent_id,
+                status="queued",
+                history=parent["history"],
+                output="Subagent results recovered after backend restart.",
+                error=None,
+            )
             self.enqueue(parent_id)
 
         for index in range(self.worker_count):
@@ -346,6 +376,8 @@ class JobWorkerManager:
                     job = get_job(self.db_path, job_id)
                     if job and job.get("status") == "running":
                         try:
+                            if job.get("parent_job_id") is None:
+                                set_parent_coordination_status(self.db_path, job_id, "active")
                             update_job(self.db_path, job_id, status="failed", history=job["history"], output=None, error="backend_worker_error")
                         except Exception:
                             BACKEND_LOG.error("failed to record worker error job_id=%s", job_id)
@@ -382,6 +414,8 @@ class JobWorkerManager:
             output="Job started.",
             error=None,
         )
+        if job.get("parent_job_id") is None:
+            set_parent_coordination_status(self.db_path, job_id, "active")
         conversation_mcp = self._conversation_client(job)
 
         history = job["history"]
@@ -404,6 +438,11 @@ class JobWorkerManager:
         def spawn_subagent(arguments: dict[str, Any]) -> dict[str, Any]:
             """Persist and start a dedicated child process for a delegated goal."""
             from .agent.subagent_runtime import run_subagent_process
+
+            if not self.agent_prompts.get("subagent", "").strip():
+                raise ValueError(
+                    "subagent_prompt_not_configured: load the subagent section from prompts/prompts.md"
+                )
 
             categories = arguments["categories"]
             working_path = str(Path(arguments["working_path"]).resolve())
@@ -459,7 +498,11 @@ class JobWorkerManager:
             rpc_thread.start()
             with self._subagents_lock:
                 self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver, rpc_thread)
-            return {"child_job_id": child["id"], "id": child["id"], "registry_id": rid, "status": "running"}
+            return {
+                "id": registry_agent_id(self.db_path, job_id, rid),
+                "objective": arguments["goal"],
+                "status": "running",
+            }
 
         def collect_finished_subagents(*, wait_for_one: bool) -> bool:
             """Append completed child results; optionally wait for one result."""
@@ -547,7 +590,7 @@ class JobWorkerManager:
                 is_parent_agent=job.get("parent_job_id") is None,
                 spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
-                execution_registry_callback=lambda args: manage_execution_registry(
+                execution_registry_callback=lambda args: manage_execution_registry_for_agent(
                     self.db_path, job.get("parent_job_id") or job_id, args["action"], owner=job_id, **{k:v for k,v in args.items() if k not in {"action","conversation_id"}}
                 ),
                 execution_registry_conversation_id=job.get("parent_job_id") or job_id,
@@ -559,14 +602,17 @@ class JobWorkerManager:
             # may still be active.
             cancel_subagents_if_requested()
             if collect_finished_subagents(wait_for_one=False):
+                set_parent_coordination_status(self.db_path, job_id, "active")
                 refreshed = get_job(self.db_path, job_id)
                 if refreshed:
                     history = refreshed["history"]
                 if not cancel_event.is_set():
                     continue
             if job.get("parent_job_id") is None and self._has_subagents(job_id):
+                set_parent_coordination_status(self.db_path, job_id, "waiting_for_children")
                 if not collect_finished_subagents(wait_for_one=True):
                     continue
+                set_parent_coordination_status(self.db_path, job_id, "active")
                 refreshed = get_job(self.db_path, job_id)
                 if refreshed:
                     history = refreshed["history"]
@@ -581,6 +627,8 @@ class JobWorkerManager:
                 self.set_model_id(successful_id, expected_current=selected_model)
 
             status = result.get("status", "failed")
+            if job.get("parent_job_id") is None:
+                set_parent_coordination_status(self.db_path, job_id, "active")
             if cancel_event.is_set():
                 status = "cancelled"
                 result["output"] = "Stopped by user."
@@ -629,10 +677,10 @@ class JobWorkerManager:
                     continue
                 try:
                     if message["name"] == "manage_execution_registry" and db_path and conversation_id:
-                        from .database import manage_execution_registry
+                        from .database import manage_execution_registry_for_agent
                         arguments = message.get("arguments", {})
                         child_id = message.get("agent_id")
-                        result = manage_execution_registry(db_path, conversation_id, arguments["action"], owner=child_id, **{k:v for k,v in arguments.items() if k not in {"action", "conversation_id"}})
+                        result = manage_execution_registry_for_agent(db_path, conversation_id, arguments["action"], owner=child_id, **{k:v for k,v in arguments.items() if k not in {"action", "conversation_id"}})
                     else:
                         result = client.call_tool(message["name"], message.get("arguments", {}))
                     response = {"id": message.get("id"), "result": result}

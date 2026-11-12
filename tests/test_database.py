@@ -1,5 +1,7 @@
 """Module documentation."""
 
+import json
+
 from agent_backend.app.database import (
     consume_steering_messages,
     create_job,
@@ -213,6 +215,7 @@ def test_init_db_migrates_existing_jobs_table(tmp_path) -> None:
     created = create_job(db_path, "legacy")
     assert get_job(db_path, created["id"])["pending_question"] is None
     assert get_job(db_path, created["id"])["scratchpad"] == ""
+    assert get_job(db_path, created["id"])["parent_status"] == "active"
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry'").fetchone()
@@ -495,6 +498,105 @@ def test_execution_registry_migrates_legacy_rows(tmp_path):
     rows = manage_execution_registry(db_path, conversation["id"], "list")["jobs"]
     assert [r["status"] for r in rows] == ["pending", "running", "completed", "pending"]
     assert all(r["attempt"] == 1 and r["owner"] == conversation["id"] and r["parent_job_id"] is None and r["last_heartbeat_at"] is None for r in rows)
+    from agent_backend.app.database import manage_execution_registry_for_agent
+    first_ids = [item["id"] for item in manage_execution_registry_for_agent(db_path, conversation["id"], "list")["jobs"]]
+    assert first_ids == [1, 2, 3, 4]
+    init_db(db_path)
+    second_ids = [item["id"] for item in manage_execution_registry_for_agent(db_path, conversation["id"], "list")["jobs"]]
+    assert second_ids == first_ids
+    created = manage_execution_registry_for_agent(db_path, conversation["id"], "create", objective="new task")
+    assert created["id"] == 5
+    other_conversation = create_job(db_path, "another conversation")
+    first_other = manage_execution_registry_for_agent(db_path, other_conversation["id"], "create", objective="independent task")
+    assert first_other["id"] == 1
+
+
+def test_agent_registry_short_ids_selectors_dependencies_and_compact_results(tmp_path):
+    from agent_backend.app.database import (
+        create_subagent_job,
+        link_child_execution,
+        manage_execution_registry_for_agent,
+        manage_execution_registry,
+    )
+
+    db_path = str(tmp_path / "agent-registry.db")
+    init_db(db_path)
+    parent = create_job(db_path, "coordinate")
+    first = manage_execution_registry_for_agent(db_path, parent["id"], "create", owner=parent["id"], objective="Build API")
+    second = manage_execution_registry_for_agent(db_path, parent["id"], "create", owner=parent["id"], objective="Review API", dependencies=["Build API"])
+    assert first["id"] == 1 and second["id"] == 2
+    assert second["dependencies"] == [1]
+    assert "conversation_id" not in second and "owner" not in second and "history" not in second
+
+    ambiguous = manage_execution_registry_for_agent(db_path, parent["id"], "update", owner=parent["id"], status="completed")
+    assert ambiguous["error"] == "ambiguous_task"
+    assert [candidate["id"] for candidate in ambiguous["candidates"]] == [1, 2]
+    from agent_backend.app.database import db_connection
+    with db_connection(db_path) as conn:
+        internal_id = conn.execute("SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=1", (parent["id"],)).fetchone()["id"]
+    internal_view = manage_execution_registry(db_path, parent["id"], "get", id=internal_id)
+    assert internal_view["status"] == "pending" and "agent_id" not in internal_view
+
+    updated = manage_execution_registry_for_agent(db_path, parent["id"], "update", task="Build API", status="completed")
+    assert updated["id"] == 1 and updated["status"] == "completed"
+    by_number = manage_execution_registry_for_agent(db_path, parent["id"], "update", id=2, dependencies=[1])
+    assert by_number["id"] == 2 and by_number["dependencies"] == [1]
+    by_name = manage_execution_registry_for_agent(db_path, parent["id"], "get", task="Review API")
+    assert by_name["id"] == 2
+    listing = manage_execution_registry_for_agent(db_path, parent["id"], "list")
+    assert [item["id"] for item in listing["jobs"]] == [1, 2]
+    assert all(isinstance(item["id"], int) for item in listing["jobs"])
+    assert str(parent["id"]) not in json.dumps(listing)
+
+    child = create_subagent_job(db_path, parent_job_id=parent["id"], goal="Child task", selected_categories=[], working_path=str(tmp_path), thinking_level="low")
+    linked_id = link_child_execution(db_path, parent["id"], child["id"], "Child task")
+    implicit = manage_execution_registry_for_agent(db_path, parent["id"], "get", owner=child["id"])
+    assert implicit["id"] == 3 and implicit["objective"] == "Child task"
+    assert linked_id != str(implicit["id"])
+    with db_connection(db_path) as conn:
+        internal_ids = [row["id"] for row in conn.execute("SELECT id FROM execution_registry WHERE conversation_id=?", (parent["id"],))]
+    agent_results = json.dumps([first, second, updated, by_number, listing, implicit])
+    assert all(internal_id not in agent_results for internal_id in internal_ids)
+    assert child["id"] not in agent_results
+
+    duplicate1 = manage_execution_registry_for_agent(db_path, parent["id"], "create", objective="Same name")
+    duplicate2 = manage_execution_registry_for_agent(db_path, parent["id"], "create", objective="Same name")
+    name_ambiguous = manage_execution_registry_for_agent(db_path, parent["id"], "get", task="Same name")
+    assert name_ambiguous["error"] == "ambiguous_task"
+    assert [item["id"] for item in name_ambiguous["candidates"]] == [duplicate1["id"], duplicate2["id"]]
+
+
+def test_agent_registry_ambiguous_dependency_remains_unresolved(tmp_path):
+    from agent_backend.app.database import manage_execution_registry_for_agent
+
+    db_path = str(tmp_path / "ambiguous-dependency.db")
+    init_db(db_path)
+    conversation = create_job(db_path, "coordinate")
+    manage_execution_registry_for_agent(db_path, conversation["id"], "create", objective="same")
+    manage_execution_registry_for_agent(db_path, conversation["id"], "create", objective="same")
+    dependent = manage_execution_registry_for_agent(db_path, conversation["id"], "create", objective="dependent", dependencies=["same"])
+    assert dependent["dependencies"] == ["same"]
+    assert dependent["unresolved_dependencies"] == ["same"]
+
+
+def test_id_free_update_infers_only_remaining_active_task(tmp_path):
+    from agent_backend.app.database import manage_execution_registry_for_agent
+
+    db_path = str(tmp_path / "implicit-update.db")
+    init_db(db_path)
+    conversation = create_job(db_path, "coordinate")
+    manage_execution_registry_for_agent(
+        db_path, conversation["id"], "create", owner=conversation["id"],
+        objective="Finished task", status="completed",
+    )
+    active = manage_execution_registry_for_agent(
+        db_path, conversation["id"], "create", owner=conversation["id"],
+        objective="Current task", status="running",
+    )
+    updated = manage_execution_registry_for_agent(
+        db_path, conversation["id"], "update", owner=conversation["id"], result="done",
+    )
+    assert updated["id"] == active["id"] and updated["result"] == "done"
 
 
 def test_execution_registry_lookup_and_update_by_child_job_id(tmp_path):

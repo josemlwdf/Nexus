@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..palette import palette_color
@@ -35,6 +35,8 @@ class JobState:
     latest_request_estimated: bool | None = None
     total_tokens: int | None = None
     usage_estimated: bool | None = None
+    parent_status: str = "active"
+    outstanding_jobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)

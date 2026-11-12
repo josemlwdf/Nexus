@@ -28,6 +28,8 @@ def _serialize_job(job: dict) -> dict:
     return {
         "id": job["id"],
         "status": job["status"],
+        "parent_status": job.get("parent_status", "active"),
+        "outstanding_jobs": job.get("outstanding_jobs", []),
         "prompt": job["prompt"],
         "thinking_level": job.get("thinking_level"),
         "working_directory": job.get("workspace_root", "/"),

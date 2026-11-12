@@ -472,7 +472,11 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
         "get_capabilities", "manage_execution_registry", "spawn_subagent",
     ]
     assert tools[-2]["function"]["parameters"]["required"] == ["action"]
-    assert "conversation_id" in tools[-2]["function"]["parameters"]["properties"]
+    registry_properties = tools[-2]["function"]["parameters"]["properties"]
+    assert "conversation_id" not in registry_properties
+    assert registry_properties["id"]["type"] == "integer"
+    assert "task" in registry_properties
+    assert "child_job_id" not in registry_properties and "parent_job_id" not in registry_properties
     assert tools[-1]["function"]["parameters"]["required"] == [
         "goal", "categories", "working_path", "thinking_level"
     ]
@@ -587,7 +591,7 @@ def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -
     result = run_agent_loop(
         prompt="delegate",
         history=[{"role": "user", "content": "delegate"}],
-        spawn_subagent_callback=lambda args: observed.append(args) or {"child_id": "c1"},
+        spawn_subagent_callback=lambda args: observed.append(args) or {"id": 5, "objective": "inspect a file", "status": "running"},
         is_parent_agent=True,
     )
     assert result["status"] == "completed"
@@ -595,7 +599,49 @@ def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -
         "goal": "inspect a file", "categories": ["filesystem"],
         "working_path": working_path, "thinking_level": "low",
     }]
-    assert any(item.get("tool_call_id") == "spawn-1" for item in result["history"])
+    tool_result = next(item for item in result["history"] if item.get("role") == "tool" and item.get("tool_call_id") == "spawn-1")
+    assert json.loads(tool_result["content"]) == {"id": 5, "objective": "inspect a file", "status": "running"}
+    assert "child_job_id" not in tool_result["content"] and "registry_id" not in tool_result["content"]
+
+
+def test_provider_reasoning_content_is_persisted_in_conversation_history(tmp_path, monkeypatch) -> None:
+    from agent_backend.app.database import create_job, get_job, init_db, update_job
+
+    db_path = str(tmp_path / "reasoning.db")
+    init_db(db_path)
+    conversation = create_job(db_path, "run a tool and finish")
+    responses = iter([
+        {"choices": [{"message": {
+            "role": "assistant",
+            "reasoning_content": "reasoning before the tool",
+            "tool_calls": [{
+                "id": "reasoning-tool-call",
+                "type": "function",
+                "function": {"name": "update_scratchpad", "arguments": json.dumps({"content": "saved note"})},
+            }],
+        }}]},
+        {"choices": [{"message": {
+            "role": "assistant",
+            "content": "finished",
+            "reasoning_content": "reasoning before the final answer",
+        }}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **_kwargs: next(responses))
+
+    def persist(history):
+        update_job(db_path, conversation["id"], status="running", history=history)
+
+    result = run_agent_loop(
+        prompt="run a tool and finish",
+        history=conversation["history"],
+        scratchpad_updater=lambda _content: None,
+        history_updater=persist,
+    )
+    assert result["status"] == "completed"
+    stored = get_job(db_path, conversation["id"])
+    reasoning = [item.get("reasoning_content") for item in stored["history"] if item.get("role") == "assistant"]
+    assert "reasoning before the tool" in reasoning
+    assert "reasoning before the final answer" in reasoning
 
 
 def test_child_agent_has_native_tools_but_no_delegation(monkeypatch) -> None:

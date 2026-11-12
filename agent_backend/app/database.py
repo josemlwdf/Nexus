@@ -48,6 +48,7 @@ def init_db(db_path: str) -> None:
                 context_checkpoint INTEGER NOT NULL DEFAULT 0,
                 thinking_level TEXT,
                 parent_job_id TEXT,
+                parent_status TEXT NOT NULL DEFAULT 'active',
                 selected_categories TEXT NOT NULL DEFAULT '[]',
                 working_path TEXT,
                 workspace_root TEXT NOT NULL DEFAULT '/',
@@ -72,6 +73,7 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN thinking_level TEXT")
         for name, declaration in (
             ("parent_job_id", "TEXT"),
+            ("parent_status", "TEXT NOT NULL DEFAULT 'active'"),
             ("selected_categories", "TEXT NOT NULL DEFAULT '[]'"),
             ("working_path", "TEXT"),
             ("workspace_root", "TEXT NOT NULL DEFAULT '/'"),
@@ -118,13 +120,44 @@ def init_db(db_path: str) -> None:
             dependencies TEXT NOT NULL DEFAULT '[]', verification TEXT, result TEXT,
             child_job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             parent_job_id TEXT, owner TEXT NOT NULL DEFAULT '', attempt INTEGER NOT NULL DEFAULT 1,
-            last_heartbeat_at TEXT, error TEXT
+            last_heartbeat_at TEXT, error TEXT, agent_id INTEGER
         )""")
         registry_columns = {row["name"] for row in conn.execute("PRAGMA table_info(execution_registry)")}
         for name, declaration in (("parent_job_id", "TEXT"), ("owner", "TEXT NOT NULL DEFAULT ''"),
-                                  ("attempt", "INTEGER NOT NULL DEFAULT 1"), ("last_heartbeat_at", "TEXT"), ("error", "TEXT")):
+                                  ("attempt", "INTEGER NOT NULL DEFAULT 1"), ("last_heartbeat_at", "TEXT"), ("error", "TEXT"),
+                                  ("agent_id", "INTEGER")):
             if name not in registry_columns:
                 conn.execute(f"ALTER TABLE execution_registry ADD COLUMN {name} {declaration}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS execution_registry_sequences (
+            conversation_id TEXT PRIMARY KEY, next_id INTEGER NOT NULL
+        )""")
+        conversations = conn.execute(
+            "SELECT DISTINCT conversation_id FROM execution_registry ORDER BY conversation_id"
+        ).fetchall()
+        for conversation_row in conversations:
+            registry_conversation_id = conversation_row["conversation_id"]
+            existing_max = conn.execute(
+                "SELECT COALESCE(MAX(agent_id), 0) FROM execution_registry WHERE conversation_id=?",
+                (registry_conversation_id,),
+            ).fetchone()[0]
+            missing = conn.execute(
+                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id IS NULL ORDER BY created_at,id",
+                (registry_conversation_id,),
+            ).fetchall()
+            next_id = int(existing_max) + 1
+            for registry_row in missing:
+                conn.execute(
+                    "UPDATE execution_registry SET agent_id=? WHERE id=?",
+                    (next_id, registry_row["id"]),
+                )
+                next_id += 1
+            next_id = max(next_id, int(existing_max) + 1)
+            conn.execute(
+                "INSERT INTO execution_registry_sequences(conversation_id,next_id) VALUES(?,?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET next_id=MAX(next_id,excluded.next_id)",
+                (registry_conversation_id, next_id),
+            )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_registry_agent_id ON execution_registry(conversation_id,agent_id)")
         conn.execute("UPDATE execution_registry SET status=CASE status WHEN 'planned' THEN 'pending' WHEN 'active' THEN 'running' WHEN 'done' THEN 'completed' WHEN 'pending' THEN 'pending' WHEN 'running' THEN 'running' WHEN 'verifying' THEN 'verifying' WHEN 'completed' THEN 'completed' WHEN 'partially_completed' THEN 'partially_completed' WHEN 'blocked' THEN 'blocked' WHEN 'failed' THEN 'failed' WHEN 'cancelled' THEN 'cancelled' ELSE 'pending' END")
         conn.execute("UPDATE execution_registry SET owner=conversation_id WHERE owner IS NULL OR owner='' ")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_execution_registry_conversation ON execution_registry(conversation_id, created_at)")
@@ -174,6 +207,8 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
         "context_checkpoint": 0,
         "thinking_level": thinking_level,
         "parent_job_id": None,
+        "parent_status": "active",
+        "outstanding_jobs": [],
         "selected_categories": [],
         "working_path": None,
         "workspace_root": workspace_root,
@@ -195,6 +230,7 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     job["task_context"] = json.loads(job.get("task_context") or "{}") or empty_task_context()
     job["pending_question"] = json.loads(job["pending_question"]) if job.get("pending_question") else None
     job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
+    job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
     job.update(job_token_usage(db_path, job_id))
     return job
 
@@ -231,16 +267,17 @@ def create_subagent_job(
         conn.execute(
             """INSERT INTO jobs(
                 id,status,prompt,history,output,error,task_context,context_checkpoint,
-                thinking_level,parent_job_id,selected_categories,working_path,created_at,updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                thinking_level,parent_job_id,parent_status,selected_categories,working_path,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (child_id, "queued", goal.strip(), json.dumps(history), None, None,
-             json.dumps(empty_task_context()), 0, thinking_level, parent_job_id,
+             json.dumps(empty_task_context()), 0, thinking_level, parent_job_id, "active",
              json.dumps(normalized_categories), working_path, now, now),
         )
     return {
         "id": child_id, "status": "queued", "prompt": goal.strip(),
         "history": history, "output": None, "error": None,
         "thinking_level": thinking_level, "parent_job_id": parent_job_id,
+        "parent_status": "active", "outstanding_jobs": [],
         "selected_categories": normalized_categories, "working_path": working_path,
         "created_at": now, "updated_at": now,
     }
@@ -254,6 +291,37 @@ def list_subagent_jobs(db_path: str, parent_job_id: str) -> list[dict[str, Any]]
             (parent_job_id,),
         ).fetchall()
     return [job for row in rows if (job := get_job(db_path, row["id"])) is not None]
+
+
+def list_child_job_snapshots(db_path: str, parent_job_id: str) -> list[dict[str, Any]]:
+    """Return a compact durable snapshot of every child task for a parent."""
+    with db_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id,prompt,status FROM jobs WHERE parent_job_id=? ORDER BY created_at,id",
+            (parent_job_id,),
+        ).fetchall()
+    return [
+        {
+            "job_id": row["id"],
+            "objective": row["prompt"],
+            "status": row["status"],
+            "required_before_completion": True,
+        }
+        for row in rows
+    ]
+
+
+def set_parent_coordination_status(db_path: str, parent_job_id: str, status: str) -> None:
+    """Persist the coordinator's execution state independently of job lifecycle."""
+    if status not in {"active", "waiting_for_children"}:
+        raise ValueError("invalid_parent_status")
+    with _DB_LOCK, db_connection(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE jobs SET parent_status=?,updated_at=? WHERE id=? AND parent_job_id IS NULL",
+            (status, _utc_now_iso(), parent_job_id),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError("parent_job_not_found")
 
 
 def mark_interrupted_subagents_failed(db_path: str) -> list[dict[str, Any]]:
@@ -320,6 +388,7 @@ def delete_job(db_path: str, job_id: str) -> bool:
             placeholders = ",".join("?" for _ in registry_ids)
             conn.execute(f"DELETE FROM execution_registry_history WHERE registry_job_id IN ({placeholders})", registry_ids)
         conn.execute("DELETE FROM execution_registry WHERE conversation_id = ?", (job_id,))
+        conn.execute("DELETE FROM execution_registry_sequences WHERE conversation_id = ?", (job_id,))
         conn.execute("DELETE FROM steering_messages WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM model_requests WHERE job_id = ?", (job_id,))
         cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
@@ -387,7 +456,8 @@ def manage_execution_registry(db_path: str, conversation_id: str, action: str, *
         child_id = args.get("child_job_id")
         if child_id is not None and not _job_in_conversation(db_path, conversation_id, child_id): raise ValueError("invalid_child_job_id")
         with _DB_LOCK, db_connection(db_path) as conn:
-            conn.execute("INSERT INTO execution_registry (id,conversation_id,objective,resource_ids,status,dependencies,verification,result,child_job_id,created_at,updated_at,parent_job_id,owner,attempt,last_heartbeat_at,error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (rid,conversation_id,objective.strip(),json.dumps(resources),status,json.dumps(deps),args.get("verification"),args.get("result"),child_id,now,now,parent_id,owner or conversation_id,1,None,args.get("error")))
+            agent_id = _allocate_agent_registry_id(conn, conversation_id)
+            conn.execute("INSERT INTO execution_registry (id,conversation_id,objective,resource_ids,status,dependencies,verification,result,child_job_id,created_at,updated_at,parent_job_id,owner,attempt,last_heartbeat_at,error,agent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (rid,conversation_id,objective.strip(),json.dumps(resources),status,json.dumps(deps),args.get("verification"),args.get("result"),child_id,now,now,parent_id,owner or conversation_id,1,None,args.get("error"),agent_id))
             conn.execute("INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",(rid,json.dumps(args),now))
         action, args, target_id = "get", {"id": rid}, rid
     with db_connection(db_path) as conn:
@@ -448,6 +518,214 @@ def manage_execution_registry(db_path: str, conversation_id: str, action: str, *
         return _registry_view(conn,row)
 
 
+def _allocate_agent_registry_id(conn: sqlite3.Connection, conversation_id: str) -> int:
+    """Allocate a stable, conversation-local integer ID for an agent-visible task."""
+    sequence = conn.execute(
+        "SELECT next_id FROM execution_registry_sequences WHERE conversation_id=?",
+        (conversation_id,),
+    ).fetchone()
+    if sequence:
+        agent_id = int(sequence["next_id"])
+        conn.execute(
+            "UPDATE execution_registry_sequences SET next_id=? WHERE conversation_id=?",
+            (agent_id + 1, conversation_id),
+        )
+    else:
+        maximum = conn.execute(
+            "SELECT COALESCE(MAX(agent_id),0) FROM execution_registry WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchone()[0]
+        agent_id = int(maximum) + 1
+        conn.execute(
+            "INSERT INTO execution_registry_sequences(conversation_id,next_id) VALUES(?,?)",
+            (conversation_id, agent_id + 1),
+        )
+    return agent_id
+
+
+def manage_execution_registry_for_agent(
+    db_path: str,
+    conversation_id: str,
+    action: str,
+    *,
+    owner: str | None = None,
+    **args: Any,
+) -> dict[str, Any]:
+    """Translate short agent selectors and hide internal registry identifiers."""
+    short_id = args.pop("id", None)
+    task_selector = args.pop("task", None)
+    args.pop("conversation_id", None)
+    args.pop("parent_job_id", None)
+    args.pop("child_job_id", None)
+
+    if action in {"get", "update"}:
+        target = _resolve_agent_registry_target(
+            db_path, conversation_id, action, owner, short_id, task_selector
+        )
+        if isinstance(target, dict):
+            return target
+        args["id"] = target
+    elif short_id is not None or task_selector is not None:
+        return {"error": "selectors_not_allowed_for_action", "action": action}
+
+    if action in {"create", "update"}:
+        dependencies = args.get("dependencies")
+        if dependencies is not None:
+            if not isinstance(dependencies, list):
+                return {"error": "invalid_dependencies"}
+            resolved = []
+            for dependency in dependencies:
+                dep_id = _resolve_agent_dependency(db_path, conversation_id, dependency)
+                resolved.append(dep_id if dep_id is not None else str(dependency))
+            args["dependencies"] = resolved
+        if owner and owner != conversation_id:
+            with db_connection(db_path) as conn:
+                parent = conn.execute(
+                    "SELECT id FROM execution_registry WHERE conversation_id=? AND child_job_id=?",
+                    (conversation_id, owner),
+                ).fetchone()
+            if parent:
+                args["parent_job_id"] = parent["id"]
+
+    result = manage_execution_registry(
+        db_path, conversation_id, action, owner=owner, **args
+    )
+    if action == "list":
+        with db_connection(db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM execution_registry WHERE conversation_id=? ORDER BY agent_id",
+                (conversation_id,),
+            ).fetchall()
+            return {"jobs": [_agent_registry_view(conn, row) for row in rows]}
+    return _agent_registry_view_by_internal_id(db_path, result["id"])
+
+
+def _resolve_agent_registry_target(
+    db_path: str,
+    conversation_id: str,
+    action: str,
+    owner: str | None,
+    short_id: Any,
+    task_selector: Any,
+) -> str | dict[str, Any]:
+    with db_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM execution_registry WHERE conversation_id=? ORDER BY agent_id",
+            (conversation_id,),
+        ).fetchall()
+        if short_id is not None:
+            if isinstance(short_id, bool) or not isinstance(short_id, int):
+                return {"error": "invalid_task_id"}
+            row = conn.execute(
+                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=?",
+                (conversation_id, short_id),
+            ).fetchone()
+            return row["id"] if row else {"error": "task_not_found", "id": short_id}
+        if task_selector is not None:
+            if not isinstance(task_selector, str) or not task_selector.strip():
+                return {"error": "invalid_task_selector"}
+            key = task_selector.strip().casefold()
+            matches = [row for row in rows if row["objective"].strip().casefold() == key]
+        else:
+            matches = []
+            if owner:
+                linked = [row for row in rows if row["child_job_id"] == owner]
+                if len(linked) == 1:
+                    return linked[0]["id"]
+                matches = linked if linked else [row for row in rows if row["owner"] == owner]
+                if action == "update" and not linked:
+                    active_statuses = {"pending", "running", "verifying", "partially_completed", "blocked", "failed"}
+                    matches = [row for row in matches if row["status"] in active_statuses]
+            if not matches:
+                return {"error": "task_not_found", "candidates": []}
+        if not matches:
+            return {"error": "task_not_found", "candidates": []}
+        if len(matches) > 1:
+            return {
+                "error": "ambiguous_task",
+                "candidates": [
+                    {"id": row["agent_id"], "objective": row["objective"]}
+                    for row in matches
+                ],
+            }
+        return matches[0]["id"]
+
+
+def _resolve_agent_dependency(
+    db_path: str, conversation_id: str, dependency: Any
+) -> str | None:
+    with db_connection(db_path) as conn:
+        if isinstance(dependency, int) and not isinstance(dependency, bool):
+            row = conn.execute(
+                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=?",
+                (conversation_id, dependency),
+            ).fetchone()
+            return row["id"] if row else None
+        if not isinstance(dependency, str):
+            return None
+        text = dependency.strip()
+        if text.isdigit():
+            row = conn.execute(
+                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=?",
+                (conversation_id, int(text)),
+            ).fetchone()
+            if row:
+                return row["id"]
+        rows = conn.execute(
+            "SELECT id FROM execution_registry WHERE conversation_id=? AND lower(trim(objective))=lower(?)",
+            (conversation_id, text),
+        ).fetchall()
+        return rows[0]["id"] if len(rows) == 1 else None
+
+
+def _agent_registry_view_by_internal_id(db_path: str, internal_id: str) -> dict[str, Any]:
+    with db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM execution_registry WHERE id=?", (internal_id,)
+        ).fetchone()
+        return _agent_registry_view(conn, row) if row else {"error": "task_not_found"}
+
+
+def _agent_registry_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    full = _registry_view(conn, row)
+    ids = {
+        item["id"]: item["agent_id"]
+        for item in conn.execute(
+            "SELECT id,agent_id FROM execution_registry WHERE conversation_id=?",
+            (row["conversation_id"],),
+        ).fetchall()
+    }
+    dependencies = []
+    unresolved = []
+    for dependency in full["dependencies"]:
+        public_id = ids.get(dependency)
+        dependencies.append(public_id if public_id is not None else dependency)
+        if public_id is None:
+            unresolved.append(dependency)
+    result = {"id": row["agent_id"], "objective": row["objective"], "status": row["status"]}
+    for key in ("resource_ids", "verification", "result", "error", "attempt"):
+        value = full.get(key)
+        if value not in (None, [], ""):
+            result[key] = value
+    if dependencies:
+        result["dependencies"] = dependencies
+    if unresolved:
+        result["unresolved_dependencies"] = unresolved
+    if full.get("worker"):
+        result["worker"] = full["worker"]
+    return result
+
+
+def registry_agent_id(db_path: str, conversation_id: str, registry_id: str) -> int | None:
+    """Return an agent-facing task number for an internal registry UUID."""
+    with db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT agent_id FROM execution_registry WHERE conversation_id=? AND id=?",
+            (conversation_id, registry_id),
+        ).fetchone()
+        return int(row["agent_id"]) if row and row["agent_id"] is not None else None
+
+
 def link_child_execution(
     db_path: str,
     conversation_id: str,
@@ -483,9 +761,10 @@ def link_child_execution(
             )
             return candidate["id"]
         rid = registry_id or child_job_id
+        agent_id = _allocate_agent_registry_id(conn, conversation_id)
         conn.execute(
-            "INSERT INTO execution_registry (id,conversation_id,objective,resource_ids,status,dependencies,verification,result,child_job_id,created_at,updated_at,parent_job_id,owner,attempt,last_heartbeat_at,error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (rid,conversation_id,objective,"[]","running","[]",None,None,child_job_id,now,now,None,conversation_id,1,now,None),
+            "INSERT INTO execution_registry (id,conversation_id,objective,resource_ids,status,dependencies,verification,result,child_job_id,created_at,updated_at,parent_job_id,owner,attempt,last_heartbeat_at,error,agent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rid,conversation_id,objective,"[]","running","[]",None,None,child_job_id,now,now,None,conversation_id,1,now,None,agent_id),
         )
         conn.execute(
             "INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",
@@ -495,7 +774,7 @@ def link_child_execution(
 
 
 def _registry_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    item = dict(row); item["resource_ids"] = json.loads(item["resource_ids"]); item["dependencies"] = json.loads(item["dependencies"])
+    item = dict(row); item.pop("agent_id", None); item["resource_ids"] = json.loads(item["resource_ids"]); item["dependencies"] = json.loads(item["dependencies"])
     item["history"] = [dict(h) for h in conn.execute("SELECT changes,created_at FROM execution_registry_history WHERE registry_job_id=? ORDER BY id",(item["id"],))]
     item["unresolved_dependencies"] = [d for d in item["dependencies"] if not conn.execute("SELECT 1 FROM execution_registry WHERE (id=? OR child_job_id=?) AND conversation_id=?",(d,d,item["conversation_id"])).fetchone()]
     child = conn.execute("SELECT status,output,error FROM jobs WHERE id=?",(item["child_job_id"],)).fetchone() if item["child_job_id"] else None
@@ -531,6 +810,7 @@ def delete_all_jobs(db_path: str) -> int:
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("DELETE FROM execution_registry_history")
         conn.execute("DELETE FROM execution_registry")
+        conn.execute("DELETE FROM execution_registry_sequences")
         conn.execute("DELETE FROM steering_messages")
         conn.execute("DELETE FROM model_requests")
         cursor = conn.execute("DELETE FROM jobs")
@@ -697,6 +977,7 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
         job["task_context"] = json.loads(job.get("task_context") or "{}") or empty_task_context()
         job["pending_question"] = json.loads(job["pending_question"]) if job.get("pending_question") else None
         job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
+        job["outstanding_jobs"] = list_child_job_snapshots(db_path, job["id"])
         job.update(job_token_usage(db_path, job["id"]))
         jobs.append(job)
     return jobs

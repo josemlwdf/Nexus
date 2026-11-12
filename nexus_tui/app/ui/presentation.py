@@ -153,7 +153,11 @@ class NexusPresentation(App):
                 "failed": ("×", ERROR_COLOR, "Failed"),
                 "cancelled": ("■", MUTED_COLOR, "Stopped"),
             }.get(job.status, ("·", MUTED_COLOR, job.status.title()))
-            summary = "Active session" if job.status in {"running", "awaiting_input"} else ""
+            summary = (
+                "Waiting for children"
+                if job.status == "running" and job.parent_status == "waiting_for_children"
+                else "Active session" if job.status in {"running", "awaiting_input"} else ""
+            )
             label = (
                 f"{marker}  {escape(job.id[:8])}\n"
                 f"[{color}]● {escape(status)}[/]\n"
@@ -182,6 +186,11 @@ class NexusPresentation(App):
         title.update(
             f"{escape(job.id[:8])}    [{self._job_status_color(job.status)}]"
             f" {escape(job.status.replace('_', ' ').upper())}[/]"
+            + (
+                f"    [{STATUS_COLOR}]WAITING FOR CHILDREN[/]"
+                if job.status == "running" and job.parent_status == "waiting_for_children"
+                else ""
+            )
         )
         # This label represents the configured model for the next prompt. It
         # must not be reset to the model recorded on an older assistant reply.
