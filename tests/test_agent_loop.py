@@ -611,8 +611,8 @@ def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -
     assert "child_job_id" not in tool_result["content"] and "registry_id" not in tool_result["content"]
 
 
-def test_blocking_subagent_suppresses_text_but_keeps_tool_calls_and_notice(monkeypatch) -> None:
-    blockers = {"child-a", "child-b"}
+def test_blocking_subagent_withholds_text_and_returns_control_to_worker(monkeypatch) -> None:
+    blockers: set[str] = set()
     calls = 0
     invoked: list[dict] = []
 
@@ -624,35 +624,39 @@ def test_blocking_subagent_suppresses_text_but_keeps_tool_calls_and_notice(monke
                 "id": "blocking-spawn", "type": "function", "function": {
                     "name": "spawn_subagent", "arguments": json.dumps({
                         "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
-                        "thinking_level": "low", "blocking": False,
+                        "thinking_level": "low", "blocking": True,
                     }),
                 },
             }]}}]}
-        if calls == 2:
-            assert any("text was skipped" in str(item.get("content", "")) for item in messages)
-            blockers.discard("child-a")
-            assert blockers
-            return {"choices": [{"message": {"content": "still withheld"}}]}
-        if calls == 3:
-            assert any("text was skipped" in str(item.get("content", "")) for item in messages)
-            assert blockers == {"child-b"}
-            return {"choices": [{"message": {"content": "withheld until last child"}}]}
-        if calls == 4:
-            blockers.discard("child-b")
-            assert not blockers
-            return {"choices": [{"message": {"content": "resumed"}}]}
-        return {"choices": [{"message": {"content": "resumed"}}]}
+        assert calls == 2
+        assert not any("text was skipped" in str(item.get("content", "")) for item in messages)
+        assert any(item.get("role") == "tool" for item in messages)
+        return {"choices": [{"message": {"content": "still withheld"}}]}
+
+    def _spawn_child(args):
+        invoked.append(args)
+        blockers.add("child-a")
+        return {"status": "running"}
 
     monkeypatch.setattr(loop, "completion", _fake_completion)
     result = run_agent_loop(
         prompt="delegate", history=[{"role": "user", "content": "delegate"}],
         blocking_subagents_pending=lambda: bool(blockers),
-        spawn_subagent_callback=lambda args: invoked.append(args) or {"status": "running"},
+        spawn_subagent_callback=_spawn_child,
         is_parent_agent=True,
     )
-    assert result["output"] == "resumed"
-    assert invoked == [{"goal": "inspect", "categories": [], "working_path": os.path.abspath("."), "thinking_level": "low", "blocking": False}]
-    assert not any(item.get("role") == "assistant" and item.get("content") in {"withheld", "still withheld", "withheld until last child"} for item in result["history"])
+    assert result["status"] == "waiting_for_children"
+    assert result["output"] is None
+    assert calls == 2
+    assert invoked == [{
+        "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
+        "thinking_level": "low", "blocking": True,
+    }]
+    assert not any(
+        item.get("role") == "assistant" and item.get("content") in {"withheld", "still withheld"}
+        for item in result["history"]
+    )
+    assert not any("text was skipped" in str(item.get("content", "")) for item in result["history"])
 
 
 def test_provider_reasoning_content_is_persisted_in_conversation_history(tmp_path, monkeypatch) -> None:
@@ -923,6 +927,82 @@ def test_agent_loop_sends_normalized_tool_result_to_model(monkeypatch) -> None:
     assert result["content"] == [{"type": "text", "text": '{"answer": 42}'}]
 
 
+def test_main_agent_uses_high_effort_once_per_loop(monkeypatch) -> None:
+    sent = []
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs)
+        if len(sent) == 1:
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "call-once", "type": "function",
+                "function": {"name": "invoke_tool", "arguments": "{}"},
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    loop.run_agent_loop(
+        prompt="inspect", history=[{"role": "user", "content": "inspect"}],
+        mcp_tools=["invoke_tool"], tool_executor=lambda *_args: {"ok": True},
+        is_parent_agent=True,
+    )
+
+    assert len(sent) == 2
+    assert sent[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in sent[1]
+
+
+def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> None:
+    import agent_backend.app.agent.context as context_module
+
+    sent = []
+    recorded = []
+
+    def fake_compaction(*, context, checkpoint, recorder, **_kwargs):
+        recorder({"model": "openai/summary", "messages": []})
+        return context, checkpoint
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(context_module, "compact_if_needed", fake_compaction)
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    loop.run_agent_loop(
+        prompt="inspect",
+        history=[{"role": "user", "content": "inspect"}],
+        is_parent_agent=True,
+        model_request_recorder=recorded.append,
+    )
+
+    assert sent[0]["reasoning_effort"] == "high"
+    assert [request["request_type"] for request in recorded] == [
+        "context_compaction", "main_agent"
+    ]
+
+
+def test_first_main_agent_effort_is_not_reused_for_provider_fallback(monkeypatch) -> None:
+    sent = []
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs)
+        if len(sent) == 1:
+            raise RuntimeError("first provider unavailable")
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    loop.run_agent_loop(
+        prompt="inspect", history=[{"role": "user", "content": "inspect"}],
+        llm_providers=[
+            {"provider": "openai", "model": "first"},
+            {"provider": "openai", "model": "second"},
+        ],
+        is_parent_agent=True,
+    )
+
+    assert sent[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in sent[1]
+
+
 def test_run_agent_loop_records_exact_non_credential_provider_request(monkeypatch) -> None:
     sent_requests: list[dict] = []
     recorded_requests: list[dict] = []
@@ -959,7 +1039,7 @@ def test_run_agent_loop_records_exact_non_credential_provider_request(monkeypatc
             key: value
             for key, value in sent_requests[0].items()
             if key != "api_key"
-        }
+        } | {"request_type": "main_agent"}
     ]
     assert "do-not-record" not in repr(recorded_requests)
     assert recorded_requests[0]["messages"] == [{"role": "user", "content": "hello"}]

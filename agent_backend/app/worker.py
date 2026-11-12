@@ -18,6 +18,7 @@ from .database import (
     consume_steering_messages,
     finalize_job_or_continue,
     get_job,
+    has_main_agent_model_request,
     record_model_request,
     update_model_request_usage,
     update_job,
@@ -451,34 +452,40 @@ class JobWorkerManager:
             if not Path(working_path).is_dir():
                 raise ValueError("working_path_must_be_existing_directory")
 
-            # The callback can be invoked concurrently by future loop implementations,
-            # so keep the conflict check and child creation atomic for this parent.
-            with self._subagent_spawn_lock:
-                requested_categories = set(categories)
-                for active_child in list_subagent_jobs(self.db_path, job_id):
-                    if active_child.get("status") not in {"queued", "running"}:
-                        continue
-                    active_path = active_child.get("working_path")
-                    active_categories = set(active_child.get("selected_categories") or [])
-                    if (
-                        active_path == working_path
-                        and requested_categories.intersection(active_categories)
-                    ):
-                        shared = sorted(requested_categories.intersection(active_categories))
-                        raise ValueError(
-                            "dependent_subagent_tasks_must_be_sequential: "
-                            f"active task {active_child['id']} uses the same working path "
-                            f"and shared categories {shared}; wait for it to finish before spawning this task"
+            requested_categories = set(categories)
+            while True:
+                # The callback can be invoked concurrently by future loop
+                # implementations, so keep the conflict check and child creation
+                # atomic for this parent. Dependent work waits rather than
+                # surfacing a scheduling error to the model.
+                with self._subagent_spawn_lock:
+                    conflict = next(
+                        (
+                            active_child
+                            for active_child in list_subagent_jobs(self.db_path, job_id)
+                            if active_child.get("status") in {"queued", "running"}
+                            and active_child.get("working_path") == working_path
+                            and requested_categories.intersection(
+                                active_child.get("selected_categories") or []
+                            )
+                        ),
+                        None,
+                    )
+                    if conflict is None:
+                        child = create_subagent_job(
+                            self.db_path,
+                            parent_job_id=job_id,
+                            goal=arguments["goal"],
+                            selected_categories=categories,
+                            working_path=working_path,
+                            thinking_level=arguments["thinking_level"],
                         )
-
-                child = create_subagent_job(
-                    self.db_path,
-                    parent_job_id=job_id,
-                    goal=arguments["goal"],
-                    selected_categories=categories,
-                    working_path=working_path,
-                    thinking_level=arguments["thinking_level"],
-                )
+                        break
+                if cancel_event.is_set():
+                    raise RuntimeError("parent_job_cancelled_while_waiting_for_subagent")
+                # Wait for this dependency specifically; unrelated children may
+                # continue running in parallel.
+                time.sleep(0.05)
             rid = link_child_execution(self.db_path, job_id, child["id"], arguments["goal"])
             context = multiprocessing.get_context("spawn")
             receiver, sender = context.Pipe(duplex=True)
@@ -598,6 +605,10 @@ class JobWorkerManager:
                 task_context=task_context,
                 context_checkpoint=context_checkpoint,
                 thinking_level=job.get("thinking_level"),
+                first_main_request_pending=(
+                    job.get("parent_job_id") is None
+                    and not has_main_agent_model_request(self.db_path, job_id)
+                ),
                 context_budget_tokens=self.context_budget_tokens,
                 agent_prompt=self.agent_prompts["main_agent"],
                 context_updater=persist_context,
@@ -607,8 +618,10 @@ class JobWorkerManager:
                     self.db_path, job_id, current_history
                 ),
                 model_request_recorder=lambda request: record_model_request(
-                    self.db_path, job_id, request["model"], request,
+                    self.db_path, job_id, request["model"],
+                    {key: value for key, value in request.items() if key != "request_type"},
                     input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
+                    request_type=request.get("request_type"),
                 ),
                 model_usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(
                     self.db_path, request_id, input_tokens=input_tokens, output_tokens=output_tokens

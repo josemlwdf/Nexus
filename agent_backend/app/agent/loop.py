@@ -937,6 +937,7 @@ def run_agent_loop(
     task_context: dict[str, Any] | None = None,
     context_checkpoint: int = 0,
     thinking_level: str | None = None,
+    first_main_request_pending: bool | None = None,
     context_budget_tokens: int = 20000,
     agent_prompt: str = "",
     context_updater: Callable[[dict[str, Any], int], None] | None = None,
@@ -965,6 +966,11 @@ def run_agent_loop(
         "important_tool_results": [],
     }
     active_checkpoint = context_checkpoint
+    first_main_request_pending = (
+        is_parent_agent
+        if first_main_request_pending is None
+        else bool(first_main_request_pending and is_parent_agent)
+    )
     if mcp_tool_schemas:
         provider_schemas = [
             item for item in mcp_tool_schemas
@@ -1088,7 +1094,7 @@ def run_agent_loop(
                 budget=context_budget_tokens,
                 thinking_level=thinking_level,
                 agent_prompt=agent_prompt,
-                recorder=(lambda payload: model_request_recorder({"thinking_level": "default", **payload})) if model_request_recorder else None,
+                recorder=(lambda payload: model_request_recorder({"request_type": "context_compaction", **payload})) if model_request_recorder else None,
             )
             if context_updater is not None:
                 context_updater(active_context, active_checkpoint)
@@ -1144,6 +1150,8 @@ def run_agent_loop(
                             tools=litellm_tools or None,
                         )
                     completion_kwargs["messages"] = request_messages
+                    if first_main_request_pending:
+                        completion_kwargs["reasoning_effort"] = "high"
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -1161,6 +1169,7 @@ def run_agent_loop(
                             for key, value in completion_kwargs.items()
                             if key != "api_key"
                         }
+                        recorded_request["request_type"] = "main_agent"
                         try:
                             request_id = model_request_recorder(recorded_request)
                         except Exception:
@@ -1168,6 +1177,9 @@ def run_agent_loop(
                                 "failed to record model request for model=%s",
                                 entry.get("id", entry.get("model")),
                             )
+                    # Consume the one-time override before dispatch so a
+                    # provider fallback or later loop iteration cannot reuse it.
+                    first_main_request_pending = False
                     with suppress_provider_output():
                         response = completion(**completion_kwargs)
                     if model_usage_recorder is not None:
@@ -1254,19 +1266,26 @@ def run_agent_loop(
                 else {}
             )
             tool_calls = message.get("tool_calls") or []
-            skipped_text = blocking_pending and bool(
-                message.get("content") or message.get("reasoning_content")
-            )
-            if skipped_text:
-                messages.append({
-                    "role": "system",
-                    "content": "Your assistant text was skipped because a blocking subagent is still running. Continue using tools if useful; provide user-facing text after all blocking subagents finish.",
-                    "internal": True,
-                })
+            blocking_spawn_requested = False
+            if is_parent_agent:
+                for call in tool_calls:
+                    function = call.get("function", {})
+                    function_name = function.get("name")
+                    raw_name = tool_lookup.get(function_name) or function_name
+                    if raw_name != SPAWN_SUBAGENT_TOOL_NAME:
+                        continue
+                    try:
+                        spawn_args = json.loads(function.get("arguments") or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(spawn_args, dict) and spawn_args.get("blocking", True) is not False:
+                        blocking_spawn_requested = True
+                        break
+            suppress_assistant_text = blocking_pending or blocking_spawn_requested
             if tool_calls:
                 assistant_message = dict(message)
                 assistant_message.setdefault("role", "assistant")
-                if blocking_pending:
+                if suppress_assistant_text:
                     assistant_message.pop("content", None)
                     assistant_message.pop("reasoning_content", None)
                 assistant_message.update(assistant_metadata)
@@ -1274,7 +1293,7 @@ def run_agent_loop(
                 reasoning = message.get("reasoning_content")
                 record_progress(
                     {"type": "reasoning", "content": reasoning}
-                    if not blocking_pending and isinstance(reasoning, str) and reasoning
+                    if not suppress_assistant_text and isinstance(reasoning, str) and reasoning
                     else None
                 )
                 for call in tool_calls:
@@ -1496,11 +1515,19 @@ def run_agent_loop(
                             "failed": failed,
                         }
                     )
+                blocking_pending = bool(
+                    blocking_subagents_pending and blocking_subagents_pending()
+                )
                 continue
             content = message.get("content") if message else ""
             if blocking_pending:
                 record_progress()
-                continue
+                return {
+                    "status": "waiting_for_children",
+                    "history": messages,
+                    "output": None,
+                    "error": None,
+                }
             if not content:
                 content = _fallback_response(messages)
         except Exception as exc:

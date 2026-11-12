@@ -7,6 +7,7 @@ from agent_backend.app.database import (
     create_job,
     finalize_job_or_continue,
     get_job,
+    has_main_agent_model_request,
     init_db,
     list_jobs_by_status,
     list_model_requests,
@@ -31,6 +32,29 @@ def test_create_and_get_job_roundtrip(tmp_path) -> None:
     assert fetched["history"][0]["content"] == "p1"
     assert fetched["context_checkpoint"] == 0
     assert fetched["task_context"]["facts"] == []
+
+
+def test_update_job_does_not_persist_internal_control_guidance(tmp_path) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="keep this conversation")
+    notice = (
+        "Your assistant text was skipped because a blocking subagent is still running. "
+        "Continue using tools if useful; provide user-facing text after all blocking "
+        "subagents finish."
+    )
+    history = [
+        {"role": "user", "content": "keep this message"},
+        {"role": "system", "content": notice, "internal": True},
+        {"role": "system", "content": "transient control", "internal_control": True},
+        {"role": "assistant", "content": "keep this answer"},
+    ]
+
+    update_job(db_path, job["id"], status="running", history=history)
+
+    stored = get_job(db_path, job["id"])
+    assert stored is not None
+    assert stored["history"] == [history[0], history[3]]
 
 
 def test_submit_human_response_state_checks(tmp_path) -> None:
@@ -303,6 +327,26 @@ def test_model_requests_are_recorded_in_order_and_deleted_with_job(tmp_path) -> 
 
     assert delete_job(db_path, job["id"])
     assert list_model_requests(db_path, job["id"]) == []
+
+
+def test_context_compaction_does_not_consume_first_main_request(tmp_path) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    job = create_job(db_path, "request type test")
+
+    record_model_request(
+        db_path, job["id"], "openai/summary",
+        {"model": "openai/summary", "response_format": {"type": "json_object"}},
+        request_type="context_compaction",
+    )
+    assert not has_main_agent_model_request(db_path, job["id"])
+
+    record_model_request(
+        db_path, job["id"], "openai/main",
+        {"model": "openai/main"},
+        request_type="main_agent",
+    )
+    assert has_main_agent_model_request(db_path, job["id"])
 
 
 def test_subagent_job_persists_execution_parameters_and_parent_relation(tmp_path) -> None:

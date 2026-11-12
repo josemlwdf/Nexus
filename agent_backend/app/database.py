@@ -10,6 +10,26 @@ from pathlib import Path
 from typing import Any
 
 _DB_LOCK = threading.Lock()
+_BLOCKING_SUBAGENT_NOTICE = (
+    "Your assistant text was skipped because a blocking subagent is still running. "
+    "Continue using tools if useful; provide user-facing text after all blocking "
+    "subagents finish."
+)
+
+
+def _history_without_internal_control(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove transient agent-control items before persisting conversation history."""
+    return [
+        item for item in history
+        if not isinstance(item, dict)
+        or not (
+            item.get("internal_control") is True
+            or (
+                item.get("content") == _BLOCKING_SUBAGENT_NOTICE
+                and (item.get("role") == "system" or item.get("internal") is True)
+            )
+        )
+    ]
 
 
 @contextmanager
@@ -102,6 +122,7 @@ def init_db(db_path: str) -> None:
                 job_id TEXT NOT NULL,
                 model TEXT NOT NULL,
                 request TEXT NOT NULL,
+                request_type TEXT,
                 input_tokens INTEGER,
                 output_tokens INTEGER,
                 total_tokens INTEGER,
@@ -167,7 +188,7 @@ def init_db(db_path: str) -> None:
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_execution_registry_history_job ON execution_registry_history(registry_job_id,id)")
         request_columns = {row["name"] for row in conn.execute("PRAGMA table_info(model_requests)")}
-        for name, declaration in (("input_tokens", "INTEGER"), ("output_tokens", "INTEGER"),
+        for name, declaration in (("request_type", "TEXT"), ("input_tokens", "INTEGER"), ("output_tokens", "INTEGER"),
                                   ("total_tokens", "INTEGER"),
                                   ("input_estimated", "INTEGER NOT NULL DEFAULT 1"),
                                   ("output_estimated", "INTEGER NOT NULL DEFAULT 1")):
@@ -358,7 +379,7 @@ def append_subagent_summary(
         ).fetchone()
         if not child or child["parent_job_id"] != parent_job_id or not parent:
             return False
-        history = json.loads(parent["history"] or "[]")
+        history = _history_without_internal_control(json.loads(parent["history"] or "[]"))
         if any(
             item.get("system_type") == "subagent_result"
             and item.get("child_job_id") == child_job_id
@@ -840,16 +861,16 @@ def delete_all_jobs(db_path: str) -> int:
 
 def record_model_request(
     db_path: str, job_id: str, model: str, request: dict[str, Any],
-    input_tokens: int | None = None,
+    input_tokens: int | None = None, request_type: str | None = None,
 ) -> int | None:
     """Persist the exact non-credential request payload sent to the model."""
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO model_requests(job_id, model, request, input_tokens, total_tokens, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO model_requests(job_id, model, request, request_type, input_tokens, total_tokens, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (job_id, model, json.dumps(request), input_tokens, input_tokens, _utc_now_iso()),
+            (job_id, model, json.dumps(request), request_type, input_tokens, input_tokens, _utc_now_iso()),
         )
         return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
@@ -899,6 +920,25 @@ def list_model_requests(db_path: str, job_id: str) -> list[dict[str, Any]]:
     ]
 
 
+def has_main_agent_model_request(db_path: str, job_id: str) -> bool:
+    """Return whether a job has already issued a main-agent model request."""
+    with db_connection(db_path) as conn:
+        rows = conn.execute(
+        "SELECT request, request_type FROM model_requests WHERE job_id = ? ORDER BY id",
+            (job_id,),
+        ).fetchall()
+    for row in rows:
+        request = json.loads(row["request"] or "{}")
+        request_type = row["request_type"]
+        # Older context-compaction requests used a JSON response format.
+        if request_type == "main_agent" or (
+            request_type is None
+            and request.get("response_format") != {"type": "json_object"}
+        ):
+            return True
+    return False
+
+
 def update_job(
     db_path: str,
     job_id: str,
@@ -912,7 +952,10 @@ def update_job(
 ) -> None:
     """Update job function."""
     now = _utc_now_iso()
-    history_json = json.dumps(history) if history is not None else None
+    history_json = (
+        json.dumps(_history_without_internal_control(history))
+        if history is not None else None
+    )
     question_json = json.dumps(pending_question) if pending_question is not None else None
 
     with _DB_LOCK, db_connection(db_path) as conn:
@@ -1016,7 +1059,7 @@ def submit_human_response(
             return None
 
         job = dict(row)
-        history = json.loads(job["history"] or "[]")
+        history = _history_without_internal_control(json.loads(job["history"] or "[]"))
         if job["status"] == "running":
             now = _utc_now_iso()
             conn.execute(
@@ -1075,7 +1118,7 @@ def submit_human_response(
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (json.dumps(history), _utc_now_iso(), job_id),
+                (json.dumps(_history_without_internal_control(history)), _utc_now_iso(), job_id),
             )
 
     updated_job = get_job(db_path, job_id)
@@ -1104,7 +1147,7 @@ def consume_steering_messages(
             return []
 
         messages = [{"role": "user", "content": row["content"]} for row in rows]
-        updated_history = history + messages
+        updated_history = _history_without_internal_control(history) + messages
         conn.execute(
             "UPDATE jobs SET history = ?, updated_at = ? WHERE id = ?",
             (json.dumps(updated_history), _utc_now_iso(), job_id),
@@ -1128,6 +1171,7 @@ def finalize_job_or_continue(
     pending_tool_call_id: str | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Persist a result, continuing if steering arrived during its last LLM call."""
+    history = _history_without_internal_control(history)
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute(
@@ -1193,7 +1237,7 @@ def finalize_job_or_continue(
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (json.dumps(continued_history), _utc_now_iso(), job_id),
+                (json.dumps(_history_without_internal_control(continued_history)), _utc_now_iso(), job_id),
             )
             conn.executemany(
                 "DELETE FROM steering_messages WHERE id = ?",
@@ -1216,7 +1260,7 @@ def finalize_job_or_continue(
             """,
             (
                 status,
-                json.dumps(history),
+                json.dumps(_history_without_internal_control(history)),
                 output,
                 error,
                 question_json,

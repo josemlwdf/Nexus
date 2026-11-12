@@ -153,3 +153,82 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
         "subagent_interrupted_by_backend_restart" in item.get("content", "")
         for item in stored["history"]
     )
+
+
+def test_blocking_child_returns_parent_to_worker_without_persisting_notice(
+    tmp_path, monkeypatch
+) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    mcp = MCPClientManager()
+    mcp.load({})
+    manager = JobWorkerManager(
+        db_path=db_path,
+        mcp_client=mcp,
+        worker_count=1,
+        subagent_process_target=_pipeline_child_target,
+        agent_prompts={"main_agent": "Parent prompt.", "subagent": "Child prompt."},
+    )
+    monkeypatch.setattr(
+        MCPClientManager,
+        "capability_map",
+        lambda _self: {"file_management": []},
+    )
+    marker = tmp_path / "slow-child-result.txt"
+    from agent_backend.app.database import create_job
+
+    parent = create_job(db_path, prompt="Wait for the child, then validate its result.")
+    calls: list[list[dict]] = []
+
+    def fake_completion(*, messages, **_kwargs):  # noqa: ANN001
+        calls.append(messages)
+        if len(calls) == 1:
+            return {"choices": [{"message": {"content": "premature", "tool_calls": [{
+                "id": "spawn-blocking-child",
+                "type": "function",
+                "function": {
+                    "name": "spawn_subagent",
+                    "arguments": json.dumps({
+                        "goal": "slow child creates its result",
+                        "categories": ["file_management"],
+                        "working_path": str(tmp_path),
+                        "thinking_level": "low",
+                        "blocking": True,
+                    }),
+                },
+            }]}}]}
+        assert not any(
+            item.get("role") == "assistant" and item.get("content") == "premature"
+            for item in messages
+        ), messages
+        assert not any(
+            "text was skipped" in str(item.get("content", "")) for item in messages
+        ), messages
+        if len(calls) == 2:
+            return {"choices": [{"message": {"content": "still premature"}}]}
+        assert len(calls) == 3
+        assert marker.is_file()
+        assert any(
+            item.get("role") == "assistant"
+            and "Created slow-child-result.txt" in str(item.get("content", ""))
+            for item in messages
+        )
+        return {"choices": [{"message": {"content": "Validated child result."}}]}
+
+    monkeypatch.setattr(loop_module, "completion", fake_completion)
+    manager._run_job(parent["id"])
+
+    stored = get_job(db_path, parent["id"])
+    assert stored is not None and stored["status"] == "completed", (stored, len(calls))
+    assert stored["output"] == "Validated child result."
+    assert marker.is_file()
+    assert len(calls) == 3
+    assert not any(
+        "text was skipped" in str(item.get("content", ""))
+        for item in stored["history"]
+    )
+    assert not any(
+        item.get("role") == "assistant"
+        and item.get("content") in {"premature", "still premature"}
+        for item in stored["history"]
+    )

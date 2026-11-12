@@ -657,6 +657,63 @@ def test_run_job_restarts_cycle_when_message_arrives_during_final_completion(
     assert stored["output"] == "second answer"
 
 
+def test_first_main_request_allowance_survives_worker_loop_reentry(
+    tmp_path, monkeypatch
+) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    job = create_job(db_path, prompt="first turn")
+    pending_values = []
+
+    def fake_run_agent_loop(
+        *, history, first_main_request_pending, model_request_recorder, **kwargs
+    ):
+        del kwargs
+        pending_values.append(first_main_request_pending)
+        if len(pending_values) == 1:
+            # Simulate the model request recording performed by run_agent_loop.
+            model_request_recorder({
+                "model": "openai/test",
+                "messages": [{"role": "user", "content": "first turn"}],
+                "request_type": "main_agent",
+            })
+            submit_human_response(db_path, job["id"], "continue")
+            return {
+                "status": "completed",
+                "history": history + [{"role": "assistant", "content": "first answer"}],
+                "output": "first answer",
+                "error": None,
+            }
+        return {
+            "status": "completed",
+            "history": history + [{"role": "assistant", "content": "second answer"}],
+            "output": "second answer",
+            "error": None,
+        }
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
+    manager._run_job(job["id"])
+
+    assert pending_values == [True, False]
+
+
+def test_subagent_loop_does_not_receive_first_main_request_override(monkeypatch) -> None:
+    sent = []
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop_module, "completion", fake_completion)
+    loop_module.run_agent_loop(
+        prompt="child task",
+        history=[{"role": "user", "content": "child task"}],
+        is_parent_agent=False,
+    )
+
+    assert len(sent) == 1
+    assert "reasoning_effort" not in sent[0]
+
+
 def test_run_job_uses_selected_entry_first_and_persists_successful_fallback(
     tmp_path, monkeypatch
 ) -> None:
