@@ -7,14 +7,7 @@ from pathlib import Path
 import re
 
 
-def _resolve_palette_path() -> Path:
-    ui_path = Path(__file__).with_name("app") / "ui" / "nexus.tcss"
-    if ui_path.exists():
-        return ui_path
-    return Path(__file__).with_name("app") / "nexus.tcss"
-
-
-_PALETTE_PATH = _resolve_palette_path()
+_PALETTE_PATH = Path(__file__).with_name("app") / "ui" / "nexus.tcss"
 
 
 @lru_cache(maxsize=1)

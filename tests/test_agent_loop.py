@@ -570,10 +570,16 @@ def test_registry_tool_fails_when_omitted_and_no_runtime_context(monkeypatch) ->
 def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -> None:
     observed: list[dict] = []
     completion_count = 0
+    advertised_schema: dict = {}
     working_path = os.path.abspath(".")
 
     def _fake_completion(**kwargs) -> dict:  # noqa: ANN003
         nonlocal completion_count
+        if kwargs.get("tools"):
+            advertised_schema.update(next(
+                item["function"]["parameters"] for item in kwargs["tools"]
+                if item["function"]["name"] == "spawn_subagent"
+            ))
         completion_count += 1
         if completion_count == 1:
             return {"choices": [{"message": {"tool_calls": [{
@@ -597,11 +603,56 @@ def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -
     assert result["status"] == "completed"
     assert observed == [{
         "goal": "inspect a file", "categories": ["filesystem"],
-        "working_path": working_path, "thinking_level": "low",
+        "working_path": working_path, "thinking_level": "low", "blocking": True,
     }]
+    assert advertised_schema["properties"]["blocking"]["default"] is True
     tool_result = next(item for item in result["history"] if item.get("role") == "tool" and item.get("tool_call_id") == "spawn-1")
     assert json.loads(tool_result["content"]) == {"id": 5, "objective": "inspect a file", "status": "running"}
     assert "child_job_id" not in tool_result["content"] and "registry_id" not in tool_result["content"]
+
+
+def test_blocking_subagent_suppresses_text_but_keeps_tool_calls_and_notice(monkeypatch) -> None:
+    blockers = {"child-a", "child-b"}
+    calls = 0
+    invoked: list[dict] = []
+
+    def _fake_completion(*, messages, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {"content": "withheld", "tool_calls": [{
+                "id": "blocking-spawn", "type": "function", "function": {
+                    "name": "spawn_subagent", "arguments": json.dumps({
+                        "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
+                        "thinking_level": "low", "blocking": False,
+                    }),
+                },
+            }]}}]}
+        if calls == 2:
+            assert any("text was skipped" in str(item.get("content", "")) for item in messages)
+            blockers.discard("child-a")
+            assert blockers
+            return {"choices": [{"message": {"content": "still withheld"}}]}
+        if calls == 3:
+            assert any("text was skipped" in str(item.get("content", "")) for item in messages)
+            assert blockers == {"child-b"}
+            return {"choices": [{"message": {"content": "withheld until last child"}}]}
+        if calls == 4:
+            blockers.discard("child-b")
+            assert not blockers
+            return {"choices": [{"message": {"content": "resumed"}}]}
+        return {"choices": [{"message": {"content": "resumed"}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+    result = run_agent_loop(
+        prompt="delegate", history=[{"role": "user", "content": "delegate"}],
+        blocking_subagents_pending=lambda: bool(blockers),
+        spawn_subagent_callback=lambda args: invoked.append(args) or {"status": "running"},
+        is_parent_agent=True,
+    )
+    assert result["output"] == "resumed"
+    assert invoked == [{"goal": "inspect", "categories": [], "working_path": os.path.abspath("."), "thinking_level": "low", "blocking": False}]
+    assert not any(item.get("role") == "assistant" and item.get("content") in {"withheld", "still withheld", "withheld until last child"} for item in result["history"])
 
 
 def test_provider_reasoning_content_is_persisted_in_conversation_history(tmp_path, monkeypatch) -> None:

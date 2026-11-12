@@ -349,7 +349,9 @@ def append_subagent_summary(
     """Store one child result as internal parent context, guarded against duplicates."""
     with _DB_LOCK, db_connection(db_path) as conn:
         child = conn.execute(
-            "SELECT parent_job_id,status,error,output FROM jobs WHERE id=?", (child_job_id,)
+            "SELECT j.parent_job_id,j.status,j.error,j.output,j.prompt,"
+            "(SELECT agent_id FROM execution_registry WHERE conversation_id=? AND child_job_id=j.id) AS agent_id "
+            "FROM jobs j WHERE j.id=?", (parent_job_id, child_job_id)
         ).fetchone()
         parent = conn.execute(
             "SELECT status,history FROM jobs WHERE id=?", (parent_job_id,)
@@ -363,12 +365,31 @@ def append_subagent_summary(
             for item in history if isinstance(item, dict)
         ):
             return False
+        if child["agent_id"] is None:
+            # Older or manually-created child jobs may not have been linked to
+            # the execution registry yet. Allocate the same public integer ID
+            # used by spawn receipts so result messages never expose job UUIDs.
+            agent_id = _allocate_agent_registry_id(conn, parent_job_id)
+            registry_id = str(uuid.uuid4())
+            now = _utc_now_iso()
+            conn.execute(
+                "INSERT INTO execution_registry "
+                "(id,conversation_id,objective,resource_ids,status,dependencies,child_job_id,"
+                "created_at,updated_at,owner,attempt,agent_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (registry_id, parent_job_id, child["prompt"] or "Subagent task", "[]",
+                 child["status"] or "running", "[]", child_job_id, now, now,
+                 parent_job_id, 1, agent_id),
+            )
+        else:
+            agent_id = int(child["agent_id"])
         detail = summary or child["output"] or child["error"] or "No summary returned."
         history.append({
             "role": "assistant",
             "system_type": "subagent_result",
             "child_job_id": child_job_id,
-            "content": f"Subagent result ({child_job_id}):\n{detail}",
+            "id": agent_id,
+            "content": f"Subagent result (id: {agent_id}):\n{detail}",
         })
         # Live workers keep ownership of running parents; restart recovery
         # explicitly requeues stale parents after collecting child failures.

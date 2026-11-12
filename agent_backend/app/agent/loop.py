@@ -75,6 +75,7 @@ SPAWN_SUBAGENT_TOOL_SCHEMA: dict[str, Any] = {
         "categories": {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "description": "Handy Coder categories relevant to the task. The child retains access to all configured MCP tools."},
         "working_path": {"type": "string", "minLength": 1, "description": "Absolute working directory for the child."},
         "thinking_level": {"type": "string", "enum": ["none", "low", "medium", "high"]},
+        "blocking": {"type": "boolean", "default": True, "description": "Wait to provide a user-facing response until this child finishes. Defaults to true."},
     },
     "required": ["goal", "categories", "working_path", "thinking_level"],
     "additionalProperties": False,
@@ -942,6 +943,7 @@ def run_agent_loop(
     cancellation_checker: Callable[[], bool] | None = None,
     is_parent_agent: bool = False,
     spawn_subagent_callback: Callable[[dict[str, Any]], Any] | None = None,
+    blocking_subagents_pending: Callable[[], bool] | None = None,
     execution_registry_callback: Callable[[dict[str, Any]], Any] | None = None,
     execution_registry_conversation_id: str | None = None,
     handy_coder_categories: list[str] | None = None,
@@ -1026,7 +1028,7 @@ def run_agent_loop(
             "type": "function",
             "function": {
                 "name": SPAWN_SUBAGENT_TOOL_NAME,
-                "description": "Start a child agent with a goal, Handy Coder categories, absolute working directory, and thinking effort. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities." + category_note,
+                "description": "Start a child agent with a goal, Handy Coder categories, absolute working directory, thinking effort, and optional blocking behavior (defaults to true). While a blocking child runs, user-facing text is withheld but tool calls continue. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities." + category_note,
                 "parameters": coordinator_schema,
             },
         })
@@ -1238,8 +1240,11 @@ def run_agent_loop(
             if not isinstance(message, dict):
                 message: dict = {}
             provider_generated = bool(
-                message.get("content") or message.get("tool_calls")
+                message.get("content")
+                or message.get("tool_calls")
+                or message.get("reasoning_content") is not None
             )
+            blocking_pending = bool(blocking_subagents_pending and blocking_subagents_pending())
             assistant_metadata = (
                 {
                     "model": selected_entry["model"],
@@ -1249,15 +1254,27 @@ def run_agent_loop(
                 else {}
             )
             tool_calls = message.get("tool_calls") or []
+            skipped_text = blocking_pending and bool(
+                message.get("content") or message.get("reasoning_content")
+            )
+            if skipped_text:
+                messages.append({
+                    "role": "system",
+                    "content": "Your assistant text was skipped because a blocking subagent is still running. Continue using tools if useful; provide user-facing text after all blocking subagents finish.",
+                    "internal": True,
+                })
             if tool_calls:
                 assistant_message = dict(message)
                 assistant_message.setdefault("role", "assistant")
+                if blocking_pending:
+                    assistant_message.pop("content", None)
+                    assistant_message.pop("reasoning_content", None)
                 assistant_message.update(assistant_metadata)
                 messages.append(assistant_message)
                 reasoning = message.get("reasoning_content")
                 record_progress(
                     {"type": "reasoning", "content": reasoning}
-                    if isinstance(reasoning, str) and reasoning
+                    if not blocking_pending and isinstance(reasoning, str) and reasoning
                     else None
                 )
                 for call in tool_calls:
@@ -1351,6 +1368,7 @@ def run_agent_loop(
                             categories = args.get("categories")
                             working_path = args.get("working_path") or coordinator_working_path
                             effort = args.get("thinking_level")
+                            blocking = args.get("blocking", True)
                             if not isinstance(goal, str) or not goal.strip():
                                 raise ValueError("goal must be a non-empty string")
                             if not isinstance(categories, list) or not all(
@@ -1364,11 +1382,14 @@ def run_agent_loop(
                                 raise ValueError("working_path must be an absolute path")
                             if effort not in {"none", "low", "medium", "high"}:
                                 raise ValueError("thinking_level must be none, low, medium, or high")
+                            if not isinstance(blocking, bool):
+                                raise ValueError("blocking must be a boolean")
                             result = spawn_subagent_callback({
                                 "goal": goal.strip(),
                                 "categories": categories,
                                 "working_path": working_path,
                                 "thinking_level": effort,
+                                "blocking": blocking,
                             })
                             messages.append({
                                 "role": "tool",
@@ -1477,6 +1498,9 @@ def run_agent_loop(
                     )
                 continue
             content = message.get("content") if message else ""
+            if blocking_pending:
+                record_progress()
+                continue
             if not content:
                 content = _fallback_response(messages)
         except Exception as exc:
@@ -1500,7 +1524,7 @@ def run_agent_loop(
             "content": content,
             **assistant_metadata,
         }
-        if isinstance(reasoning, str) and reasoning:
+        if "reasoning_content" in message and reasoning is not None:
             final_message["reasoning_content"] = reasoning
         messages.append(final_message)
         record_progress(

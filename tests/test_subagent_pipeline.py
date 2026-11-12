@@ -87,7 +87,7 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
             ):
                 receipts.append(spawn_subagent_callback({
                     "goal": goal,
-                    "categories": ["file_management"],
+                    "categories": ["file_management"] if "fast" in goal else ["git_management"],
                     "working_path": str(tmp_path),
                     "thinking_level": "high",
                 }))
@@ -100,7 +100,7 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
             return {"status": "completed", "history": history, "output": "Validated fast child result."}
         assert fast_marker.is_file() and slow_marker.is_file()
         details = [json.loads(path.read_text(encoding="utf-8")) for path in (fast_marker, slow_marker)]
-        assert all(item["categories"] == ["file_management"] for item in details)
+        assert [item["categories"] for item in details] == [["file_management"], ["git_management"]]
         assert all(item["thinking_level"] == "high" for item in details)
         assert all(item["cwd"] == str(tmp_path) for item in details)
         assert all(item["pid"] != os.getpid() for item in details)

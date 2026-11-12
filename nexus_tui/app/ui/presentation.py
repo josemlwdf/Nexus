@@ -3,6 +3,7 @@
 from __future__ import annotations
 import asyncio
 import json
+from pathlib import Path
 from typing import Any, Iterable
 from rich import box
 from rich.markup import escape
@@ -37,7 +38,7 @@ class NexusPresentation(App):
     TITLE = "Nexus Agent Control"
     SUB_TITLE = ""
     ENABLE_COMMAND_PALETTE = True
-    CSS_PATH = "nexus.tcss"
+    CSS_PATH = str(Path(__file__).parent / "nexus.tcss")
 
     def get_system_commands(self, screen: Screen) -> Iterable[SystemCommand]:
         """Return system commands excluding theme switching."""
