@@ -93,11 +93,6 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
                 }))
             seen["receipts"] = receipts
             return {"status": "completed", "history": history, "output": "Children launched."}
-        if len(summaries) == 1:
-            assert fast_marker.is_file()
-            assert not slow_marker.exists()
-            seen["independent_resume"] = True
-            return {"status": "completed", "history": history, "output": "Validated fast child result."}
         assert fast_marker.is_file() and slow_marker.is_file()
         details = [json.loads(path.read_text(encoding="utf-8")) for path in (fast_marker, slow_marker)]
         assert [item["categories"] for item in details] == [["file_management"], ["git_management"]]
@@ -119,8 +114,7 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
     assert all(item["status"] == "completed" for item in stored["outstanding_jobs"])
     assert stored["output"] == "Validated both child results."
     assert seen["validated"] is True
-    assert seen["independent_resume"] is True
-    assert int(seen["calls"]) >= 3
+    assert int(seen["calls"]) == 2
     assert [receipt["id"] for receipt in seen["receipts"]] == [1, 2]
     assert all(set(receipt) == {"id", "objective", "status"} for receipt in seen["receipts"])
     assert all(isinstance(receipt["id"], int) and receipt["status"] == "running" for receipt in seen["receipts"])
@@ -193,7 +187,7 @@ def test_blocking_child_returns_parent_to_worker_without_persisting_notice(
                         "categories": ["file_management"],
                         "working_path": str(tmp_path),
                         "thinking_level": "low",
-                        "blocking": True,
+                        "wait_for_result": True,
                     }),
                 },
             }]}}]}
@@ -204,9 +198,7 @@ def test_blocking_child_returns_parent_to_worker_without_persisting_notice(
         assert not any(
             "text was skipped" in str(item.get("content", "")) for item in messages
         ), messages
-        if len(calls) == 2:
-            return {"choices": [{"message": {"content": "still premature"}}]}
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert marker.is_file()
         assert any(
             item.get("role") == "assistant"
@@ -222,13 +214,13 @@ def test_blocking_child_returns_parent_to_worker_without_persisting_notice(
     assert stored is not None and stored["status"] == "completed", (stored, len(calls))
     assert stored["output"] == "Validated child result."
     assert marker.is_file()
-    assert len(calls) == 3
+    assert len(calls) == 2
     assert not any(
         "text was skipped" in str(item.get("content", ""))
         for item in stored["history"]
     )
     assert not any(
         item.get("role") == "assistant"
-        and item.get("content") in {"premature", "still premature"}
+        and item.get("content") == "premature"
         for item in stored["history"]
     )

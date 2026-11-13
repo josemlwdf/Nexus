@@ -1,5 +1,7 @@
 """Role prompt loading and request-only injection tests."""
 
+from pathlib import Path
+
 import pytest
 
 import agent_backend.app.agent.loop as loop
@@ -15,6 +17,16 @@ def test_prompt_file_loads_both_labeled_sections(tmp_path):
     )
     prompts = load_agent_prompts(str(tmp_path / "config.json"))
     assert prompts == {"main_agent": "Coordinator prompt.", "subagent": "Child prompt."}
+
+
+def test_main_prompt_explains_subagent_wait_controls():
+    prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
+    main_prompt = prompts["main_agent"]
+    assert "wait_for_result` to `true`" in main_prompt
+    assert "defer_user_messages` to `false`" in main_prompt
+    assert "At least one must be true" in main_prompt
+    assert "wait mode takes precedence" in main_prompt
+    assert "send_message" not in main_prompt
 
 
 @pytest.mark.parametrize("role,prompt_text", [("main_agent", "Main identity."), ("subagent", "Child identity.")])

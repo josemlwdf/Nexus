@@ -11,9 +11,8 @@ from typing import Any
 
 _DB_LOCK = threading.Lock()
 _BLOCKING_SUBAGENT_NOTICE = (
-    "Your assistant text was skipped because a blocking subagent is still running. "
-    "Continue using tools if useful; provide user-facing text after all blocking "
-    "subagents finish."
+    "Your assistant reply was deferred while a subagent is still running. "
+    "Continue using tools if useful; reply after deferred subagents finish."
 )
 
 

@@ -115,7 +115,8 @@ class JobWorkerManager:
         self._probe_thread: threading.Thread | None = None
         self._cancel_events: dict[str, threading.Event] = {}
         self._subagents: dict[str, dict[str, tuple[Any, Any, Any]]] = {}
-        self._blocking_subagents: dict[str, set[str]] = {}
+        self._deferred_subagents: dict[str, set[str]] = {}
+        self._waiting_subagents: dict[str, set[str]] = {}
         self._subagents_lock = threading.Lock()
         self._subagent_spawn_lock = threading.Lock()
         self._conversation_mcp: dict[str, Any] = {}
@@ -528,8 +529,10 @@ class JobWorkerManager:
             rpc_thread.start()
             with self._subagents_lock:
                 self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver, rpc_thread)
-                if arguments.get("blocking", True):
-                    self._blocking_subagents.setdefault(job_id, set()).add(child["id"])
+                if arguments.get("defer_user_messages", False):
+                    self._deferred_subagents.setdefault(job_id, set()).add(child["id"])
+                if arguments.get("wait_for_result", True):
+                    self._waiting_subagents.setdefault(job_id, set()).add(child["id"])
             return {
                 "id": registry_agent_id(self.db_path, job_id, rid),
                 "objective": arguments["goal"],
@@ -553,11 +556,16 @@ class JobWorkerManager:
                         receiver.close()
                         with self._subagents_lock:
                             self._subagents.get(job_id, {}).pop(child_id, None)
-                            blocking_ids = self._blocking_subagents.get(job_id)
+                            blocking_ids = self._deferred_subagents.get(job_id)
                             if blocking_ids is not None:
                                 blocking_ids.discard(child_id)
                                 if not blocking_ids:
-                                    self._blocking_subagents.pop(job_id, None)
+                                    self._deferred_subagents.pop(job_id, None)
+                            waiting_ids = self._waiting_subagents.get(job_id)
+                            if waiting_ids is not None:
+                                waiting_ids.discard(child_id)
+                                if not waiting_ids:
+                                    self._waiting_subagents.pop(job_id, None)
                         if child and child.get("status") in {"queued", "running"}:
                             update_job(
                                 self.db_path,
@@ -632,7 +640,8 @@ class JobWorkerManager:
                 progress_publisher=lambda event: self.publish_progress(job_id, event),
                 is_parent_agent=job.get("parent_job_id") is None,
                 spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
-                blocking_subagents_pending=lambda: self._has_blocking_subagents(job_id),
+                defer_user_messages_pending=lambda: self._has_deferred_subagents(job_id),
+                wait_for_result_pending=lambda: self._has_waiting_subagents(job_id),
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
                 execution_registry_callback=lambda args: manage_execution_registry_for_agent(
                     self.db_path, job.get("parent_job_id") or job_id, args["action"], owner=job_id, **{k:v for k,v in args.items() if k not in {"action","conversation_id"}}
@@ -652,11 +661,21 @@ class JobWorkerManager:
                     history = refreshed["history"]
                 if not cancel_event.is_set():
                     continue
-            if job.get("parent_job_id") is None and self._has_subagents(job_id):
+            if job.get("parent_job_id") is None and self._has_waiting_subagents(job_id):
                 set_parent_coordination_status(self.db_path, job_id, "waiting_for_children")
-                if not collect_finished_subagents(wait_for_one=True):
+                while self._has_waiting_subagents(job_id) and not cancel_event.is_set():
+                    if not collect_finished_subagents(wait_for_one=True):
+                        break
+                if self._has_waiting_subagents(job_id):
                     continue
                 set_parent_coordination_status(self.db_path, job_id, "active")
+                refreshed = get_job(self.db_path, job_id)
+                if refreshed:
+                    history = refreshed["history"]
+                continue
+            if job.get("parent_job_id") is None and self._has_subagents(job_id):
+                set_parent_coordination_status(self.db_path, job_id, "waiting_for_children")
+                collect_finished_subagents(wait_for_one=True)
                 refreshed = get_job(self.db_path, job_id)
                 if refreshed:
                     history = refreshed["history"]
@@ -707,9 +726,13 @@ class JobWorkerManager:
         with self._subagents_lock:
             return bool(self._subagents.get(parent_job_id))
 
-    def _has_blocking_subagents(self, parent_job_id: str) -> bool:
+    def _has_deferred_subagents(self, parent_job_id: str) -> bool:
         with self._subagents_lock:
-            return bool(self._blocking_subagents.get(parent_job_id))
+            return bool(self._deferred_subagents.get(parent_job_id))
+
+    def _has_waiting_subagents(self, parent_job_id: str) -> bool:
+        with self._subagents_lock:
+            return bool(self._waiting_subagents.get(parent_job_id))
 
     @staticmethod
     def _serve_subagent_mcp(connection: Any, client: Any, db_path: str | None = None, conversation_id: str | None = None) -> None:
@@ -742,7 +765,8 @@ class JobWorkerManager:
         """Terminate active child processes belonging to one parent job."""
         with self._subagents_lock:
             children = list(self._subagents.pop(parent_job_id, {}).items())
-            self._blocking_subagents.pop(parent_job_id, None)
+            self._deferred_subagents.pop(parent_job_id, None)
+            self._waiting_subagents.pop(parent_job_id, None)
         for child_id, (process, receiver, rpc_thread) in children:
             if process.is_alive():
                 process.terminate()

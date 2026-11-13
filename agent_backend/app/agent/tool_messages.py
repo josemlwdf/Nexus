@@ -49,7 +49,6 @@ def _truncate(text: str, max_length: int = MAX_PARAM_LENGTH) -> str:
 PARAM_HIGHLIGHT_COLOR = palette_color("status")
 TOOL_HIGHLIGHT_COLOR = palette_color("accent")
 BRAND_COLOR = palette_color("status")
-MESSAGE_COLOR = palette_color("text-bright")
 
 
 def _highlight(text: str, truncate: bool = False, max_length: int = MAX_PARAM_LENGTH) -> str:
@@ -112,10 +111,6 @@ def format_tool_usage_system_message(
         mcp_server = mcp_server or "handy-coder"
     elif not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
         mcp_server = "handy-coder"
-    # send_message is itself the user-facing update. It should never produce
-    # a tool-usage line inside the TUI's system-message box.
-    if tool_name == "send_message":
-        return ""
     source = mcp_server or "nativetool"
 
     # Select the most useful identifying argument for the called operation.
@@ -134,11 +129,7 @@ def format_tool_usage_system_message(
         if isinstance(value, (dict, list, tuple)):
             value = json.dumps(value, ensure_ascii=False)
         parameter = _truncate(str(value))
-    parameter_markup = (
-        f"[{MESSAGE_COLOR}]{escape(parameter)}[/]"
-        if tool_name == "send_message" and main_key == "message"
-        else _highlight(parameter)
-    )
+    parameter_markup = _highlight(parameter)
     line = (
         f"[bold {BRAND_COLOR}]NEXUS[/] used "
         f"[bold {TOOL_HIGHLIGHT_COLOR}]{escape(source)}[/] / "

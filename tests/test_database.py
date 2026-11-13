@@ -39,9 +39,8 @@ def test_update_job_does_not_persist_internal_control_guidance(tmp_path) -> None
     init_db(db_path)
     job = create_job(db_path, prompt="keep this conversation")
     notice = (
-        "Your assistant text was skipped because a blocking subagent is still running. "
-        "Continue using tools if useful; provide user-facing text after all blocking "
-        "subagents finish."
+        "Your assistant reply was deferred while a subagent is still running. "
+        "Continue using tools if useful; reply after deferred subagents finish."
     )
     history = [
         {"role": "user", "content": "keep this message"},

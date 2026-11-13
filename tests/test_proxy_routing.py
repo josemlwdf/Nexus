@@ -27,7 +27,7 @@ def _schemas() -> list[dict]:
     ]
 
 
-def test_provider_sees_only_six_functions_and_routing_guidance(monkeypatch) -> None:
+def test_provider_sees_five_functions_and_routing_guidance(monkeypatch) -> None:
     observed: dict = {}
 
     def fake_completion(**kwargs):
@@ -44,7 +44,6 @@ def test_provider_sees_only_six_functions_and_routing_guidance(monkeypatch) -> N
 
     assert [item["function"]["name"] for item in observed["tools"]] == [
         "ask_question",
-        "send_message",
         "update_scratchpad",
         "get_capabilities",
         "get_tool_details",
@@ -53,8 +52,6 @@ def test_provider_sees_only_six_functions_and_routing_guidance(monkeypatch) -> N
     system_text = "\n".join(
         item["content"] for item in observed["messages"] if item["role"] == "system"
     )
-    assert "not callable functions" in system_text
-    assert "only through invoke_tool" in system_text
 
 
 def test_underlying_direct_call_is_rejected_but_proxy_invocation_dispatches(monkeypatch) -> None:

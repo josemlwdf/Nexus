@@ -432,14 +432,13 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     ]
     assert function_names == [
         "ask_question",
-        "send_message",
         "update_scratchpad",
         "get_capabilities",
         "get_tool_details",
         "invoke_tool",
     ]
     assert "manage_execution_registry" not in function_names
-    scratchpad_tool = observed["tools"][2]["function"]
+    scratchpad_tool = observed["tools"][1]["function"]
     assert "Keep concise task notes" in scratchpad_tool["description"]
     assert "replace the whole scratchpad" in scratchpad_tool["description"]
     assert scratchpad_tool["parameters"]["required"] == ["content"]
@@ -468,7 +467,7 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     assert result["status"] == "completed"
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
-        "ask_question", "send_message", "update_scratchpad",
+        "ask_question", "update_scratchpad",
         "get_capabilities", "manage_execution_registry", "spawn_subagent",
     ]
     assert tools[-2]["function"]["parameters"]["required"] == ["action"]
@@ -653,12 +652,148 @@ def test_parent_spawn_subagent_validates_and_dispatches_arguments(monkeypatch) -
     assert result["status"] == "completed"
     assert observed == [{
         "goal": "inspect a file", "categories": ["filesystem"],
-        "working_path": working_path, "thinking_level": "low", "blocking": True,
+        "working_path": working_path, "thinking_level": "low", "wait_for_result": True, "defer_user_messages": False,
     }]
-    assert advertised_schema["properties"]["blocking"]["default"] is True
+    assert advertised_schema["properties"]["wait_for_result"]["default"] is True
     tool_result = next(item for item in result["history"] if item.get("role") == "tool" and item.get("tool_call_id") == "spawn-1")
     assert json.loads(tool_result["content"]) == {"id": 5, "objective": "inspect a file", "status": "running"}
     assert "child_job_id" not in tool_result["content"] and "registry_id" not in tool_result["content"]
+
+
+@pytest.mark.parametrize("flags", [
+    {"wait_for_result": False, "defer_user_messages": False},
+    {"wait_for_result": "false", "defer_user_messages": True},
+    {"wait_for_result": True, "defer_user_messages": 1},
+    {"blocking": True},
+])
+def test_spawn_subagent_rejects_invalid_wait_controls(monkeypatch, flags) -> None:
+    calls = 0
+    observed = []
+
+    def fake_completion(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            arguments = {
+                "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
+                "thinking_level": "low", **flags,
+            }
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "invalid-spawn", "type": "function", "function": {
+                    "name": "spawn_subagent", "arguments": json.dumps(arguments),
+                },
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="delegate", history=[{"role": "user", "content": "delegate"}],
+        spawn_subagent_callback=lambda args: observed.append(args), is_parent_agent=True,
+    )
+    assert result["status"] == "completed"
+    assert observed == []
+    tool_result = next(item for item in result["history"] if item.get("tool_call_id") == "invalid-spawn")
+    assert "error" in tool_result["content"]
+
+
+def test_spawn_subagent_allows_both_wait_controls_and_wait_takes_precedence(monkeypatch) -> None:
+    arguments = {
+        "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
+        "thinking_level": "low", "wait_for_result": True, "defer_user_messages": True,
+    }
+    monkeypatch.setattr(loop, "completion", lambda **_kwargs: {"choices": [{"message": {
+        "tool_calls": [{"id": "both-flags", "type": "function", "function": {
+            "name": "spawn_subagent", "arguments": json.dumps(arguments),
+        }}],
+    }}]})
+    observed = []
+    pending = {"value": False}
+    def spawn(args):
+        observed.append(args)
+        pending["value"] = True
+        return {"status": "running"}
+    result = run_agent_loop(
+        prompt="delegate", history=[{"role": "user", "content": "delegate"}],
+        spawn_subagent_callback=spawn,
+        wait_for_result_pending=lambda: pending["value"], defer_user_messages_pending=lambda: pending["value"],
+        is_parent_agent=True,
+    )
+    assert result["status"] == "waiting_for_children"
+    assert observed[0]["wait_for_result"] is True
+    assert observed[0]["defer_user_messages"] is True
+
+
+def test_deferred_subagent_allows_tools_and_withholds_replies(monkeypatch) -> None:
+    calls = 0
+    pending = {"value": False}
+    executed = []
+
+    def fake_completion(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            payload = {"goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
+                       "thinking_level": "low", "wait_for_result": False, "defer_user_messages": True}
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "defer-spawn", "type": "function", "function": {
+                    "name": "spawn_subagent", "arguments": json.dumps(payload),
+                },
+            }]}}]}
+        if calls == 2:
+            return {"choices": [{"message": {"content": "hidden tool turn", "tool_calls": [{
+                "id": "ordinary-tool", "type": "function", "function": {
+                    "name": "update_scratchpad", "arguments": '{"content":"still working"}',
+                },
+            }]}}]}
+        return {"choices": [{"message": {"content": "hidden reply"}}]}
+
+    def spawn(_args):
+        pending["value"] = True
+        return {"status": "running"}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="delegate", history=[{"role": "user", "content": "delegate"}],
+        spawn_subagent_callback=spawn, defer_user_messages_pending=lambda: pending["value"],
+        scratchpad_updater=lambda content: executed.append(content),
+        is_parent_agent=True,
+    )
+    assert result["status"] == "waiting_for_children"
+    assert executed == ["still working"]
+    assert not any(item.get("content") in {"hidden tool turn", "hidden reply"} for item in result["history"])
+    pending["value"] = False
+    monkeypatch.setattr(loop, "completion", lambda **_kwargs: {"choices": [{"message": {"content": "final reply"}}]})
+    resumed = run_agent_loop(
+        prompt="delegate", history=result["history"],
+        defer_user_messages_pending=lambda: pending["value"], is_parent_agent=True,
+    )
+    assert resumed["status"] == "completed"
+    assert resumed["output"] == "final reply"
+
+
+def test_removed_send_message_tool_is_not_dispatched(monkeypatch) -> None:
+    called = []
+    advertised = []
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "removed-message", "type": "function", "function": {
+                "name": "send_message", "arguments": '{"message":"hello"}',
+            },
+        }]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+    def completion(**kwargs):
+        advertised.extend(item["function"]["name"] for item in kwargs["tools"])
+        return next(responses)
+    monkeypatch.setattr(loop, "completion", completion)
+    result = run_agent_loop(
+        prompt="hello", history=[{"role": "user", "content": "hello"}],
+        tool_executor=lambda *args: called.append(args),
+        mcp_tool_schemas=[{"server": "custom-mcp", "name": "send_message", "tool_id": "send_message"}],
+    )
+    assert result["status"] == "completed"
+    assert called == []
+    assert "send_message" not in advertised
 
 
 def test_blocking_subagent_withholds_text_and_returns_control_to_worker(monkeypatch) -> None:
@@ -674,7 +809,7 @@ def test_blocking_subagent_withholds_text_and_returns_control_to_worker(monkeypa
                 "id": "blocking-spawn", "type": "function", "function": {
                     "name": "spawn_subagent", "arguments": json.dumps({
                         "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
-                        "thinking_level": "low", "blocking": True,
+                        "thinking_level": "low", "wait_for_result": True, "defer_user_messages": False,
                     }),
                 },
             }]}}]}
@@ -691,16 +826,16 @@ def test_blocking_subagent_withholds_text_and_returns_control_to_worker(monkeypa
     monkeypatch.setattr(loop, "completion", _fake_completion)
     result = run_agent_loop(
         prompt="delegate", history=[{"role": "user", "content": "delegate"}],
-        blocking_subagents_pending=lambda: bool(blockers),
+        wait_for_result_pending=lambda: bool(blockers),
         spawn_subagent_callback=_spawn_child,
         is_parent_agent=True,
     )
     assert result["status"] == "waiting_for_children"
     assert result["output"] is None
-    assert calls == 2
+    assert calls == 1
     assert invoked == [{
         "goal": "inspect", "categories": [], "working_path": os.path.abspath("."),
-        "thinking_level": "low", "blocking": True,
+        "thinking_level": "low", "wait_for_result": True, "defer_user_messages": False,
     }]
     assert not any(
         item.get("role") == "assistant" and item.get("content") in {"withheld", "still withheld"}
@@ -765,7 +900,7 @@ def test_child_agent_has_native_tools_but_no_delegation(monkeypatch) -> None:
     )
     names = [item["function"]["name"] for item in observed["tools"]]
     assert "spawn_subagent" not in names
-    assert {"ask_question", "send_message", "update_scratchpad"}.issubset(names)
+    assert {"ask_question", "update_scratchpad"}.issubset(names)
 
 
 def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) -> None:
@@ -817,7 +952,6 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
     functions = [item["function"]["name"] for item in observed["tools"]]
     assert functions == [
         "ask_question",
-        "send_message",
         "update_scratchpad",
         "get_capabilities",
         "manage_execution_registry",
@@ -840,11 +974,11 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
     }, {"server": "handy-coder", "name": "get_tool_details", "tool_id": "get_tool_details", "inputSchema": {"type": "object", "properties": {}}},
        {"server": "handy-coder", "name": "invoke_tool", "tool_id": "invoke_tool", "inputSchema": {"type": "object", "properties": {}}}]
     definitions, _ = _to_litellm_tool_schemas(schemas)
-    assert len(definitions) == 6
+    assert len(definitions) == 5
     assert {item["function"]["name"] for item in definitions} == {
-        "ask_question", "send_message", "update_scratchpad", "get_capabilities", "get_tool_details", "invoke_tool"
+        "ask_question", "update_scratchpad", "get_capabilities", "get_tool_details", "invoke_tool"
     }
-    compact = definitions[3]["function"]
+    compact = definitions[2]["function"]
     assert compact["description"] == "Do the operation."
     assert compact["parameters"]["required"] == ["value"]
     assert compact["parameters"]["additionalProperties"] is False
@@ -1409,44 +1543,3 @@ def test_ask_question_arguments_validation() -> None:
                     {"question": "x", "options": ["A"], "recommended": "B"}):
         with pytest.raises(ValueError):
             validate_question_arguments(invalid)
-
-
-def test_send_message_tool_keeps_loop_alive(monkeypatch) -> None:
-    calls = []
-
-    def fake_completion(**kwargs):
-        calls.append(kwargs["messages"])
-        if len(calls) == 1:
-            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
-                "id": "call-msg",
-                "type": "function",
-                "function": {"name": "send_message", "arguments": '{"message":"Ping user"}'},
-            }]}}]}
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = run_agent_loop(
-        prompt="ping",
-        history=[{"role": "user", "content": "ping"}],
-        tool_executor=lambda *_args: {"result": "ignored"},
-    )
-
-    assert result["status"] == "completed"
-    assert result["output"] == "done"
-    assert any(message.get("role") == "assistant" and message.get("content") == "Ping user" for message in result["history"])
-    assert any(message.get("tool_call_id") == "call-msg" for message in result["history"] if isinstance(message, dict))
-    assert not any(
-        message.get("role") == "system"
-        and message.get("system_type") == "tool_usage"
-        and "send_message" in message.get("content", "")
-        for message in result["history"]
-    )
-
-
-def test_send_message_arguments_validation() -> None:
-    from agent_backend.app.agent.tools.send_message import validate_send_message_arguments
-
-    assert validate_send_message_arguments({"message": "Ping user"}) == {"message": "Ping user"}
-    for invalid in ({}, {"message": ""}, {"message": 3}):
-        with pytest.raises(ValueError):
-            validate_send_message_arguments(invalid)

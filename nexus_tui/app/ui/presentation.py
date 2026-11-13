@@ -386,11 +386,6 @@ class NexusPresentation(App):
                 call = tool_calls.get(call_id, {})
                 function = call.get("function") or {}
                 function_name = str(event.get("name") or function.get("name") or "tool")
-                if function_name == "send_message":
-                    # The assistant message emitted by send_message is shown
-                    # in the transcript; don't turn its tool result into a
-                    # SYSTEM success card.
-                    continue
                 raw_arguments = function.get("arguments") or {}
                 try:
                     arguments = event.get("arguments") if event else (

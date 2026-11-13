@@ -29,11 +29,6 @@ from .tools.scratchpad import (
     SCRATCHPAD_TOOL_SCHEMA,
     validate_scratchpad_arguments,
 )
-from .tools.send_message import (
-    SEND_MESSAGE_TOOL_NAME,
-    SEND_MESSAGE_TOOL_SCHEMA,
-    validate_send_message_arguments,
-)
 
 SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
 EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
@@ -70,7 +65,6 @@ NATIVE_TOOL_NAMES = tuple(
     sorted(
         (
             QUESTION_TOOL_NAME,
-            SEND_MESSAGE_TOOL_NAME,
             SCRATCHPAD_TOOL_NAME,
             SPAWN_SUBAGENT_TOOL_NAME,
             EXECUTION_REGISTRY_TOOL_NAME,
@@ -87,7 +81,8 @@ SPAWN_SUBAGENT_TOOL_SCHEMA: dict[str, Any] = {
         "categories": {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "description": "Handy Coder categories relevant to the task. The child retains access to all configured MCP tools."},
         "working_path": {"type": "string", "minLength": 1, "description": "Absolute working directory for the child."},
         "thinking_level": {"type": "string", "enum": ["none", "low", "medium", "high"]},
-        "blocking": {"type": "boolean", "default": True, "description": "Wait to provide a user-facing response until this child finishes. Defaults to true."},
+        "wait_for_result": {"type": "boolean", "default": True, "description": "Pause the parent loop until this child reports. Defaults to true."},
+        "defer_user_messages": {"type": "boolean", "default": False, "description": "Keep working while withholding assistant replies until this child reports. At least one of wait_for_result and defer_user_messages must be true."},
     },
     "required": ["goal", "categories", "working_path", "thinking_level"],
     "additionalProperties": False,
@@ -96,11 +91,6 @@ def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
     """Return native tool definitions in stable alphabetical order."""
     entries: list = [
         (QUESTION_TOOL_NAME, "Ask user. Wait for answer.", QUESTION_TOOL_SCHEMA),
-        (
-            SEND_MESSAGE_TOOL_NAME,
-            "Send user note. Keep loop moving.",
-            SEND_MESSAGE_TOOL_SCHEMA,
-        ),
         (SCRATCHPAD_TOOL_NAME, SCRATCHPAD_TOOL_DESCRIPTION, SCRATCHPAD_TOOL_SCHEMA),
     ]
     return sorted(entries, key=lambda entry: entry[0].casefold())
@@ -424,6 +414,8 @@ def _to_litellm_tool_schemas(
         server_name = item.get("server")
         if not isinstance(raw_name, str) or not raw_name or not isinstance(server_name, str):
             continue
+        if raw_name.casefold() == "send_message":
+            continue
         # Handy Coder's underlying operations are descriptive capabilities,
         # not provider-callable tools. Expose only its proxy entry points;
         # operations must be reached through invoke_tool.
@@ -614,10 +606,6 @@ def _append_tool_usage_event(
     """Persist one client-only outcome event, grouped by adjacent tool turn."""
     call_id = str(call.get("id") or "")
     name, arguments, _proxy = _extract_tool_call_info(call)
-    if name == SEND_MESSAGE_TOOL_NAME:
-        # The corresponding assistant content is the user-facing update. Do
-        # not persist this call as a system tool-usage event.
-        return
     event = {
         "tool_call_id": call_id,
         "name": name or "tool",
@@ -658,7 +646,7 @@ def _append_tool_usage_event(
 
 def _tool_usage_notice(name: str, arguments: dict[str, Any]) -> str:
     """Build a short user-facing notice for a tool call."""
-    if name in {"update_scratchpad", QUESTION_TOOL_NAME, SEND_MESSAGE_TOOL_NAME}:
+    if name in {"update_scratchpad", QUESTION_TOOL_NAME}:
         return ""
     if name == "read_files":
         paths = arguments.get("paths", arguments.get("path", ""))
@@ -956,7 +944,8 @@ def run_agent_loop(
     cancellation_checker: Callable[[], bool] | None = None,
     is_parent_agent: bool = False,
     spawn_subagent_callback: Callable[[dict[str, Any]], Any] | None = None,
-    blocking_subagents_pending: Callable[[], bool] | None = None,
+    defer_user_messages_pending: Callable[[], bool] | None = None,
+    wait_for_result_pending: Callable[[], bool] | None = None,
     execution_registry_callback: Callable[[dict[str, Any]], Any] | None = None,
     execution_registry_conversation_id: str | None = None,
     handy_coder_categories: list[str] | None = None,
@@ -1046,7 +1035,7 @@ def run_agent_loop(
             "type": "function",
             "function": {
                 "name": SPAWN_SUBAGENT_TOOL_NAME,
-                "description": "Start a child agent with a goal, Handy Coder categories, absolute working directory, thinking effort, and optional blocking behavior (defaults to true). While a blocking child runs, user-facing text is withheld but tool calls continue. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities." + category_note,
+                "description": "Start a child agent. wait_for_result=true pauses the parent until its report is available; defer_user_messages=true lets tools continue while withholding assistant replies. At least one must be true. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities." + category_note,
                 "parameters": coordinator_schema,
             },
         })
@@ -1087,6 +1076,9 @@ def run_agent_loop(
                     "output": "Stopped by user.",
                     "error": None,
                 }
+            if is_parent_agent and wait_for_result_pending and wait_for_result_pending():
+                record_progress()
+                return {"status": "waiting_for_children", "history": messages, "output": None, "error": None}
             if completion is None:
                 raise RuntimeError("litellm_unavailable")
 
@@ -1268,7 +1260,7 @@ def run_agent_loop(
                 or message.get("tool_calls")
                 or message.get("reasoning_content") is not None
             )
-            blocking_pending = bool(blocking_subagents_pending and blocking_subagents_pending())
+            deferred_pending = bool(defer_user_messages_pending and defer_user_messages_pending())
             assistant_metadata = (
                 {
                     "model": selected_entry["model"],
@@ -1278,7 +1270,7 @@ def run_agent_loop(
                 else {}
             )
             tool_calls = message.get("tool_calls") or []
-            blocking_spawn_requested = False
+            deferred_spawn_requested = False
             if is_parent_agent:
                 for call in tool_calls:
                     function = call.get("function", {})
@@ -1290,10 +1282,13 @@ def run_agent_loop(
                         spawn_args = json.loads(function.get("arguments") or "{}")
                     except (TypeError, ValueError):
                         continue
-                    if isinstance(spawn_args, dict) and spawn_args.get("blocking", True) is not False:
-                        blocking_spawn_requested = True
+                    if isinstance(spawn_args, dict) and (
+                        spawn_args.get("wait_for_result", True)
+                        or spawn_args.get("defer_user_messages", False)
+                    ):
+                        deferred_spawn_requested = True
                         break
-            suppress_assistant_text = blocking_pending or blocking_spawn_requested
+            suppress_assistant_text = deferred_pending or deferred_spawn_requested
             if tool_calls:
                 assistant_message = dict(message)
                 assistant_message.setdefault("role", "assistant")
@@ -1333,35 +1328,6 @@ def run_agent_loop(
                                 "pending_question": question,
                                 "pending_tool_call_id": call.get("id"),
                             }
-                        if raw_name == SEND_MESSAGE_TOOL_NAME:
-                            note = validate_send_message_arguments(args)
-                            result: dict = {
-                                "status": "sent",
-                                "message": note["message"],
-                            }
-                            messages.append(
-                                {
-                                    "role": "assistant",
-                                    "content": note["message"],
-                                    **assistant_metadata,
-                                }
-                            )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.get("id"),
-                                    "content": _message_content_to_text(result),
-                                }
-                            )
-                            _append_tool_usage_event(messages, call, result)
-                            record_progress(
-                                {
-                                    "type": "tool_outcome",
-                                    "name": raw_name or "tool",
-                                    "failed": False,
-                                }
-                            )
-                            continue
                         if raw_name == SCRATCHPAD_TOOL_NAME:
                             updated_scratchpad = validate_scratchpad_arguments(args)[
                                 "content"
@@ -1393,13 +1359,16 @@ def run_agent_loop(
                             )
                             continue
                         if raw_name == SPAWN_SUBAGENT_TOOL_NAME and is_parent_agent:
+                            if "blocking" in args:
+                                raise ValueError("blocking is no longer supported; use wait_for_result and defer_user_messages")
                             if spawn_subagent_callback is None:
                                 raise ValueError("subagent execution is unavailable")
                             goal = args.get("goal")
                             categories = args.get("categories")
                             working_path = args.get("working_path") or coordinator_working_path
                             effort = args.get("thinking_level")
-                            blocking = args.get("blocking", True)
+                            wait_for_result = args.get("wait_for_result", True)
+                            defer_user_messages = args.get("defer_user_messages", False)
                             if not isinstance(goal, str) or not goal.strip():
                                 raise ValueError("goal must be a non-empty string")
                             if not isinstance(categories, list) or not all(
@@ -1413,14 +1382,17 @@ def run_agent_loop(
                                 raise ValueError("working_path must be an absolute path")
                             if effort not in {"none", "low", "medium", "high"}:
                                 raise ValueError("thinking_level must be none, low, medium, or high")
-                            if not isinstance(blocking, bool):
-                                raise ValueError("blocking must be a boolean")
+                            if not isinstance(wait_for_result, bool) or not isinstance(defer_user_messages, bool):
+                                raise ValueError("wait_for_result and defer_user_messages must be booleans")
+                            if not wait_for_result and not defer_user_messages:
+                                raise ValueError("at least one of wait_for_result and defer_user_messages must be true")
                             result = spawn_subagent_callback({
                                 "goal": goal.strip(),
                                 "categories": categories,
                                 "working_path": working_path,
                                 "thinking_level": effort,
-                                "blocking": blocking,
+                                "wait_for_result": wait_for_result,
+                                "defer_user_messages": defer_user_messages,
                             })
                             messages.append({
                                 "role": "tool",
@@ -1463,7 +1435,12 @@ def run_agent_loop(
                                 "failed":_is_tool_result_failure({"content": tool_result}),
                             })
                             continue
-                        if (
+                        if raw_name == "send_message":
+                            result: dict = {
+                                "error": "send_message is unavailable; use assistant replies for user messages.",
+                                "error_code": "tool_removed",
+                            }
+                        elif (
                             is_parent_agent
                             and _is_subagent_only_proxy_tool(raw_name)
                         ):
@@ -1541,12 +1518,18 @@ def run_agent_loop(
                             "failed": failed,
                         }
                     )
-                blocking_pending = bool(
-                    blocking_subagents_pending and blocking_subagents_pending()
+                if wait_for_result_pending and wait_for_result_pending():
+                    record_progress()
+                    return {"status": "waiting_for_children", "history": messages, "output": None, "error": None}
+                deferred_pending = bool(
+                    defer_user_messages_pending and defer_user_messages_pending()
                 )
                 continue
             content = message.get("content") if message else ""
-            if blocking_pending:
+            if wait_for_result_pending and wait_for_result_pending():
+                record_progress()
+                return {"status": "waiting_for_children", "history": messages, "output": None, "error": None}
+            if deferred_pending:
                 record_progress()
                 return {
                     "status": "waiting_for_children",
