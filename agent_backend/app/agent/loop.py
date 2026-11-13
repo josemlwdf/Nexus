@@ -31,6 +31,13 @@ from .tools.scratchpad import (
 )
 
 SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
+THINKING_LEVEL_TOOL_NAME = "set_thinking_level"
+THINKING_LEVEL_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"level": {"type": "string", "enum": ["default", "none", "low", "medium", "high"]}},
+    "required": ["level"],
+    "additionalProperties": False,
+}
 EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
 EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -951,8 +958,17 @@ def run_agent_loop(
     handy_coder_categories: list[str] | None = None,
     handy_coder_capability_map: dict[str, list[str]] | None = None,
     coordinator_working_path: str | None = None,
+    mode: str | None = None,
+    plan_path: str | None = None,
+    mode_change_callback: Callable[[str], Any] | None = None,
+    allow_subagents: bool = False,
+    mode_provider: Callable[[], str] | None = None,
+    thinking_level_updater: Callable[[str | None], Any] | None = None,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
+    # Legacy direct callers that identify a root coordinator retain that role;
+    # persisted jobs pass their explicit mode from the worker.
+    mode = mode or ("multiagent" if is_parent_agent else "agent")
     messages: list[dict[str, Any]] = history[:] if history else []
     active_scratchpad = scratchpad
     active_context = task_context or {
@@ -970,25 +986,38 @@ def run_agent_loop(
     first_main_request_pending = (
         is_parent_agent
         if first_main_request_pending is None
-        else bool(first_main_request_pending and is_parent_agent)
+        else bool(first_main_request_pending and (is_parent_agent or mode in {"agent", "plan"}))
     )
     if mcp_tool_schemas:
         provider_schemas = [
             item for item in mcp_tool_schemas
             if not (
-                is_parent_agent
+                is_parent_agent and mode == "multiagent"
                 and str(item.get("server", "")).casefold() == "handy-coder"
                 and item.get("name") in {"invoke_tool", "get_tool_details"}
             )
         ]
+        if mode == "plan":
+            provider_schemas = [
+                item for item in provider_schemas
+                if str(item.get("server", "")).casefold() == "handy-coder"
+                and item.get("name") in HANDY_CODER_PROXY_NAMES
+            ]
         litellm_tools, tool_lookup = _to_litellm_tool_schemas(provider_schemas)
+        if mode in {"agent", "multiagent"}:
+            litellm_tools = [
+                item for item in litellm_tools
+                if item.get("function", {}).get("name") != QUESTION_TOOL_NAME
+            ]
+            tool_lookup.pop(QUESTION_TOOL_NAME, None)
     else:
         ordered_mcp_tools = sorted(
             {
                 name for name in (mcp_tools or [])
                 if name in HANDY_CODER_PROXY_NAMES
+                and mode != "plan"
                 and (
-                    not is_parent_agent
+                    not (is_parent_agent and mode == "multiagent")
                     or name not in {"invoke_tool", "get_tool_details"}
                 )
             },
@@ -1009,13 +1038,44 @@ def run_agent_loop(
                 },
             }
             for name, description, schema in _builtin_tool_entries()
+            if not (mode in {"agent", "multiagent"} and name == QUESTION_TOOL_NAME)
         ]
         litellm_tools = builtin_tools + litellm_tools
         for builtin_tool in builtin_tools:
             tool_lookup[builtin_tool["function"]["name"]] = builtin_tool["function"][
                 "name"
             ]
-    if is_parent_agent:
+    if mode == "plan":
+        search_tool = {"type": "function", "function": {
+            "name": "search_repository",
+            "description": "Search readable source and documentation files under the conversation working directory. This tool is read-only.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "path": {"type": "string"}}, "required": ["query"], "additionalProperties": False},
+        }}
+        litellm_tools.append(search_tool)
+        tool_lookup["search_repository"] = "search_repository"
+        plan_tool = {"type": "function", "function": {
+            "name": "generate_plan",
+            "description": "Write or replace plan.md in the conversation working directory.",
+            "parameters": {"type": "object", "properties": {"plan": {"type": "string"}}, "required": ["plan"], "additionalProperties": False},
+        }}
+        litellm_tools.append(plan_tool)
+        tool_lookup["generate_plan"] = "generate_plan"
+    mode_tool = {"type": "function", "function": {
+        "name": "change_mode",
+        "description": "Switch this conversation to agent or multiagent. In Plan mode, call only after the user explicitly approves implementation.",
+        "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["agent", "multiagent"]}}, "required": ["mode"], "additionalProperties": False},
+    }}
+    if mode_change_callback is not None:
+        litellm_tools.append(mode_tool)
+        tool_lookup["change_mode"] = "change_mode"
+    if thinking_level_updater is not None and mode in {"agent", "plan"}:
+        litellm_tools.append({"type": "function", "function": {
+            "name": THINKING_LEVEL_TOOL_NAME,
+            "description": "Set reasoning effort for subsequent main-agent model requests. Use default to reset to the provider default.",
+            "parameters": deepcopy(THINKING_LEVEL_TOOL_SCHEMA),
+        }})
+        tool_lookup[THINKING_LEVEL_TOOL_NAME] = THINKING_LEVEL_TOOL_NAME
+    if is_parent_agent and mode == "multiagent":
         litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage tasks. Omit the task number when your current task is clear. For get or update, you may select by exact task objective; if selection is ambiguous, use one candidate's short integer ID. Verification is an object keyed by check name, with each value containing passed (boolean) and evidence (string). Registry errors mean the update was not applied; inspect the returned error details before retrying. Conversation and child IDs are managed automatically.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
         tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
         # Coordinators retain their assembled tools and may delegate bounded tasks.
@@ -1040,6 +1100,22 @@ def run_agent_loop(
             },
         })
         tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
+    elif allow_subagents and mode == "agent":
+        coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
+        if coordinator_working_path:
+            coordinator_schema["properties"]["working_path"]["default"] = coordinator_working_path
+        litellm_tools.append({"type": "function", "function": {
+            "name": SPAWN_SUBAGENT_TOOL_NAME,
+            "description": "Delegate a bounded task to a subagent. Use when delegation improves execution; direct work remains available.",
+            "parameters": coordinator_schema,
+        }})
+        tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
+    if mode in {"agent", "plan"}:
+        litellm_tools = [
+            item for item in litellm_tools
+            if item.get("function", {}).get("name") != EXECUTION_REGISTRY_TOOL_NAME
+        ]
+        tool_lookup.pop(EXECUTION_REGISTRY_TOOL_NAME, None)
     if not messages:
         messages: list = [{"role": "user", "content": prompt}]
     def record_progress(event: dict[str, Any] | None = None) -> None:
@@ -1088,6 +1164,11 @@ def run_agent_loop(
             providers = llm_providers or [{"provider": provider, "model": model}]
             from .context import compact_if_needed
 
+            if mode_provider is not None:
+                current_mode = mode_provider()
+                if current_mode != mode:
+                    return {"status": "mode_changed", "mode": current_mode, "history": messages, "output": None, "error": None}
+
             active_context, active_checkpoint = compact_if_needed(
                 model_entry=providers[0],
                 providers=providers,
@@ -1096,7 +1177,7 @@ def run_agent_loop(
                 history=messages,
                 scratchpad=active_scratchpad,
                 budget=context_budget_tokens,
-                thinking_level=thinking_level,
+                thinking_level=("high" if first_main_request_pending else thinking_level),
                 agent_prompt=agent_prompt,
                 recorder=(lambda payload: model_request_recorder({"request_type": "context_compaction", **payload})) if model_request_recorder else None,
             )
@@ -1107,6 +1188,10 @@ def run_agent_loop(
             selected_index: int | None = None
             for index, entry in enumerate(providers):
                 try:
+                    if mode_provider is not None:
+                        current_mode = mode_provider()
+                        if current_mode != mode:
+                            return {"status": "mode_changed", "mode": current_mode, "history": messages, "output": None, "error": None}
                     litellm_model = _resolve_litellm_model(
                         model=entry["model"], provider=entry["provider"]
                     )
@@ -1156,6 +1241,10 @@ def run_agent_loop(
                     completion_kwargs["messages"] = request_messages
                     if first_main_request_pending:
                         completion_kwargs["reasoning_effort"] = "high"
+                    elif thinking_level == "none":
+                        completion_kwargs["think"] = False
+                    elif thinking_level in {"low", "medium", "high"}:
+                        completion_kwargs["reasoning_effort"] = thinking_level
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -1271,7 +1360,7 @@ def run_agent_loop(
             )
             tool_calls = message.get("tool_calls") or []
             deferred_spawn_requested = False
-            if is_parent_agent:
+            if mode != "plan" and (is_parent_agent or allow_subagents):
                 for call in tool_calls:
                     function = call.get("function", {})
                     function_name = function.get("name")
@@ -1318,6 +1407,20 @@ def run_agent_loop(
                         args = json.loads(function.get("arguments") or "{}")
                         if not isinstance(args, dict):
                             raise ValueError("tool arguments must be an object")
+                        if raw_name == THINKING_LEVEL_TOOL_NAME:
+                            if mode not in {"agent", "plan"} or thinking_level_updater is None:
+                                raise ValueError("set_thinking_level is available only to root Agent and Plan conversations")
+                            level = args.get("level")
+                            if level not in {"default", "none", "low", "medium", "high"}:
+                                raise ValueError("level must be default, none, low, medium, or high")
+                            selected_level = None if level == "default" else level
+                            thinking_level_updater(selected_level)
+                            thinking_level = selected_level
+                            result = {"thinking_level": level, "applies_to": "subsequent model requests"}
+                            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": _message_content_to_text(result)})
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
+                            continue
                         if raw_name == QUESTION_TOOL_NAME:
                             question = validate_question_arguments(args)
                             return {
@@ -1358,7 +1461,111 @@ def run_agent_loop(
                                 }
                             )
                             continue
-                        if raw_name == SPAWN_SUBAGENT_TOOL_NAME and is_parent_agent:
+                        if raw_name == "generate_plan":
+                            if mode != "plan" or not plan_path:
+                                raise ValueError("generate_plan is available only in Plan mode")
+                            plan_text = args.get("plan")
+                            if not isinstance(plan_text, str) or not plan_text.strip():
+                                raise ValueError("plan must be a non-empty string")
+                            from pathlib import Path
+                            import os
+                            import tempfile
+                            plan_file = Path(plan_path)
+                            plan_root = plan_file.parent.resolve()
+                            if not plan_file.is_absolute() or plan_file.name != "plan.md":
+                                raise ValueError("plan path must be plan.md in the conversation working directory")
+                            temporary_fd, temporary_name = tempfile.mkstemp(prefix=".plan.md.", dir=plan_root)
+                            try:
+                                with os.fdopen(temporary_fd, "w", encoding="utf-8") as plan_output:
+                                    plan_output.write(plan_text.rstrip() + "\n")
+                                # Replacing the directory entry also replaces a
+                                # pre-existing symlink instead of following it.
+                                os.replace(temporary_name, plan_file)
+                            except BaseException:
+                                try:
+                                    os.unlink(temporary_name)
+                                except FileNotFoundError:
+                                    pass
+                                raise
+                            result = {"status": "written", "path": plan_path}
+                            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": _message_content_to_text(result)})
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
+                            continue
+                        if raw_name == "search_repository":
+                            if mode != "plan" or not plan_path:
+                                raise ValueError("search_repository is available only in Plan mode")
+                            query = args.get("query")
+                            if not isinstance(query, str) or not query.strip():
+                                raise ValueError("query must be a non-empty string")
+                            from pathlib import Path
+                            root = Path(plan_path).resolve().parent
+                            target = (root / str(args.get("path", "."))).resolve()
+                            if target != root and root not in target.parents:
+                                raise ValueError("search path must remain inside the conversation working directory")
+                            if target.is_file():
+                                candidates = [target]
+                            elif target.is_dir():
+                                ignored = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+                                candidates = [item for item in target.rglob("*") if item.is_file() and (item.resolve() == root or root in item.resolve().parents) and not ignored.intersection(item.relative_to(root).parts) and item.suffix.lower() in {".py", ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".ts", ".tsx", ".js", ".go", ".rs", ".html", ".css"}]
+                            else:
+                                raise ValueError("search path does not exist")
+                            matches = []
+                            needle = query.casefold()
+                            for candidate in candidates[:3000]:
+                                try:
+                                    for line_number, line in enumerate(candidate.read_text(encoding="utf-8").splitlines(), 1):
+                                        if needle in line.casefold():
+                                            matches.append({"path": str(candidate.relative_to(root)), "line": line_number, "text": line[:500]})
+                                            if len(matches) >= 100:
+                                                break
+                                except (OSError, UnicodeError):
+                                    continue
+                                if len(matches) >= 100:
+                                    break
+                            result = {"matches": matches, "truncated": len(matches) >= 100}
+                            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": _message_content_to_text(result)})
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
+                            continue
+                        if raw_name == "change_mode":
+                            target_mode = args.get("mode")
+                            if target_mode not in {"agent", "multiagent"} or mode_change_callback is None:
+                                raise ValueError("mode change is unavailable or invalid")
+                            if mode == "plan":
+                                latest_question: tuple[str, str] | None = None
+                                for message_index in range(len(messages) - 1, -1, -1):
+                                    item = messages[message_index]
+                                    if not isinstance(item, dict) or item.get("role") != "assistant":
+                                        continue
+                                    for question_call in item.get("tool_calls", []):
+                                        question_name, question_args, _ = _extract_tool_call_info(question_call)
+                                        if question_name != QUESTION_TOOL_NAME:
+                                            continue
+                                        question_text = question_args.get("question", "")
+                                        question_text = question_text if isinstance(question_text, str) else ""
+                                        question_response = next((
+                                            str(later.get("content", "")).strip().casefold()
+                                            for later in messages[message_index + 1:]
+                                            if isinstance(later, dict) and later.get("role") == "tool"
+                                            and str(later.get("tool_call_id") or "") == str(question_call.get("id") or "")
+                                        ), "")
+                                        latest_question = (question_text.casefold(), question_response)
+                                        break
+                                    if latest_question is not None:
+                                        break
+                                question_text, approval_response = latest_question or ("", "")
+                                approval_question = any(word in question_text for word in ("approv", "implement", "proceed", "continue"))
+                                approval = approval_response in {"yes", "yes, proceed", "approved", "approve", "i approve", "proceed", "implement it", "yes, implement it", "go ahead"}
+                                if not approval_question or not approval:
+                                    raise ValueError("Plan mode requires explicit user approval through the question flow before implementation")
+                            mode_change_callback(target_mode)
+                            result = {"status": "mode_changed", "mode": target_mode}
+                            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": _message_content_to_text(result)})
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
+                            return {"status": "mode_changed", "mode": target_mode, "history": messages, "output": None, "error": None}
+                        if raw_name == SPAWN_SUBAGENT_TOOL_NAME and mode != "plan" and (is_parent_agent or allow_subagents):
                             if "blocking" in args:
                                 raise ValueError("blocking is no longer supported; use wait_for_result and defer_user_messages")
                             if spawn_subagent_callback is None:

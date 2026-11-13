@@ -19,6 +19,7 @@ from .database import (
     get_job,
     list_jobs,
     submit_human_response,
+    update_job_mode,
 )
 from .worker import JobWorkerManager
 
@@ -32,6 +33,7 @@ def _serialize_job(job: dict) -> dict:
         "outstanding_jobs": job.get("outstanding_jobs", []),
         "prompt": job["prompt"],
         "thinking_level": job.get("thinking_level"),
+        "mode": job.get("mode", "agent"),
         "working_directory": job.get("workspace_root", "/"),
         "history": job.get("history", []),
         "output": job.get("output"),
@@ -149,7 +151,11 @@ def create_blueprint(
     @bp.post("/jobs")
     def create_job_endpoint() -> tuple:
         """Create job endpoint function."""
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
         prompt = body.get("prompt")
         if not prompt or not isinstance(prompt, str):
             return jsonify({"error": "'prompt' (string) is required."}), 400
@@ -161,16 +167,20 @@ def create_blueprint(
         ):
             return jsonify({"error": "'thinking_level' must be one of: none, low, medium, high."}), 400
 
+        mode = body.get("mode", "agent")
+        if not isinstance(mode, str) or mode not in {"agent", "multiagent", "plan"}:
+            return jsonify({"error": "'mode' must be one of: agent, multiagent, plan."}), 400
+
         workspace_root = body.get("working_directory", "/")
         if not isinstance(workspace_root, str) or not Path(workspace_root).is_absolute():
             return jsonify({"error": "'working_directory' must be an absolute path."}), 400
         if not Path(workspace_root).is_dir():
             return jsonify({"error": "'working_directory' must be an existing directory."}), 400
         workspace_root = str(Path(workspace_root).resolve())
-        job = create_job(db_path, prompt=prompt, thinking_level=thinking_level, workspace_root=workspace_root)
+        job = create_job(db_path, prompt=prompt, thinking_level=thinking_level, workspace_root=workspace_root, mode=mode)
         worker_manager.enqueue(job["id"])
 
-        return jsonify({"job_id": job["id"], "status": job["status"]}), 202
+        return jsonify({"job_id": job["id"], "status": job["status"], "mode": job["mode"]}), 202
 
     @bp.get("/jobs/<job_id>")
     def get_job_endpoint(job_id: str) -> tuple:
@@ -179,6 +189,19 @@ def create_blueprint(
         if not job:
             return jsonify({"error": "job_not_found"}), 404
 
+        return jsonify(_serialize_job(job)), 200
+
+    @bp.post("/jobs/<job_id>/mode")
+    def set_job_mode_endpoint(job_id: str) -> tuple:
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+        mode = body.get("mode")
+        if not isinstance(mode, str) or mode not in {"agent", "multiagent", "plan"}:
+            return jsonify({"error": "'mode' must be one of: agent, multiagent, plan."}), 400
+        job = update_job_mode(db_path, job_id, mode)
+        if not job:
+            return jsonify({"error": "job_not_found"}), 404
         return jsonify(_serialize_job(job)), 200
 
     @bp.post("/jobs/<job_id>/cancel")

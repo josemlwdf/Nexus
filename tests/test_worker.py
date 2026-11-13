@@ -70,7 +70,7 @@ def test_start_reports_interrupted_children_and_resumes_parent(tmp_path, monkeyp
     from threading import Event
 
     db_path, manager = _make_manager(tmp_path)
-    parent = create_job(db_path, prompt="coordinate")
+    parent = create_job(db_path, prompt="coordinate", mode="multiagent")
     update_job(db_path, parent["id"], status="running")
     child = create_subagent_job(
         db_path,
@@ -124,7 +124,7 @@ def test_parent_wait_state_clears_before_child_result_is_processed(tmp_path, mon
     from agent_backend.app.database import list_subagent_jobs
 
     db_path, manager = _make_manager(tmp_path)
-    parent = create_job(db_path, prompt="coordinate")
+    parent = create_job(db_path, prompt="coordinate", mode="multiagent")
     created: dict[str, object] = {}
     calls = 0
 
@@ -215,7 +215,7 @@ def test_cancelling_parent_terminates_active_child_process(tmp_path, monkeypatch
 
     db_path, manager = _make_manager(tmp_path)
     manager.subagent_process_target = _slow_child_target
-    parent = create_job(db_path, prompt="delegate and cancel")
+    parent = create_job(db_path, prompt="delegate and cancel", mode="multiagent")
     child_ids: list[str] = []
 
     def fake_loop(*, cancellation_checker, spawn_subagent_callback=None, history, **kwargs):  # noqa: ANN001
@@ -303,7 +303,7 @@ def test_run_job_accepts_advertised_git_management_category(tmp_path, monkeypatc
             return FakeProcess(**kwargs)
 
     monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
-    parent = create_job(db_path, prompt="delegate")
+    parent = create_job(db_path, prompt="delegate", mode="multiagent")
     observed: list[dict] = []
 
     def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
@@ -365,7 +365,7 @@ def test_run_job_accepts_unadvertised_subagent_category(tmp_path, monkeypatch) -
             return FakeProcess(**kwargs)
 
     monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
-    parent = create_job(db_path, prompt="delegate")
+    parent = create_job(db_path, prompt="delegate", mode="multiagent")
     spawned: list[dict] = []
 
     def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
@@ -426,7 +426,7 @@ def test_run_job_accepts_categories_when_capability_discovery_is_empty(tmp_path,
             return FakeProcess(**kwargs)
 
     monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
-    parent = create_job(db_path, prompt="delegate")
+    parent = create_job(db_path, prompt="delegate", mode="multiagent")
     spawned: list[dict] = []
 
     def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
@@ -696,6 +696,41 @@ def test_first_main_request_allowance_survives_worker_loop_reentry(
     assert pending_values == [True, False]
 
 
+def test_agent_thinking_level_selection_survives_worker_loop_reentry(tmp_path, monkeypatch) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    job = create_job(db_path, prompt="first turn", thinking_level="high", mode="agent")
+    observed = []
+
+    def fake_run_agent_loop(
+        *, history, thinking_level, thinking_level_updater,
+        first_main_request_pending, model_request_recorder, **kwargs,
+    ):
+        del kwargs
+        observed.append((thinking_level, first_main_request_pending))
+        if len(observed) == 1:
+            # The creation value is ignored, then a tool selection is persisted.
+            assert thinking_level is None
+            thinking_level_updater("low")
+            model_request_recorder({
+                "model": "openai/test", "messages": [], "request_type": "main_agent",
+            })
+            submit_human_response(db_path, job["id"], "continue")
+            return {
+                "status": "completed",
+                "history": history + [{"role": "assistant", "content": "first answer"}],
+                "output": "first answer", "error": None,
+            }
+        return {
+            "status": "completed",
+            "history": history + [{"role": "assistant", "content": "second answer"}],
+            "output": "second answer", "error": None,
+        }
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
+    manager._run_job(job["id"])
+    assert observed == [(None, True), ("low", False)]
+
+
 def test_subagent_loop_does_not_receive_first_main_request_override(monkeypatch) -> None:
     sent = []
 
@@ -729,7 +764,7 @@ def test_run_job_uses_selected_entry_first_and_persists_successful_fallback(
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "prompts.md").write_text(
-        "## main_agent\nParent prompt.\n\n## subagent\nChild prompt.\n",
+        "## agent\nAgent prompt.\n\n## multiagent\nParent prompt.\n\n## plan\nPlan prompt.\n\n## subagent\nChild prompt.\n",
         encoding="utf-8",
     )
     mcp = MCPClientManager()
@@ -861,6 +896,31 @@ def test_worker_shutdown_closes_conversation_mcp(tmp_path) -> None:
     session = Session()
     manager._conversation_mcp["conversation"] = session
     manager.stop()
-
     assert session.closed
     assert manager._conversation_mcp == {}
+
+
+def test_mode_change_rebuilds_prompt_and_tools_at_next_worker_boundary(tmp_path, monkeypatch) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    mcp = MCPClientManager()
+    mcp.load({})
+    manager = JobWorkerManager(
+        db_path=db_path, mcp_client=mcp, worker_count=1,
+        agent_prompts={"agent": "Agent prompt", "multiagent": "Multiagent prompt", "plan": "Plan prompt", "subagent": "Child"},
+    )
+    job = create_job(db_path, prompt="continue after switching")
+    observed = []
+    def fake_run_agent_loop(*, history, mode, agent_prompt, mode_change_callback, **_kwargs):
+        observed.append((mode, agent_prompt))
+        if len(observed) == 1:
+            mode_change_callback("multiagent")
+            return {"status": "mode_changed", "history": history + [{"role": "assistant", "content": "switching"}]}
+        return {"status": "completed", "history": history + [{"role": "assistant", "content": "done"}], "output": "done"}
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
+    manager._run_job(job["id"])
+    stored = get_job(db_path, job["id"])
+    assert stored is not None and stored["status"] == "completed"
+    assert stored["mode"] == "multiagent"
+    assert observed == [("agent", "Agent prompt"), ("multiagent", "Multiagent prompt")]
+    manager.stop()

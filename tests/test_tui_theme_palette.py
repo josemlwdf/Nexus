@@ -19,7 +19,11 @@ from nexus_tui.app.ui import NexusPresentation
 from nexus_tui.palette import palette_color
 
 
-TCSS_PATH = Path("nexus_tui/app/nexus.tcss")
+TCSS_PATH = (
+    Path("nexus_tui/app/ui/nexus.tcss")
+    if Path("nexus_tui/app/ui/nexus.tcss").exists()
+    else Path("nexus_tui/app/nexus.tcss")
+)
 
 
 def _test_settings(*, theme: str | None = None) -> TUISettings:

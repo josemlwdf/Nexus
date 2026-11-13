@@ -30,6 +30,7 @@ from ..shared import (
     format_model_display_name,
     highlight,
 )
+from .markdown import render_markdown_to_text
 from .widgets import ConfirmationPanel, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, SelectablePanel, SlashCommandItem
 
 
@@ -180,6 +181,8 @@ class NexusPresentation(App):
 
     def _render_job(self, job: JobState) -> None:
         """Render selected job details in log panel."""
+        self.pending_mode = job.mode
+        self._refresh_mode_label()
         if getattr(self, "_log_view_mode", "conversation") != "conversation":
             return
         log = self.query_one("#log-output", RichLog)
@@ -450,14 +453,17 @@ class NexusPresentation(App):
                 message.append(display_model, style=highlight)
                 message.append(")", style=TEXT_COLOR)
             message.append("\n")
-            if not content and isinstance(reasoning, str) and reasoning:
-                message.append(reasoning, style=TEXT_COLOR)
-            if role == "system":
+            if role == "assistant":
+                if content:
+                    message.append_text(render_markdown_to_text(str(content)))
+                elif isinstance(reasoning, str) and reasoning:
+                    message.append_text(render_markdown_to_text(reasoning))
+            elif role == "system":
                 try:
                     message.append_text(Text.from_markup(str(content)))
                 except Exception:
                     message.append(str(content), style=TEXT_COLOR)
-            elif role != "assistant" or content:
+            else:
                 message.append(str(content), style=TEXT_COLOR)
 
             panel_background = (
@@ -669,6 +675,12 @@ class NexusPresentation(App):
                 ("/service uninstall", "Stop, disable, and remove the user service"),
                 ("/service start", "Start the user service"),
                 ("/service restart", "Restart the user service"),
+            ]
+        elif input_text.strip().lower().startswith("/mode "):
+            commands = [
+                ("/mode agent", "Switch to agent mode"),
+                ("/mode multiagent", "Switch to multiagent mode"),
+                ("/mode plan", "Switch to plan mode"),
             ]
         self._filtered_slash_commands = filter_slash_commands(
             commands, input_text

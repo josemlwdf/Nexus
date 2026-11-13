@@ -1135,6 +1135,89 @@ def test_main_agent_uses_high_effort_once_per_loop(monkeypatch) -> None:
     assert "reasoning_effort" not in sent[1]
 
 
+@pytest.mark.parametrize("mode", ["agent", "plan"])
+def test_root_thinking_level_tool_updates_subsequent_requests(mode, monkeypatch) -> None:
+    sent = []
+    persisted = []
+    calls = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "set-level", "type": "function",
+            "function": {"name": "set_thinking_level", "arguments": '{"level":"low"}'},
+        }]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs)
+        return next(calls)
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = loop.run_agent_loop(
+        prompt="inspect", history=[{"role": "user", "content": "inspect"}],
+        mode=mode, first_main_request_pending=True,
+        thinking_level="medium", thinking_level_updater=persisted.append,
+        plan_path="/tmp/plan.md" if mode == "plan" else None,
+    )
+
+    assert result["status"] == "completed"
+    assert sent[0]["reasoning_effort"] == "high"
+    assert sent[1]["reasoning_effort"] == "low"
+    assert persisted == ["low"]
+    assert any(item["function"]["name"] == "set_thinking_level" for item in sent[0]["tools"])
+
+
+def test_root_thinking_level_default_resets_and_invalid_level_rejected(monkeypatch) -> None:
+    sent = []
+    selected = []
+    calls = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "set-default", "type": "function",
+            "function": {"name": "set_thinking_level", "arguments": '{"level":"default"}'},
+        }]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: (sent.append(kwargs), next(calls))[1])
+    loop.run_agent_loop(
+        prompt="inspect", history=[{"role": "user", "content": "inspect"}],
+        mode="agent", thinking_level="high", thinking_level_updater=selected.append,
+    )
+    assert "reasoning_effort" not in sent[1]
+    assert selected == [None]
+
+    sent.clear()
+    invalid_calls = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "set-invalid", "type": "function",
+            "function": {"name": "set_thinking_level", "arguments": '{"level":"ultra"}'},
+        }]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: (sent.append(kwargs), next(invalid_calls))[1])
+    result = loop.run_agent_loop(
+        prompt="inspect", history=[{"role": "user", "content": "inspect"}],
+        mode="agent", thinking_level_updater=selected.append,
+    )
+    assert result["status"] == "completed"
+    assert selected == [None]
+    assert any("level must be default" in str(message.get("content")) for message in result["history"] if message.get("role") == "tool")
+
+
+@pytest.mark.parametrize("mode,is_parent,has_updater", [
+    ("agent", False, False),  # child agent
+    ("multiagent", True, True),
+])
+def test_thinking_level_tool_is_absent_outside_root_agent_and_plan(mode, is_parent, has_updater, monkeypatch) -> None:
+    requests = []
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: (requests.append(kwargs) or {"choices": [{"message": {"content": "done"}}]}))
+    loop.run_agent_loop(
+        prompt="work", history=[{"role": "user", "content": "work"}],
+        mode=mode, is_parent_agent=is_parent,
+        thinking_level_updater=(lambda _level: None) if has_updater else None,
+    )
+    names = [item["function"]["name"] for item in requests[0].get("tools", [])]
+    assert "set_thinking_level" not in names
+
+
 def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> None:
     import agent_backend.app.agent.context as context_module
 

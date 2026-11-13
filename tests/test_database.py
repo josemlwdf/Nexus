@@ -1,6 +1,7 @@
 """Module documentation."""
 
 import json
+import sqlite3
 
 from agent_backend.app.database import (
     consume_steering_messages,
@@ -32,6 +33,17 @@ def test_create_and_get_job_roundtrip(tmp_path) -> None:
     assert fetched["history"][0]["content"] == "p1"
     assert fetched["context_checkpoint"] == 0
     assert fetched["task_context"]["facts"] == []
+
+
+def test_init_db_migrates_existing_jobs_to_agent_mode(tmp_path) -> None:
+    db_path = str(tmp_path / "legacy.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, prompt TEXT NOT NULL, history TEXT, output TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("legacy-id", "completed", "old", '[{"role":"user","content":"old"}]', "done", None, "2020-01-01", "2020-01-01"))
+    init_db(db_path)
+    migrated = get_job(db_path, "legacy-id")
+    assert migrated is not None
+    assert migrated["mode"] == "agent"
 
 
 def test_update_job_does_not_persist_internal_control_guidance(tmp_path) -> None:
@@ -250,12 +262,28 @@ def test_thinking_level_survives_creation_retrieval_and_resume(tmp_path) -> None
     init_db(db_path)
     created = create_job(db_path, "thinking task", thinking_level="high")
     assert get_job(db_path, created["id"])["thinking_level"] == "high"
-
     update_job(db_path, created["id"], status="awaiting_input")
     resumed = submit_human_response(db_path, created["id"], "continue")
     assert resumed["thinking_level"] == "high"
     assert get_job(db_path, created["id"])["thinking_level"] == "high"
 
+
+def test_agent_creation_level_is_preserved_but_tool_selection_is_persisted(tmp_path) -> None:
+    from agent_backend.app.database import update_job
+
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    created = create_job(db_path, "thinking task", thinking_level="high", mode="agent")
+    assert created["thinking_level"] == "high"
+    assert created["thinking_level_overridden"] is False
+    update_job(db_path, created["id"], status="running", thinking_level="low", update_thinking_level=True)
+    fetched = get_job(db_path, created["id"])
+    assert fetched["thinking_level"] == "low"
+    assert fetched["thinking_level_overridden"] == 1
+    update_job(db_path, created["id"], status="running", thinking_level=None, update_thinking_level=True)
+    resumed = get_job(db_path, created["id"])
+    assert resumed["thinking_level"] is None
+    assert resumed["thinking_level_overridden"] == 1
 
 def test_init_db_migrates_legacy_thinking_level_to_default(tmp_path) -> None:
     import sqlite3

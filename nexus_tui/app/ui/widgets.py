@@ -246,7 +246,7 @@ class PromptTextArea(TextArea):
     def render_line(self, y: int) -> Strip:
         """Render the insertion cursor as a thin beam instead of a block."""
         strip = super().render_line(y)
-        if not self.has_focus or not self._draw_cursor:
+        if not self.has_focus or not getattr(self, "_draw_cursor", True):
             return strip
 
         cursor = self.cursor_screen_offset
@@ -263,7 +263,7 @@ class PromptTextArea(TextArea):
         if cursor_x == strip.cell_length:
             return Strip.join((strip, beam))
         return Strip.join(
-            (strip[0:cursor_x], beam, strip[cursor_x + 1 : strip.cell_length])
+            (strip.crop(0, cursor_x), beam, strip.crop(cursor_x + 1, strip.cell_length))
         )
 
     def action_submit_prompt(self) -> None:

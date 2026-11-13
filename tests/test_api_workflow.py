@@ -32,6 +32,29 @@ def test_health_endpoint_reports_status_and_configured_workers(app_client) -> No
     assert payload["mcp_tools"] == []
 
 
+def test_job_mode_defaults_validates_and_updates(app_client) -> None:
+    app, client = app_client
+    del app
+    created = client.post("/jobs", json={"prompt": "mode check"})
+    assert created.status_code == 202
+    created_payload = created.get_json()
+    assert created_payload["mode"] == "agent"
+    job_id = created_payload["job_id"]
+    assert client.post("/jobs", json=[{"prompt": "bad"}]).status_code == 400
+    assert client.get(f"/jobs/{job_id}").get_json()["mode"] == "agent"
+    assert client.post(f"/jobs/{job_id}/mode", json={"mode": "invalid"}).status_code == 400
+    assert client.post(f"/jobs/{job_id}/mode", json={"mode": []}).status_code == 400
+    changed = client.post(f"/jobs/{job_id}/mode", json={"mode": "plan"})
+    assert changed.status_code == 200
+    assert changed.get_json()["mode"] == "plan"
+    assert client.get(f"/jobs/{job_id}").get_json()["mode"] == "plan"
+    listed = client.get("/jobs").get_json()["jobs"]
+    assert next(item for item in listed if item["id"] == job_id)["mode"] == "plan"
+    explicitly_multiagent = client.post("/jobs", json={"prompt": "mode is optional", "mode": "multiagent"})
+    assert explicitly_multiagent.status_code == 202
+    assert explicitly_multiagent.get_json()["mode"] == "multiagent"
+
+
 def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     """Test mcp endpoint reports configured servers and tools function."""
     _, client = app_client
@@ -287,13 +310,11 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
 
             tools_payload = observed_completion_kwargs.get("tools")
             assert isinstance(tools_payload, list)
-            assert [
-                item["function"]["name"] for item in tools_payload
-            ] == [
-                "ask_question", "update_scratchpad",
-                "get_capabilities", "manage_execution_registry", "spawn_subagent",
+            assert [item["function"]["name"] for item in tools_payload] == [
+                "ask_question", "update_scratchpad", "get_capabilities",
+                "get_tool_details", "invoke_tool", "change_mode", "spawn_subagent",
             ]
-            assert "Start a child agent" in tools_payload[-1]["function"]["description"]
+            assert "Delegate a bounded task" in tools_payload[-1]["function"]["description"]
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
 

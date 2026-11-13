@@ -22,6 +22,7 @@ from .database import (
     record_model_request,
     update_model_request_usage,
     update_job,
+    update_job_mode,
     update_job_scratchpad,
     update_task_context,
     append_subagent_summary,
@@ -39,6 +40,54 @@ from .provider_logging import provider_exception_chain, provider_request_context
 
 BACKEND_LOG = logging.getLogger("nexus.backend")
 MODEL_LOG = logging.getLogger("nexus.models")
+PLAN_MODE_READ_ONLY_HANDY_TOOLS = frozenset({
+    # These operations carry readOnlyHint=True in Handy Coder's registered
+    # MCP tool annotations. Unknown names remain denied by default.
+    "find_files",
+    "get_capabilities",
+    "get_tool_details",
+    "list_dir",
+    "read_files",
+    "search_text",
+})
+
+
+def _deny_plan_mode_tool(_name: str, _arguments: dict[str, Any]) -> dict[str, str]:
+    """Fail closed on all Handy Coder operations in Plan mode."""
+    return {
+        "error": "Handy Coder operations are not verified read-only in Plan mode",
+        "error_code": "plan_mode_read_only",
+    }
+
+
+def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) -> Any:
+    """Allow only Handy Coder operations verified read-only by its annotations."""
+    try:
+        import json
+        parsed = json.loads(name)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, list) and len(parsed) == 2:
+        server, proxy = parsed
+    else:
+        server, proxy = "handy-coder", name
+    if str(server).casefold() != "handy-coder":
+        return _deny_plan_mode_tool(name, arguments)
+    operation = proxy
+    nested_arguments = arguments
+    if proxy == "invoke_tool":
+        operation = arguments.get("tool_name")
+        nested_arguments = arguments.get("arguments")
+        if isinstance(nested_arguments, str):
+            try:
+                nested_arguments = json.loads(nested_arguments)
+            except (TypeError, ValueError):
+                nested_arguments = None
+        if not isinstance(nested_arguments, dict):
+            return {"error": "Handy Coder arguments must be an object", "error_code": "plan_mode_read_only"}
+    if operation not in PLAN_MODE_READ_ONLY_HANDY_TOOLS:
+        return _deny_plan_mode_tool(name, arguments)
+    return client.call_tool(name, arguments)
 
 
 def _subagent_process_entry(target: Any, kwargs: dict[str, Any]) -> None:
@@ -93,11 +142,16 @@ class JobWorkerManager:
             from .prompts import load_agent_prompts
 
             agent_prompts = load_agent_prompts(config_path)
-        self.agent_prompts = (
-            agent_prompts
-            if agent_prompts is not None
-            else {"main_agent": "", "subagent": ""}
-        )
+        prompts = {"agent": "", "multiagent": "", "plan": "", "subagent": ""}
+        if agent_prompts is not None:
+            prompts.update(agent_prompts)
+            legacy_main = agent_prompts.get("main_agent")
+            if legacy_main:
+                if not prompts["multiagent"]:
+                    prompts["multiagent"] = legacy_main
+                if not prompts["agent"]:
+                    prompts["agent"] = legacy_main
+        self.agent_prompts = prompts
         self.subagent_process_target = subagent_process_target
         configure_logging(config_path)
         self._responsive: set[str] = set()
@@ -593,6 +647,10 @@ class JobWorkerManager:
                 self._cancel_subagents(job_id)
 
         while True:
+            refreshed_job = get_job(self.db_path, job_id)
+            if refreshed_job is not None:
+                job = refreshed_job
+            mode = job.get("mode", "agent")
             with self._model_lock:
                 model = self.llm_model
                 provider = self.llm_provider
@@ -608,17 +666,31 @@ class JobWorkerManager:
                 llm_providers=providers,
                 mcp_tools=conversation_mcp.list_tools(),
                 mcp_tool_schemas=conversation_mcp.tool_schemas(),
-                tool_executor=conversation_mcp.call_tool,
+                tool_executor=(lambda name, args: _plan_mode_tool_executor(conversation_mcp, name, args)) if mode == "plan" else conversation_mcp.call_tool,
                 scratchpad=scratchpad,
                 task_context=task_context,
                 context_checkpoint=context_checkpoint,
-                thinking_level=job.get("thinking_level"),
+                thinking_level=(
+                    job.get("thinking_level")
+                    if mode == "multiagent" or job.get("thinking_level_overridden")
+                    else None
+                ),
                 first_main_request_pending=(
                     job.get("parent_job_id") is None
+                    and mode in {"agent", "plan", "multiagent"}
                     and not has_main_agent_model_request(self.db_path, job_id)
                 ),
                 context_budget_tokens=self.context_budget_tokens,
-                agent_prompt=self.agent_prompts["main_agent"],
+                agent_prompt=self.agent_prompts.get(job.get("mode", "agent"), self.agent_prompts["agent"]),
+                mode=mode,
+                plan_path=str(Path(job.get("workspace_root") or os.getcwd()) / "plan.md"),
+                mode_change_callback=lambda selected_mode: update_job_mode(self.db_path, job_id, selected_mode),
+                mode_provider=lambda: (get_job(self.db_path, job_id) or {}).get("mode", "agent"),
+                thinking_level_updater=(lambda level: update_job(
+                    self.db_path, job_id, status="running", thinking_level=level,
+                    update_thinking_level=True, error=None,
+                )) if job.get("parent_job_id") is None else None,
+                allow_subagents=job.get("parent_job_id") is None and mode == "agent",
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
                 scratchpad_updater=persist_scratchpad,
@@ -638,8 +710,8 @@ class JobWorkerManager:
                     self.db_path, job_id, status="running", history=current, error=None
                 ),
                 progress_publisher=lambda event: self.publish_progress(job_id, event),
-                is_parent_agent=job.get("parent_job_id") is None,
-                spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None else None,
+                is_parent_agent=job.get("parent_job_id") is None and mode == "multiagent",
+                spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None and mode in {"agent", "multiagent"} else None,
                 defer_user_messages_pending=lambda: self._has_deferred_subagents(job_id),
                 wait_for_result_pending=lambda: self._has_waiting_subagents(job_id),
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
@@ -690,6 +762,10 @@ class JobWorkerManager:
                 self.set_model_id(successful_id, expected_current=selected_model)
 
             status = result.get("status", "failed")
+            if status == "mode_changed":
+                history = result.get("history", history)
+                update_job(self.db_path, job_id, status="running", history=history, error=None)
+                continue
             if job.get("parent_job_id") is None:
                 set_parent_coordination_status(self.db_path, job_id, "active")
             if cancel_event.is_set():

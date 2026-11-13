@@ -111,9 +111,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             tuple[str, tuple[str, ...], Any] | None
         ) = None
         self._model_update_in_progress = False
+        self.pending_mode = "agent"
 
         self._slash_commands: list[tuple[str, str]] = [
             ("/models", "List and select an available LLM model"),
+            ("/mode", "Change the conversation mode: agent, multiagent, plan"),
             ("/mcp", "Show configured MCP servers and tools"),
             ("/refresh", "Refresh known sessions"),
             ("/clear", "Clear TUI and start a new conversation"),
@@ -141,6 +143,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             return self.query_one(selector, widget_type)
         except Exception:
             return None
+
+    def _refresh_mode_label(self) -> None:
+        label = self._safe_query_one("#prompt-mode", Label)
+        if label is not None:
+            label.update(f"{self.pending_mode.upper()} MODE")
 
     @staticmethod
     def _service_path() -> Path:
@@ -228,6 +235,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self.set_interval(1.0, self._refresh_model_availability)
         asyncio.create_task(self._initialize_backend_state())
         self._update_status_hints()
+        self._refresh_mode_label()
 
         command_input = self._safe_query_one("#command-input", PromptTextArea)
         if command_input is not None:
@@ -471,6 +479,8 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self.active_job_id = event.item.job_id
             job = self.jobs.get(self.active_job_id)
             if job:
+                self.pending_mode = job.mode
+                self._refresh_mode_label()
                 self._log_view_mode = "conversation"
                 self._render_job(job)
                 asyncio.create_task(self._maybe_prompt_model_selection(job))
@@ -549,6 +559,22 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         try:
             if text == "/stop":
                 await self._stop_active_job()
+                return
+            if text.startswith("/mode"):
+                parts = text.split()
+                if len(parts) != 2 or parts[1] not in {"agent", "multiagent", "plan"}:
+                    log.write(f"[{ERROR_COLOR}]Usage: /mode agent|multiagent|plan[/{ERROR_COLOR}]", scroll_end=False)
+                    return
+                mode = parts[1]
+                selected = self.jobs.get(self.active_job_id or "")
+                if selected:
+                    updated = await self._set_job_mode(selected.id, mode)
+                    self.jobs[selected.id] = updated
+                    self._render_job(updated)
+                else:
+                    self.pending_mode = mode
+                self._refresh_mode_label()
+                log.write(f"[{STATUS_COLOR}]Mode set to {mode}.[/{STATUS_COLOR}]", scroll_end=False)
                 return
             if text == "/models":
                 await self._show_available_models()
@@ -823,6 +849,8 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self.active_job_id = job_id
             job = self.jobs.get(job_id)
             if job:
+                self.pending_mode = job.mode
+                self._refresh_mode_label()
                 self._log_view_mode = "conversation"
                 self._render_job(job)
             self._update_status_hints()

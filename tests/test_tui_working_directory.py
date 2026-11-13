@@ -42,4 +42,4 @@ def test_new_conversation_sends_tui_startup_directory(monkeypatch, tmp_path) -> 
         app.client = None
 
     asyncio.run(run_test())
-    assert sent == [{"prompt": "hello", "working_directory": str(launch_dir)}]
+    assert sent == [{"prompt": "hello", "mode": "agent", "working_directory": str(launch_dir)}]

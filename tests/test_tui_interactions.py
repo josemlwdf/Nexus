@@ -26,6 +26,16 @@ def _settings() -> TUISettings:
     )
 
 
+def _label_text(label) -> str:
+    button_label = getattr(label, "label", None)
+    if isinstance(button_label, str):
+        return button_label
+    if hasattr(button_label, "plain"):
+        return button_label.plain
+    content = getattr(label, "renderable", getattr(label, "_content", ""))
+    return content.plain if hasattr(content, "plain") else str(content)
+
+
 def _disable_startup_requests(app: NexusTUI, monkeypatch) -> None:
     async def check_health() -> None:
         return None
@@ -67,6 +77,67 @@ def test_startup_renders_before_backend_requests_finish(monkeypatch) -> None:
     asyncio.run(run_test())
 
 
+def test_mode_slash_command_updates_selected_and_pending_modes(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = app._to_job_state({
+            "id": "mode-session", "status": "completed", "prompt": "old",
+            "history": [], "mode": "agent",
+        })
+        app.jobs[job.id] = job
+        app.active_job_id = job.id
+        calls = []
+        async def set_mode(job_id: str, mode: str):
+            calls.append((job_id, mode))
+            job.mode = mode
+            return job
+        monkeypatch.setattr(app, "_set_job_mode", set_mode)
+        async with app.run_test() as pilot:
+            await app._submit_text("/mode multiagent")
+            await pilot.pause()
+            assert calls == [(job.id, "multiagent")]
+            assert str(app.query_one("#prompt-mode")._content) == "MULTIAGENT MODE"
+            app.active_job_id = None
+            await app._submit_text("/mode plan")
+            await pilot.pause()
+            assert app.pending_mode == "plan"
+            assert str(app.query_one("#prompt-mode")._content) == "PLAN MODE"
+            assert ("/mode", "Change the conversation mode: agent, multiagent, plan") in app._slash_commands
+            other_job = app._to_job_state({
+                "id": "other-session", "status": "completed", "prompt": "other",
+                "history": [], "mode": "agent",
+            })
+            app._render_job(other_job)
+            await pilot.pause()
+            assert app.pending_mode == "agent"
+            assert str(app.query_one("#prompt-mode")._content) == "AGENT MODE"
+    asyncio.run(run_test())
+
+
+def test_pending_mode_is_sent_when_creating_new_session(monkeypatch) -> None:
+    class Response:
+        status_code = 202
+        text = ""
+        def json(self):
+            return {"job_id": "new-id"}
+    class Client:
+        def __init__(self):
+            self.payload = None
+        async def post(self, path, *, json):
+            assert path == "/jobs"
+            self.payload = json
+            return Response()
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        client = Client()
+        app.client = client
+        app.pending_mode = "plan"
+        assert await app._create_job("new task") == "new-id"
+        assert client.payload["mode"] == "plan"
+    asyncio.run(run_test())
+
+
 def test_selected_model_appears_before_first_prompt_after_startup_retry(
     monkeypatch,
 ) -> None:
@@ -105,7 +176,7 @@ def test_selected_model_appears_before_first_prompt_after_startup_retry(
             await app._refresh_model_availability()
 
             label = app.query_one("#answer-model")
-            assert label.render().plain == " (gpt-4o-mini)"
+            assert _label_text(label) == " (gpt-4o-mini)"
             assert label.styles.display == "block"
             assert app.active_job_id is None
             assert health_checks == 1
@@ -589,11 +660,11 @@ def test_confirmation_panel_uses_configured_message_and_actions(monkeypatch) -> 
             )
             await pilot.pause()
 
-            assert str(panel.query_one("#confirmation-message").render()) == (
+            assert _label_text(panel.query_one("#confirmation-message")) == (
                 "Run the selected action?"
             )
-            assert str(panel.query_one("#confirmation-ok").render()) == "Proceed"
-            assert str(panel.query_one("#confirmation-cancel").render()) == (
+            assert _label_text(panel.query_one("#confirmation-ok")) == "Proceed"
+            assert _label_text(panel.query_one("#confirmation-cancel")) == (
                 "Keep session"
             )
 
@@ -648,10 +719,10 @@ def test_delete_session_uses_reusable_confirmation_panel(monkeypatch) -> None:
             assert panel.size.height <= 6
             assert panel.region.width == 80
             assert app.query_one("#log-output").region.width > panel.region.width
-            assert str(panel.query_one("#confirmation-message").render()) == (
+            assert _label_text(panel.query_one("#confirmation-message")) == (
                 "Delete the selected session?"
             )
-            assert str(panel.query_one("#confirmation-ok").render()) == (
+            assert _label_text(panel.query_one("#confirmation-ok")) == (
                 "Delete session"
             )
 

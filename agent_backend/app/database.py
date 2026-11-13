@@ -127,6 +127,8 @@ def init_db(db_path: str) -> None:
                 task_context TEXT NOT NULL DEFAULT '{}',
                 context_checkpoint INTEGER NOT NULL DEFAULT 0,
                 thinking_level TEXT,
+                thinking_level_overridden INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'agent',
                 parent_job_id TEXT,
                 parent_status TEXT NOT NULL DEFAULT 'active',
                 selected_categories TEXT NOT NULL DEFAULT '[]',
@@ -151,6 +153,10 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN context_checkpoint INTEGER NOT NULL DEFAULT 0")
         if "thinking_level" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN thinking_level TEXT")
+        if "thinking_level_overridden" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN thinking_level_overridden INTEGER NOT NULL DEFAULT 0")
+        if "mode" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'agent'")
         for name, declaration in (
             ("parent_job_id", "TEXT"),
             ("parent_status", "TEXT NOT NULL DEFAULT 'active'"),
@@ -259,19 +265,20 @@ def init_db(db_path: str) -> None:
             WHERE total_tokens IS NULL AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)""")
 
 
-def create_job(db_path: str, prompt: str, thinking_level: str | None = None, workspace_root: str = "/") -> dict[str, Any]:
+def create_job(db_path: str, prompt: str, thinking_level: str | None = None, workspace_root: str = "/", mode: str = "agent") -> dict[str, Any]:
     """Create job function."""
     now = _utc_now_iso()
     job_id = str(uuid.uuid4())
     history: list = [{"role": "user", "content": prompt}]
+    initial_thinking_level = thinking_level
 
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, workspace_root, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, mode, workspace_root, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
             """,
-            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(empty_task_context()), thinking_level, workspace_root, now, now),
+            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(empty_task_context()), initial_thinking_level, mode, workspace_root, now, now),
         )
 
     return {
@@ -286,7 +293,9 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
         "scratchpad": "",
         "task_context": empty_task_context(),
         "context_checkpoint": 0,
-        "thinking_level": thinking_level,
+        "thinking_level": initial_thinking_level,
+        "thinking_level_overridden": False,
+        "mode": mode,
         "parent_job_id": None,
         "parent_status": "active",
         "outstanding_jobs": [],
@@ -314,6 +323,15 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
     job.update(job_token_usage(db_path, job_id))
     return job
+
+
+def update_job_mode(db_path: str, job_id: str, mode: str) -> dict[str, Any] | None:
+    """Persist a conversation mode selection."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        cursor = conn.execute("UPDATE jobs SET mode=?, updated_at=? WHERE id=?", (mode, _utc_now_iso(), job_id))
+        if not cursor.rowcount:
+            return None
+    return get_job(db_path, job_id)
 
 
 def create_subagent_job(
@@ -1019,6 +1037,8 @@ def update_job(
     error: str | None = None,
     pending_question: dict[str, Any] | None = None,
     pending_tool_call_id: str | None = None,
+    thinking_level: str | None = None,
+    update_thinking_level: bool = False,
 ) -> None:
     """Update job function."""
     now = _utc_now_iso()
@@ -1038,10 +1058,12 @@ def update_job(
                 error = ?,
                 pending_question = ?,
                 pending_tool_call_id = ?,
+                thinking_level = CASE WHEN ? THEN ? ELSE thinking_level END,
+                thinking_level_overridden = CASE WHEN ? THEN 1 ELSE thinking_level_overridden END,
                 updated_at = ?
             WHERE id = ?
             """,
-            (status, history_json, output, error, question_json, pending_tool_call_id, now, job_id),
+            (status, history_json, output, error, question_json, pending_tool_call_id, int(update_thinking_level), thinking_level, int(update_thinking_level), now, job_id),
         )
         conn.execute("UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?", (now, now, status, error, job_id, job_id))
 

@@ -70,7 +70,7 @@ def test_parent_job_spawns_process_retrieves_result_and_validates(tmp_path, monk
 
     from agent_backend.app.database import create_job
 
-    parent = create_job(db_path, prompt="Delegate two tasks, then validate both results.")
+    parent = create_job(db_path, prompt="Delegate two tasks, then validate both results.", mode="multiagent")
 
     def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):  # noqa: ANN001
         del kwargs
@@ -171,7 +171,7 @@ def test_blocking_child_returns_parent_to_worker_without_persisting_notice(
     marker = tmp_path / "slow-child-result.txt"
     from agent_backend.app.database import create_job
 
-    parent = create_job(db_path, prompt="Wait for the child, then validate its result.")
+    parent = create_job(db_path, prompt="Wait for the child, then validate its result.", mode="multiagent")
     calls: list[list[dict]] = []
 
     def fake_completion(*, messages, **_kwargs):  # noqa: ANN001

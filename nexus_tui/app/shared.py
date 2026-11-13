@@ -37,6 +37,7 @@ class JobState:
     usage_estimated: bool | None = None
     parent_status: str = "active"
     outstanding_jobs: list[dict[str, Any]] = field(default_factory=list)
+    mode: str = "agent"
 
 
 @dataclass(slots=True)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def load_agent_prompts(config_path: str) -> dict[str, str]:
-    """Load required main-agent and subagent sections beside the config file."""
+    """Load required mode and subagent sections beside the config file."""
     path = Path(config_path).resolve().parent / "prompts" / "prompts.md"
     try:
         content = path.read_text(encoding="utf-8")
@@ -19,7 +19,7 @@ def load_agent_prompts(config_path: str) -> dict[str, str]:
     for line in content.splitlines():
         if line.startswith("## "):
             heading = line[3:].strip()
-            if heading in {"main_agent", "subagent"}:
+            if heading in {"agent", "multiagent", "plan", "subagent"}:
                 if heading in sections:
                     raise ValueError(f"Malformed agent prompts in {path}: duplicate {heading} section")
                 current = heading
@@ -28,7 +28,7 @@ def load_agent_prompts(config_path: str) -> dict[str, str]:
                 current = None
         elif current is not None:
             sections[current].append(line)
-    missing = {"main_agent", "subagent"} - sections.keys()
+    missing = {"agent", "multiagent", "plan", "subagent"} - sections.keys()
     if missing:
         raise ValueError(f"Malformed agent prompts in {path}: missing section(s) {', '.join(sorted(missing))}")
     result = {name: "\n".join(lines).strip() for name, lines in sections.items()}

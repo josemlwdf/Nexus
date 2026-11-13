@@ -134,7 +134,7 @@ class NexusHttpMixin:
         assert self.client is not None
         response = await self.client.post(
             "/jobs",
-            json={"prompt": prompt, "working_directory": getattr(self, "startup_directory", str(Path.cwd()))},
+            json={"prompt": prompt, "mode": getattr(self, "pending_mode", "agent"), "working_directory": getattr(self, "startup_directory", str(Path.cwd()))},
         )
         if response.status_code != 202:
             raise RuntimeError(
@@ -153,6 +153,13 @@ class NexusHttpMixin:
             raise RuntimeError(
                 f"respond failed ({response.status_code}): {response.text}"
             )
+        return self._to_job_state(response.json())
+
+    async def _set_job_mode(self, job_id: str, mode: str) -> JobState:
+        assert self.client is not None
+        response = await self.client.post(f"/jobs/{job_id}/mode", json={"mode": mode})
+        if response.status_code != 200:
+            raise RuntimeError(f"mode update failed ({response.status_code}): {response.text}")
         return self._to_job_state(response.json())
 
     async def _get_job(self, job_id: str) -> JobState | None:
@@ -463,4 +470,5 @@ class NexusHttpMixin:
             usage_estimated=payload.get("usage_estimated"),
             parent_status=str(payload.get("parent_status", "active")),
             outstanding_jobs=list(payload.get("outstanding_jobs", [])),
+            mode=str(payload.get("mode", "agent")),
         )
