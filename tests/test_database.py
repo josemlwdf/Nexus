@@ -446,6 +446,85 @@ def test_execution_registry_persists_reports_coordination_and_cascades(tmp_path)
         assert conn.execute("SELECT COUNT(*) FROM execution_registry_history").fetchone()[0] == 0
 
 
+def test_execution_registry_verification_is_structured_and_validated(tmp_path):
+    from agent_backend.app.database import (
+        db_connection,
+        manage_execution_registry,
+        manage_execution_registry_for_agent,
+    )
+
+    db_path = str(tmp_path / "registry-verification.db")
+    init_db(db_path)
+    conversation = create_job(db_path, "coordinate")
+    checks = {
+        "commit_exists": {
+            "passed": True,
+            "evidence": "git cat-file -e HEAD^{commit} succeeded",
+        }
+    }
+    task = manage_execution_registry(
+        db_path,
+        conversation["id"],
+        "create",
+        objective="Commit changes",
+        status="verifying",
+        verification=checks,
+    )
+    assert task["verification"] == checks
+
+    completed = manage_execution_registry(
+        db_path,
+        conversation["id"],
+        "update",
+        id=task["id"],
+        status="completed",
+        verification=checks,
+    )
+    assert completed["verification"] == checks
+
+    invalid = manage_execution_registry_for_agent(
+        db_path,
+        conversation["id"],
+        "update",
+        id=1,
+        status="failed",
+        verification={"commit_exists": {"passed": "yes", "evidence": 3}},
+    )
+    assert invalid["error"] == "invalid_verification"
+    assert invalid["details"]["issues"] == [
+        {"path": "verification.commit_exists.passed", "expected": "boolean"},
+        {"path": "verification.commit_exists.evidence", "expected": "string"},
+    ]
+    unchanged = manage_execution_registry(
+        db_path, conversation["id"], "get", id=task["id"]
+    )
+    assert unchanged["status"] == "completed"
+    assert unchanged["verification"] == checks
+
+    missing = manage_execution_registry_for_agent(
+        db_path,
+        conversation["id"],
+        "create",
+        objective="Malformed check",
+        verification={"test": {"passed": True}},
+    )
+    assert missing["error"] == "invalid_verification"
+    assert missing["details"]["issues"] == [
+        {"path": "verification.test.evidence", "expected": "string"}
+    ]
+
+    # Older rows may contain plain text; continue exposing those as stored.
+    with db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE execution_registry SET verification=? WHERE id=?",
+            ("legacy verification text", task["id"]),
+        )
+    legacy = manage_execution_registry(
+        db_path, conversation["id"], "get", id=task["id"]
+    )
+    assert legacy["verification"] == "legacy verification text"
+
+
 def test_execution_registry_rejects_invalid_action_fields_and_conversation(tmp_path):
     from agent_backend.app.database import manage_execution_registry
 

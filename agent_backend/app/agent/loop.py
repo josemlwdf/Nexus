@@ -47,8 +47,20 @@ EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
         "resource_ids": {"type": "array", "items": {"type": "string"}},
         "status": {"type": "string", "enum": ["pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"]},
         "dependencies": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Task numbers or exact task objectives."},
-        "verification": {},
-        "result": {},
+        "verification": {
+            "type": ["object", "null"],
+            "description": "Optional verification checks keyed by check name. Each check must contain passed (boolean) and evidence (string).",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "passed": {"type": "boolean"},
+                    "evidence": {"type": "string"},
+                },
+                "required": ["passed", "evidence"],
+                "additionalProperties": False,
+            },
+        },
+        "result": {"type": ["string", "null"]},
         "error": {"type": ["string", "null"]},
     },
     "required": ["action"],
@@ -1015,7 +1027,7 @@ def run_agent_loop(
                 "name"
             ]
     if is_parent_agent:
-        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage tasks. Omit the task number when your current task is clear. For get or update, you may select by exact task objective; if selection is ambiguous, use one candidate's short integer ID. Conversation and child IDs are managed automatically.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
+        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage tasks. Omit the task number when your current task is clear. For get or update, you may select by exact task objective; if selection is ambiguous, use one candidate's short integer ID. Verification is an object keyed by check name, with each value containing passed (boolean) and evidence (string). Registry errors mean the update was not applied; inspect the returned error details before retrying. Conversation and child IDs are managed automatically.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
         tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
         # Coordinators retain their assembled tools and may delegate bounded tasks.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
@@ -1433,9 +1445,23 @@ def run_agent_loop(
                             resolved_args = dict(args)
                             resolved_args["conversation_id"] = resolved_conv_id
                             result = execution_registry_callback(resolved_args)
-                            messages.append({"role":"tool","tool_call_id":call.get("id"),"content":_message_content_to_text(result)})
-                            _append_tool_usage_event(messages, call, result)
-                            record_progress({"type":"tool_outcome","name":raw_name,"failed":False})
+                            if isinstance(result, dict) and result.get("error"):
+                                tool_result = dict(result)
+                                tool_result["error_count"] = (
+                                    _consecutive_tool_failures(
+                                        messages, raw_name or "tool"
+                                    )
+                                    + 1
+                                )
+                            else:
+                                tool_result = result
+                            messages.append({"role":"tool","tool_call_id":call.get("id"),"content":_message_content_to_text(tool_result)})
+                            _append_tool_usage_event(messages, call, tool_result)
+                            record_progress({
+                                "type":"tool_outcome",
+                                "name":raw_name,
+                                "failed":_is_tool_result_failure({"content": tool_result}),
+                            })
                             continue
                         if (
                             is_parent_agent

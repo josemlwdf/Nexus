@@ -17,6 +17,67 @@ _BLOCKING_SUBAGENT_NOTICE = (
 )
 
 
+class RegistryValidationError(ValueError):
+    """A registry input error with details that can be returned to an agent."""
+
+    def __init__(self, code: str, details: dict[str, Any]) -> None:
+        super().__init__(code)
+        self.code = code
+        self.details = details
+
+    def as_tool_result(self) -> dict[str, Any]:
+        return {"error": self.code, "details": self.details}
+
+
+def _validate_registry_verification(value: Any) -> None:
+    """Validate the structured verification format used by the registry tool."""
+    if value is None:
+        return
+    issues: list[dict[str, str]] = []
+    if not isinstance(value, dict):
+        issues.append({"path": "verification", "expected": "object or null"})
+    else:
+        for check_name, check in value.items():
+            prefix = f"verification.{check_name}"
+            if not isinstance(check_name, str) or not check_name.strip():
+                issues.append({"path": "verification", "expected": "non-empty check names"})
+                continue
+            if not isinstance(check, dict):
+                issues.append({"path": prefix, "expected": "object with passed:boolean and evidence:string"})
+                continue
+            for field, expected_type, expected_name in (
+                ("passed", bool, "boolean"),
+                ("evidence", str, "string"),
+            ):
+                if field not in check:
+                    issues.append({"path": f"{prefix}.{field}", "expected": expected_name})
+                elif type(check[field]) is not expected_type:
+                    issues.append({"path": f"{prefix}.{field}", "expected": expected_name})
+            for field in check.keys() - {"passed", "evidence"}:
+                issues.append({"path": f"{prefix}.{field}", "expected": "no additional fields"})
+    if issues:
+        raise RegistryValidationError(
+            "invalid_verification",
+            {
+                "expected": {
+                    "<check_name>": {"passed": "boolean", "evidence": "string"}
+                },
+                "issues": issues,
+            },
+        )
+
+
+def _decode_registry_verification(value: Any) -> Any:
+    """Expose structured values while preserving legacy text values."""
+    if not isinstance(value, str):
+        return value
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return value
+    return decoded if isinstance(decoded, dict) else value
+
+
 def _history_without_internal_control(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remove transient agent-control items before persisting conversation history."""
     return [
@@ -487,8 +548,11 @@ def manage_execution_registry(db_path: str, conversation_id: str, action: str, *
         if not isinstance(objective, str) or not objective.strip(): raise ValueError("invalid_objective")
         status = args.get("status", "pending")
         if status not in {"pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"}: raise ValueError("invalid_status")
+        if "verification" in args:
+            _validate_registry_verification(args["verification"])
         for key in ("verification", "result", "error"):
-            if key in args and args[key] is not None and not isinstance(args[key], str): raise ValueError("invalid_" + key)
+            if key in args and args[key] is not None and not isinstance(args[key], str):
+                args[key] = json.dumps(args[key], ensure_ascii=False)
         rid = str(uuid.uuid4()); now = _utc_now_iso()
         resources = args.get("resource_ids", []); deps = args.get("dependencies", [])
         if not isinstance(resources, list) or not all(isinstance(x,str) and x.strip() for x in resources): raise ValueError("invalid_resource_ids")
@@ -532,8 +596,11 @@ def manage_execution_registry(db_path: str, conversation_id: str, action: str, *
     if set(changes)-fields: raise ValueError("invalid_fields")
     if "objective" in changes and (not isinstance(changes["objective"],str) or not changes["objective"].strip()): raise ValueError("invalid_objective")
     if "status" in changes and changes["status"] not in {"pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"}: raise ValueError("invalid_status")
+    if "verification" in changes:
+        _validate_registry_verification(changes["verification"])
     for key in ("verification", "result", "error"):
-        if key in changes and changes[key] is not None and not isinstance(changes[key],str): raise ValueError("invalid_" + key)
+        if key in changes and changes[key] is not None and not isinstance(changes[key], str):
+            changes[key] = json.dumps(changes[key], ensure_ascii=False)
     if "parent_job_id" in changes and changes["parent_job_id"] is not None and not _registry_id_exists(db_path, conversation_id, changes["parent_job_id"]): raise ValueError("invalid_parent_job_id")
     if "child_job_id" in changes and changes["child_job_id"] is not None and not _job_in_conversation(db_path, conversation_id, changes["child_job_id"]): raise ValueError("invalid_child_job_id")
     with _DB_LOCK, db_connection(db_path) as conn:
@@ -629,9 +696,12 @@ def manage_execution_registry_for_agent(
             if parent:
                 args["parent_job_id"] = parent["id"]
 
-    result = manage_execution_registry(
-        db_path, conversation_id, action, owner=owner, **args
-    )
+    try:
+        result = manage_execution_registry(
+            db_path, conversation_id, action, owner=owner, **args
+        )
+    except RegistryValidationError as exc:
+        return exc.as_tool_result()
     if action == "list":
         with db_connection(db_path) as conn:
             rows = conn.execute(
@@ -817,6 +887,7 @@ def link_child_execution(
 
 def _registry_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row); item.pop("agent_id", None); item["resource_ids"] = json.loads(item["resource_ids"]); item["dependencies"] = json.loads(item["dependencies"])
+    item["verification"] = _decode_registry_verification(item.get("verification"))
     item["history"] = [dict(h) for h in conn.execute("SELECT changes,created_at FROM execution_registry_history WHERE registry_job_id=? ORDER BY id",(item["id"],))]
     item["unresolved_dependencies"] = [d for d in item["dependencies"] if not conn.execute("SELECT 1 FROM execution_registry WHERE (id=? OR child_job_id=?) AND conversation_id=?",(d,d,item["conversation_id"])).fetchone()]
     child = conn.execute("SELECT status,output,error FROM jobs WHERE id=?",(item["child_job_id"],)).fetchone() if item["child_job_id"] else None

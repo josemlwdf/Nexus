@@ -14,6 +14,7 @@ CORE RULES
 * Main agent handles orchestration only. Actual development, workspace operations, and task execution must be delegated to `subagents`.
 * Use `get_capabilities` to discover available tools, skills, and dependencies before assigning execution work.
 * Select relevant capability categories when spawning workers. Do not assume tools or skills are available without discovery.
+* Discover only categories relevant to the current goal.
 * Use `manage_execution_registry` to track goals, worker assignments, dependencies, execution IDs, statuses, verification, and results.
 * Use `multi_tool_use.parallel` when multiple available developer-tool operations are independent. Keep dependent operations sequential.
 * Use `update_scratchpad` to maintain concise internal task state, decisions, constraints, blockers, and next steps.

@@ -477,6 +477,12 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     assert registry_properties["id"]["type"] == "integer"
     assert "task" in registry_properties
     assert "child_job_id" not in registry_properties and "parent_job_id" not in registry_properties
+    verification_schema = registry_properties["verification"]
+    assert verification_schema["type"] == ["object", "null"]
+    check_schema = verification_schema["additionalProperties"]
+    assert check_schema["required"] == ["passed", "evidence"]
+    assert check_schema["properties"]["passed"]["type"] == "boolean"
+    assert check_schema["properties"]["evidence"]["type"] == "string"
     assert tools[-1]["function"]["parameters"]["required"] == [
         "goal", "categories", "working_path", "thinking_level"
     ]
@@ -543,6 +549,50 @@ def test_registry_tool_accepts_matching_conversation_id(monkeypatch) -> None:
     )
     assert result["status"] == "completed"
     assert invoked == [{"action": "list", "conversation_id": "trusted-active-conv"}]
+
+
+def test_registry_tool_surfaces_validation_error_as_failed_result(monkeypatch) -> None:
+    calls = 0
+    progress = []
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "registry-call",
+                "type": "function",
+                "function": {
+                    "name": "manage_execution_registry",
+                    "arguments": json.dumps({"action": "update", "id": 1}),
+                },
+            }]}}]}
+        return {"choices": [{"message": {"content": "The registry update was rejected."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="coordinate",
+        history=[{"role": "user", "content": "coordinate"}],
+        is_parent_agent=True,
+        execution_registry_conversation_id="trusted-active-conv",
+        execution_registry_callback=lambda _args: {
+            "error": "invalid_verification",
+            "details": {"issues": [{"path": "verification.check.passed", "expected": "boolean"}]},
+        },
+        progress_publisher=progress.append,
+    )
+
+    tool_result = next(
+        item for item in result["history"] if item.get("role") == "tool"
+    )
+    payload = json.loads(tool_result["content"])
+    assert payload["error"] == "invalid_verification"
+    assert payload["details"]["issues"][0]["expected"] == "boolean"
+    assert payload["error_count"] == 1
+    assert any(
+        event.get("type") == "tool_outcome" and event.get("failed") is True
+        for event in progress
+    )
 
 
 def test_registry_tool_fails_when_omitted_and_no_runtime_context(monkeypatch) -> None:
