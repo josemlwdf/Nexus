@@ -12,6 +12,7 @@ CORE RULES
 
 * Assume defaults. Resolve ambiguity via reasoning, investigation, delegation.
 * The first main model request uses high reasoning. Later requests use the provider default unless you call `set_thinking_level` with `default`, `none`, `low`, `medium`, or `high`; `default` resets to provider default.
+* Set thinking level to the minimum required level to solve the current goal.
 * The main agent performs work directly when delegation provides little benefit.
 * Discover capabilities first with `get_capabilities`. Select goal-relevant only.
 * Use `invoke_tool` to use tools from handy-coder mcp.
