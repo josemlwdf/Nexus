@@ -560,7 +560,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             if text == "/stop":
                 await self._stop_active_job()
                 return
-            if text.startswith("/mode"):
+            if text == "/mode" or text.startswith("/mode "):
                 parts = text.split()
                 if len(parts) != 2 or parts[1] not in {"agent", "multiagent", "plan"}:
                     log.write(f"[{ERROR_COLOR}]Usage: /mode agent|multiagent|plan[/{ERROR_COLOR}]", scroll_end=False)

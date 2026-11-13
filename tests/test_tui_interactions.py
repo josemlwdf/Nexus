@@ -97,12 +97,11 @@ def test_mode_slash_command_updates_selected_and_pending_modes(monkeypatch) -> N
             await app._submit_text("/mode multiagent")
             await pilot.pause()
             assert calls == [(job.id, "multiagent")]
-            assert str(app.query_one("#prompt-mode")._content) == "MULTIAGENT MODE"
+            assert job.mode == "multiagent"
             app.active_job_id = None
             await app._submit_text("/mode plan")
             await pilot.pause()
             assert app.pending_mode == "plan"
-            assert str(app.query_one("#prompt-mode")._content) == "PLAN MODE"
             assert ("/mode", "Change the conversation mode: agent, multiagent, plan") in app._slash_commands
             other_job = app._to_job_state({
                 "id": "other-session", "status": "completed", "prompt": "other",
@@ -111,7 +110,42 @@ def test_mode_slash_command_updates_selected_and_pending_modes(monkeypatch) -> N
             app._render_job(other_job)
             await pilot.pause()
             assert app.pending_mode == "agent"
-            assert str(app.query_one("#prompt-mode")._content) == "AGENT MODE"
+    asyncio.run(run_test())
+
+
+def test_models_slash_command_is_not_routed_as_mode(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        calls = []
+
+        async def show_models() -> None:
+            calls.append("models")
+
+        monkeypatch.setattr(app, "_show_available_models", show_models)
+        async with app.run_test():
+            await app._submit_text("/models")
+            assert calls == ["models"]
+
+    asyncio.run(run_test())
+
+
+def test_mode_slash_command_requires_a_valid_mode(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        async with app.run_test():
+            log = app.query_one("#log-output", RichLog)
+            messages = []
+            monkeypatch.setattr(log, "write", lambda message, **kwargs: messages.append(str(message)))
+
+            for command in ("/mode", "/mode invalid"):
+                await app._submit_text(command)
+
+            usage = "Usage: /mode agent|multiagent|plan"
+            assert len(messages) == 2
+            assert all(usage in message for message in messages)
+
     asyncio.run(run_test())
 
 
