@@ -26,6 +26,12 @@ from .worker import JobWorkerManager
 
 def _serialize_job(job: dict) -> dict:
     """Serialize job function."""
+    goal = job.get("goal_contract", {})
+    if isinstance(goal, str):
+        try:
+            goal = json.loads(goal)
+        except (TypeError, ValueError):
+            goal = {}
     return {
         "id": job["id"],
         "status": job["status"],
@@ -39,7 +45,8 @@ def _serialize_job(job: dict) -> dict:
         "output": job.get("output"),
         "error": job.get("error"),
         "pending_question": job.get("pending_question"),
-        "scratchpad": job.get("scratchpad", ""),
+        "task_context": job.get("task_context", {}),
+        "goal": goal if isinstance(goal, dict) else {},
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
         "latest_request_tokens": job.get("latest_request_tokens"),

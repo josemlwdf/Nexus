@@ -12,6 +12,7 @@ def _schemas() -> list[dict]:
         "get_capabilities",
         "get_tool_details",
         "invoke_tool",
+        "read_file",
         "list_dir",
         "read_files",
         "unknown_operation",
@@ -43,8 +44,7 @@ def test_provider_sees_five_functions_and_routing_guidance(monkeypatch) -> None:
     )
 
     assert [item["function"]["name"] for item in observed["tools"]] == [
-        "ask_question",
-        "update_scratchpad",
+        "update_task_context",
         "get_capabilities",
         "get_tool_details",
         "invoke_tool",
@@ -54,7 +54,7 @@ def test_provider_sees_five_functions_and_routing_guidance(monkeypatch) -> None:
     )
 
 
-def test_underlying_direct_call_is_rejected_but_proxy_invocation_dispatches(monkeypatch) -> None:
+def test_underlying_direct_call_is_normalized_and_proxy_invocation_dispatches(monkeypatch) -> None:
     provider_calls = 0
     executed: list[tuple[str, dict]] = []
     observed: list[list[dict]] = []
@@ -63,11 +63,11 @@ def test_underlying_direct_call_is_rejected_but_proxy_invocation_dispatches(monk
         nonlocal provider_calls
         observed.append(kwargs["messages"])
         provider_calls += 1
-        target = "list_dir" if provider_calls == 1 else "invoke_tool"
+        target = "read_file" if provider_calls == 1 else "invoke_tool"
         arguments = (
-            {"path": "."}
-            if target == "list_dir"
-            else {"tool_name": "list_dir", "arguments": {"path": "."}}
+            {"path": "./README.md", "encoding": "utf-8"}
+            if target == "read_file"
+            else {"tool_name": "read_file", "arguments": {"path": "./README.md", "encoding": "utf-8"}}
         )
         if provider_calls <= 2:
             return {"choices": [{"message": {"tool_calls": [{
@@ -91,9 +91,70 @@ def test_underlying_direct_call_is_rejected_but_proxy_invocation_dispatches(monk
     )
 
     assert result["status"] == "completed"
-    assert executed == [(json.dumps(["handy-coder", "invoke_tool"]), {
-        "tool_name": "list_dir", "arguments": {"path": "."}
-    })]
-    first_tool_result = next(item for item in observed[1] if item.get("role") == "tool")
-    assert "not a provider-callable tool" in first_tool_result["content"]
-    assert "invoke_tool" in first_tool_result["content"]
+    assert executed == [
+        (json.dumps(["handy-coder", "invoke_tool"]), {
+            "tool_name": "read_file", "arguments": {"path": "./README.md", "encoding": "utf-8"}
+        }),
+        (json.dumps(["handy-coder", "invoke_tool"]), {
+            "tool_name": "read_file", "arguments": {"path": "./README.md", "encoding": "utf-8"}
+        }),
+    ]
+
+
+def test_unknown_handy_coder_name_is_rejected_and_other_server_routes_normally(monkeypatch) -> None:
+    schemas = _schemas() + [{
+        "server": "filesystem", "name": "read_files",
+        "tool_id": json.dumps(["filesystem", "read_files"]),
+        "inputSchema": {"type": "object", "properties": {}},
+    }]
+    executed: list[tuple[str, dict]] = []
+    provider_calls = 0
+    observed: list[list[dict]] = []
+
+    def fake_completion(**kwargs):
+        nonlocal provider_calls
+        observed.append(kwargs["messages"])
+        provider_calls += 1
+        target = "unknown_action" if provider_calls == 1 else "filesystem_read_files"
+        args = {"path": "x"}
+        if provider_calls <= 2:
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": f"call-{provider_calls}", "type": "function",
+                "function": {"name": target, "arguments": json.dumps(args)},
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    loop.run_agent_loop(
+        prompt="route", history=[{"role": "user", "content": "route"}],
+        mcp_tool_schemas=schemas,
+        tool_executor=lambda name, args: executed.append((name, args)) or {"ok": True},
+    )
+    assert executed == [(json.dumps(["filesystem", "read_files"]), {"path": "x"})]
+    rejected = next(item for item in observed[1] if item.get("role") == "tool")
+    assert "not a provider-callable tool" in rejected["content"]
+
+
+def test_parent_agent_restriction_applies_to_normalized_direct_action(monkeypatch) -> None:
+    executed: list[tuple[str, dict]] = []
+
+    provider_calls = 0
+
+    def fake_completion(**kwargs):
+        nonlocal provider_calls
+        provider_calls += 1
+        if provider_calls == 1:
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "list_dir", "arguments": '{"path":"."}'},
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = loop.run_agent_loop(
+        prompt="list", history=[{"role": "user", "content": "list"}],
+        mcp_tool_schemas=_schemas(), tool_executor=lambda name, args: executed.append((name, args)),
+        is_parent_agent=True,
+    )
+    assert executed == []
+    assert any("Only subagents" in str(item.get("content", "")) for item in result["history"] if item.get("role") == "tool")

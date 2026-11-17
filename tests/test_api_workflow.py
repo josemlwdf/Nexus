@@ -7,6 +7,7 @@ import pytest
 
 from agent_backend.app import create_app
 import agent_backend.app.agent.loop as loop_module
+import agent_backend.app.agent.goals as goals_module
 from agent_backend.app.agent.mcp_client import MCPClientManager
 import agent_backend.app.routes as routes
 
@@ -66,7 +67,7 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     assert payload == {
         "servers": [],
         "tools": [],
-        "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_scratchpad"],
+        "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_task_context"],
     }
 
 
@@ -174,7 +175,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                     }
                 ],
                 "tools": ["discovered_tool"],
-                "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_scratchpad"],
+                "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_task_context"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -235,7 +236,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                     }
                 ],
                 "tools": [],
-                "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_scratchpad"],
+                "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_task_context"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -293,6 +294,11 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
 
     monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
     monkeypatch.setattr(loop_module, "completion", _fake_completion)
+    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **kwargs: {
+        "criteria": [{**item, "status": "passed", "evidence": "stubbed evaluator evidence"}
+                     for item in kwargs["contract"].get("criteria", [])],
+        "pending_work": [], "blockers": [], "complete": True,
+    })
 
     _install_test_prompts(config_path)
     app = create_app()
@@ -311,8 +317,8 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             tools_payload = observed_completion_kwargs.get("tools")
             assert isinstance(tools_payload, list)
             assert [item["function"]["name"] for item in tools_payload] == [
-                "ask_question", "update_scratchpad", "get_capabilities",
-                "get_tool_details", "invoke_tool", "change_mode", "spawn_subagent",
+                "update_task_context", "get_capabilities",
+                "get_tool_details", "invoke_tool", "change_mode", "set_thinking_level", "spawn_subagent",
             ]
             assert "Delegate a bounded task" in tools_payload[-1]["function"]["description"]
     finally:
@@ -351,7 +357,7 @@ def test_job_create_get_and_complete_flow(app_client, wait_for_status, monkeypat
     assert listed["history"][-1] == assistant_message
 
 
-def test_scratchpad_is_persisted_and_exposed_by_job_api(
+def test_task_context_patch_is_persisted_and_exposed_by_job_api(
     app_client, wait_for_status, monkeypatch
 ) -> None:
     _, client = app_client
@@ -366,8 +372,8 @@ def test_scratchpad_is_persisted_and_exposed_by_job_api(
                     "id": "call-memory",
                     "type": "function",
                     "function": {
-                        "name": "update_scratchpad",
-                        "arguments": '{"content":"Decision: keep task notes in SQLite"}',
+                        "name": "update_task_context",
+                        "arguments": '{"content":{"decisions":["Use SQLite"]}}',
                     },
                 }],
             }}]}
@@ -379,15 +385,14 @@ def test_scratchpad_is_persisted_and_exposed_by_job_api(
 
     final_job = wait_for_status(client, job_id, {"completed", "failed"})
     assert final_job["status"] == "completed"
-    assert final_job["scratchpad"] == "Decision: keep task notes in SQLite"
-    assert requests[1]["messages"][0]["content"].endswith(
-        'Scratchpad: "Decision: keep task notes in SQLite"'
-    )
+    assert final_job["task_context"]["decisions"] == ["Use SQLite"]
+    assert any("Structured task context" in str(item.get("content", "")) for item in requests[1]["messages"])
 
     fetched = client.get(f"/jobs/{job_id}").get_json()
     listed = client.get("/jobs").get_json()["jobs"][0]
-    assert fetched["scratchpad"] == final_job["scratchpad"]
-    assert listed["scratchpad"] == final_job["scratchpad"]
+    assert fetched["task_context"] == final_job["task_context"]
+    assert "scratchpad" not in fetched
+    assert listed["task_context"] == final_job["task_context"]
 
 
 def test_respond_to_running_job_queues_and_processes_steering(
@@ -429,6 +434,7 @@ def test_respond_to_running_job_queues_and_processes_steering(
     final_job = wait_for_status(client, job_id, {"completed", "failed"})
 
     assert final_job["status"] == "completed"
+    assert final_job["goal"]["objective"] == "first turn"
     assert len(observed_messages) == 2
     assert observed_messages[1][-1] == {
         "role": "user",
@@ -452,6 +458,7 @@ def test_hitl_resume_flow(app_client, wait_for_status) -> None:
 
     paused_job = wait_for_status(client, job_id, {"awaiting_input", "failed"})
     assert paused_job["status"] == "awaiting_input"
+    assert paused_job["goal"]["status"] == "blocked"
 
     respond_response = client.post(
         f"/jobs/{job_id}/respond", json={"response": "the detail is 42"}
@@ -461,6 +468,7 @@ def test_hitl_resume_flow(app_client, wait_for_status) -> None:
 
     resumed_job = wait_for_status(client, job_id, {"completed", "failed"})
     assert resumed_job["status"] == "completed"
+    assert resumed_job["goal"]["status"] == "completed"
     assert "the detail is 42" in resumed_job["output"]
 
 

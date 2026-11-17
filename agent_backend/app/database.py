@@ -1,6 +1,7 @@
 """Module documentation."""
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -109,6 +110,24 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _initial_goal_contract(prompt: str) -> dict[str, Any]:
+    """Infer an initial checklist from explicit request bullets when present."""
+    bullets = []
+    for line in prompt.splitlines():
+        match = re.match(r"\s*(?:[-*•]|\d+[.)])\s+(.+?)\s*$", line)
+        if match and match.group(1).strip():
+            bullets.append(match.group(1).strip().strip("*_` "))
+    criteria_text = bullets or ["Satisfy the user's request"]
+    criteria = [{"id": f"criterion_{index}", "description": text,
+                 "status": "pending", "evidence": None}
+                for index, text in enumerate(criteria_text, 1)]
+    constraints = [text for text in bullets if re.search(
+        r"\b(?:must not|do not|don't|without|unchanged|preserve|keep .* unchanged)\b", text, re.I)]
+    return {"objective": prompt.strip(), "criteria": criteria, "constraints": constraints,
+            "pending_work": ["Complete the request and verify each success criterion"],
+            "stop_reason": None, "status": "active"}
+
+
 def init_db(db_path: str) -> None:
     """Init db function."""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +142,6 @@ def init_db(db_path: str) -> None:
                 error TEXT,
                 pending_question TEXT,
                 pending_tool_call_id TEXT,
-                scratchpad TEXT NOT NULL DEFAULT '',
                 task_context TEXT NOT NULL DEFAULT '{}',
                 context_checkpoint INTEGER NOT NULL DEFAULT 0,
                 thinking_level TEXT,
@@ -134,6 +152,7 @@ def init_db(db_path: str) -> None:
                 selected_categories TEXT NOT NULL DEFAULT '[]',
                 working_path TEXT,
                 workspace_root TEXT NOT NULL DEFAULT '/',
+                goal_contract TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -143,10 +162,6 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN pending_question TEXT")
         if "pending_tool_call_id" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN pending_tool_call_id TEXT")
-        if "scratchpad" not in columns:
-            conn.execute(
-                "ALTER TABLE jobs ADD COLUMN scratchpad TEXT NOT NULL DEFAULT ''"
-            )
         if "task_context" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN task_context TEXT NOT NULL DEFAULT '{}'")
         if "context_checkpoint" not in columns:
@@ -163,6 +178,7 @@ def init_db(db_path: str) -> None:
             ("selected_categories", "TEXT NOT NULL DEFAULT '[]'"),
             ("working_path", "TEXT"),
             ("workspace_root", "TEXT NOT NULL DEFAULT '/'"),
+            ("goal_contract", "TEXT NOT NULL DEFAULT '{}'"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
@@ -170,6 +186,24 @@ def init_db(db_path: str) -> None:
             "UPDATE jobs SET task_context = ? WHERE task_context IS NULL OR task_context = '' OR task_context = '{}'",
             (json.dumps(empty_task_context()),),
         )
+        # One-time compatibility migration: fold old notes into canonical facts,
+        # normalize legacy keys, then clear the obsolete column.
+        from .agent.context import normalize_context
+        has_legacy_scratchpad = "scratchpad" in columns
+        query = "SELECT id,task_context,scratchpad FROM jobs" if has_legacy_scratchpad else "SELECT id,task_context FROM jobs"
+        for row in conn.execute(query):
+            try:
+                raw = json.loads(row["task_context"] or "{}")
+            except (TypeError, ValueError):
+                raw = {}
+            ctx = normalize_context(raw)
+            note = (row["scratchpad"] or "").strip() if has_legacy_scratchpad else ""
+            if note and note not in ctx["project_facts"]:
+                ctx["project_facts"].append(note)
+            conn.execute("UPDATE jobs SET task_context=? WHERE id=?",
+                         (json.dumps(ctx, ensure_ascii=False), row["id"]))
+        if has_legacy_scratchpad:
+            conn.execute("ALTER TABLE jobs DROP COLUMN scratchpad")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS steering_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -271,14 +305,28 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
     job_id = str(uuid.uuid4())
     history: list = [{"role": "user", "content": prompt}]
     initial_thinking_level = thinking_level
+    goal_contract = _initial_goal_contract(prompt) if mode == "agent" else {}
+    task_context = empty_task_context()
 
     with _DB_LOCK, db_connection(db_path) as conn:
+        previous = conn.execute(
+            "SELECT task_context FROM jobs WHERE workspace_root=? AND parent_job_id IS NULL "
+            "ORDER BY updated_at DESC LIMIT 1", (workspace_root,),
+        ).fetchone()
+        if previous:
+            try:
+                previous_context = json.loads(previous["task_context"] or "{}")
+            except (TypeError, ValueError):
+                previous_context = {}
+            if isinstance(previous_context, dict):
+                task_context["project_facts"] = list(previous_context.get("project_facts") or [])
+                task_context["workspace"] = workspace_root
         conn.execute(
             """
-            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, mode, workspace_root, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, mode, workspace_root, goal_contract, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
             """,
-            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(empty_task_context()), initial_thinking_level, mode, workspace_root, now, now),
+            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(task_context), initial_thinking_level, mode, workspace_root, json.dumps(goal_contract), now, now),
         )
 
     return {
@@ -290,8 +338,7 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
         "error": None,
         "pending_question": None,
         "pending_tool_call_id": None,
-        "scratchpad": "",
-        "task_context": empty_task_context(),
+        "task_context": task_context,
         "context_checkpoint": 0,
         "thinking_level": initial_thinking_level,
         "thinking_level_overridden": False,
@@ -302,6 +349,7 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
         "selected_categories": [],
         "working_path": None,
         "workspace_root": workspace_root,
+        "goal_contract": goal_contract,
         "created_at": now,
         "updated_at": now,
     }
@@ -320,17 +368,33 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     job["task_context"] = json.loads(job.get("task_context") or "{}") or empty_task_context()
     job["pending_question"] = json.loads(job["pending_question"]) if job.get("pending_question") else None
     job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
+    job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
     job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
     job.update(job_token_usage(db_path, job_id))
     return job
 
 
+def update_goal_contract(db_path: str, job_id: str, contract: dict[str, Any]) -> None:
+    """Persist the active goal lifecycle state independently from audit history."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("UPDATE jobs SET goal_contract=?,updated_at=? WHERE id=?",
+                     (json.dumps(contract, ensure_ascii=False), _utc_now_iso(), job_id))
+
+
 def update_job_mode(db_path: str, job_id: str, mode: str) -> dict[str, Any] | None:
     """Persist a conversation mode selection."""
     with _DB_LOCK, db_connection(db_path) as conn:
-        cursor = conn.execute("UPDATE jobs SET mode=?, updated_at=? WHERE id=?", (mode, _utc_now_iso(), job_id))
-        if not cursor.rowcount:
+        existing = conn.execute("SELECT prompt,goal_contract FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not existing:
             return None
+        if mode != "agent":
+            cursor = conn.execute("UPDATE jobs SET mode=?,goal_contract='{}',updated_at=? WHERE id=?", (mode, _utc_now_iso(), job_id))
+        else:
+            contract = json.loads(existing["goal_contract"] or "{}")
+            if not contract:
+                contract = _initial_goal_contract(existing["prompt"])
+            cursor = conn.execute("UPDATE jobs SET mode=?,goal_contract=?,updated_at=? WHERE id=?",
+                                  (mode, json.dumps(contract, ensure_ascii=False), _utc_now_iso(), job_id))
     return get_job(db_path, job_id)
 
 
@@ -361,16 +425,18 @@ def create_subagent_job(
     normalized_categories = sorted(set(category.strip() for category in selected_categories))
     history = [{"role": "user", "content": goal}]
     with _DB_LOCK, db_connection(db_path) as conn:
-        if not conn.execute("SELECT 1 FROM jobs WHERE id = ?", (parent_job_id,)).fetchone():
+        parent = conn.execute("SELECT mode FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
+        if not parent:
             raise ValueError("parent_job_not_found")
+        goal_contract = _initial_goal_contract(goal.strip()) if parent["mode"] == "agent" else {}
         conn.execute(
             """INSERT INTO jobs(
                 id,status,prompt,history,output,error,task_context,context_checkpoint,
-                thinking_level,parent_job_id,parent_status,selected_categories,working_path,created_at,updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                thinking_level,parent_job_id,parent_status,selected_categories,working_path,goal_contract,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (child_id, "queued", goal.strip(), json.dumps(history), None, None,
              json.dumps(empty_task_context()), 0, thinking_level, parent_job_id, "active",
-             json.dumps(normalized_categories), working_path, now, now),
+             json.dumps(normalized_categories), working_path, json.dumps(goal_contract), now, now),
         )
     return {
         "id": child_id, "status": "queued", "prompt": goal.strip(),
@@ -378,6 +444,7 @@ def create_subagent_job(
         "thinking_level": thinking_level, "parent_job_id": parent_job_id,
         "parent_status": "active", "outstanding_jobs": [],
         "selected_categories": normalized_categories, "working_path": working_path,
+        "goal_contract": goal_contract,
         "created_at": now, "updated_at": now,
     }
 
@@ -448,7 +515,7 @@ def append_subagent_summary(
     """Store one child result as internal parent context, guarded against duplicates."""
     with _DB_LOCK, db_connection(db_path) as conn:
         child = conn.execute(
-            "SELECT j.parent_job_id,j.status,j.error,j.output,j.prompt,"
+            "SELECT j.parent_job_id,j.status,j.error,j.output,j.prompt,j.goal_contract,"
             "(SELECT agent_id FROM execution_registry WHERE conversation_id=? AND child_job_id=j.id) AS agent_id "
             "FROM jobs j WHERE j.id=?", (parent_job_id, child_job_id)
         ).fetchone()
@@ -483,6 +550,25 @@ def append_subagent_summary(
         else:
             agent_id = int(child["agent_id"])
         detail = summary or child["output"] or child["error"] or "No summary returned."
+        try:
+            child_goal = json.loads(child["goal_contract"] or "{}")
+        except (TypeError, ValueError):
+            child_goal = {}
+        if isinstance(child_goal, dict) and child_goal.get("status") == "blocked":
+            blockers = child_goal.get("blockers") or []
+            detail = f"Child goal blocked. Blockers: {json.dumps(blockers, ensure_ascii=False)}\n{detail}"
+        context_row = conn.execute("SELECT task_context FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
+        try:
+            task_context = json.loads(context_row["task_context"] or "{}") if context_row else empty_task_context()
+        except (TypeError, ValueError):
+            task_context = empty_task_context()
+        subagent_results = task_context.setdefault("subagents", [])
+        concise_result = f"id {agent_id}: {str(detail).strip()[:500]}"
+        subagent_results[:] = [x for x in subagent_results if not (isinstance(x, str) and x.startswith(f"id {agent_id}:"))]
+        subagent_results.append(concise_result)
+        task_context["subagents"] = subagent_results[-50:]
+        completed = task_context.setdefault("completed_work", [])
+        completed.append(f"Subagent {agent_id} returned a result")
         history.append({
             "role": "assistant",
             "system_type": "subagent_result",
@@ -494,8 +580,8 @@ def append_subagent_summary(
         # explicitly requeues stale parents after collecting child failures.
         next_status = parent["status"]
         conn.execute(
-            "UPDATE jobs SET history=?,status=?,updated_at=? WHERE id=?",
-            (json.dumps(history), next_status, _utc_now_iso(), parent_job_id),
+            "UPDATE jobs SET history=?,task_context=?,status=?,updated_at=? WHERE id=?",
+            (json.dumps(history), json.dumps(task_context, ensure_ascii=False), next_status, _utc_now_iso(), parent_job_id),
         )
         return True
 
@@ -1068,22 +1154,13 @@ def update_job(
         conn.execute("UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?", (now, now, status, error, job_id, job_id))
 
 
-def update_job_scratchpad(db_path: str, job_id: str, content: str) -> None:
-    """Persist the complete task-scoped scratchpad replacement."""
-    with _DB_LOCK, db_connection(db_path) as conn:
-        cursor = conn.execute(
-            "UPDATE jobs SET scratchpad = ?, updated_at = ? WHERE id = ?",
-            (content, _utc_now_iso(), job_id),
-        )
-        if cursor.rowcount == 0:
-            raise ValueError("job_not_found")
-
-
 def empty_task_context() -> dict[str, Any]:
-    return {key: ([] if key != "goal" else "") for key in (
-        "goal", "facts", "decisions", "files_inspected", "files_modified",
-        "completed_actions", "errors_and_blockers", "pending_actions", "important_tool_results"
-    )}
+    return {
+        "goal": "", "acceptance_criteria": [], "constraints": [], "decisions": [],
+        "workspace": "", "project_facts": [], "files_changed": [], "interfaces": [],
+        "completed_work": [], "verification": [], "pending_work": [], "blockers": [],
+        "subagents": [],
+    }
 
 
 def update_task_context(db_path: str, job_id: str, context: dict[str, Any], checkpoint: int) -> None:
@@ -1133,6 +1210,7 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
         job["task_context"] = json.loads(job.get("task_context") or "{}") or empty_task_context()
         job["pending_question"] = json.loads(job["pending_question"]) if job.get("pending_question") else None
         job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
+        job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
         job["outstanding_jobs"] = list_child_job_snapshots(db_path, job["id"])
         job.update(job_token_usage(db_path, job["id"]))
         jobs.append(job)

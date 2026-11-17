@@ -24,7 +24,7 @@ def run_subagent_process(
     conversation_id: str | None = None,
 ) -> None:
     """Run one child in its own process, persisting its final result."""
-    from ..database import get_job, update_job
+    from ..database import get_job, update_job, update_goal_contract, record_model_request, update_model_request_usage
     from .loop import run_agent_loop
 
     child = get_job(db_path, child_job_id)
@@ -46,26 +46,68 @@ def run_subagent_process(
                         raise RuntimeError(response["error"])
                     return response.get("result")
 
-        result = run_agent_loop(
-            prompt=child["prompt"],
-            history=child["history"],
-            model=model,
-            provider=provider,
-            llm_providers=llm_providers,
-            # Children inherit the parent's complete MCP tool surface. Handy
-            # Coder's invoke_tool dispatcher is the supported way to reach its
-            # underlying operations, and must remain available for every
-            # category rather than being narrowed to spawn-time selections.
-            mcp_tools=mcp_tools,
-            mcp_tool_schemas=mcp_tool_schemas,
-            tool_executor=call_parent_tool,
-            thinking_level=child.get("thinking_level"),
-            context_budget_tokens=context_budget_tokens,
-            agent_prompt=agent_prompt,
-            is_parent_agent=False,
-            execution_registry_callback=lambda arguments: call_parent_tool("manage_execution_registry", arguments),
-            execution_registry_conversation_id=conversation_id,
-        )
+        current_history = child["history"]
+        contract = child.get("goal_contract") or {}
+        while True:
+            result = run_agent_loop(
+                prompt=child["prompt"],
+                history=current_history,
+                model=model,
+                provider=provider,
+                llm_providers=llm_providers,
+                # Children inherit the parent's complete MCP tool surface. Handy
+                # Coder's invoke_tool dispatcher is the supported way to reach its
+                # underlying operations, and must remain available for every
+                # category rather than being narrowed to spawn-time selections.
+                mcp_tools=mcp_tools,
+                mcp_tool_schemas=mcp_tool_schemas,
+                tool_executor=call_parent_tool,
+                thinking_level=child.get("thinking_level"),
+                context_budget_tokens=context_budget_tokens,
+                agent_prompt=agent_prompt,
+                is_parent_agent=False,
+                execution_registry_callback=lambda arguments: call_parent_tool("manage_execution_registry", arguments),
+                execution_registry_conversation_id=conversation_id,
+            )
+            if result.get("status") != "completed" or not contract:
+                break
+            from .goals import evaluate_goal
+            evaluation_entry = next((entry for entry in llm_providers
+                                     if entry.get("id") == result.get("selected_model")),
+                                    llm_providers[0] if llm_providers else {"model": model, "provider": provider})
+            evaluation_api_key = evaluation_entry.get("api_key")
+            if not evaluation_api_key and evaluation_entry.get("api_key_env"):
+                evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
+            evaluation = evaluate_goal(
+                model=evaluation_entry.get("model", model), provider=evaluation_entry.get("provider", provider),
+                contract=contract, task_context=child.get("task_context"),
+                api_key=evaluation_api_key, api_base=evaluation_entry.get("base_url"),
+                history=result.get("history", current_history),
+                request_recorder=lambda request: record_model_request(
+                    db_path, child_job_id, request["model"], request,
+                    input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
+                    request_type="goal_evaluator"),
+                usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(
+                    db_path, request_id, input_tokens=input_tokens, output_tokens=output_tokens),
+            )
+            contract.update(criteria=evaluation["criteria"], pending_work=evaluation["pending_work"],
+                            blockers=evaluation["blockers"],
+                            status="completed" if evaluation["complete"] else "active")
+            update_goal_contract(db_path, child_job_id, contract)
+            if evaluation["complete"]:
+                break
+            if evaluation["blockers"]:
+                blocker = evaluation["blockers"][0]
+                question = blocker.get("question") if isinstance(blocker, dict) else str(blocker)
+                contract.update(status="blocked", stop_reason="decision_required")
+                update_goal_contract(db_path, child_job_id, contract)
+                result.update(status="awaiting_input", output=question or "Parent input is required.",
+                              pending_question={"question": question or "Parent input is required.", "options": []})
+                break
+            current_history = result.get("history", current_history)
+            pending = "; ".join(str(item) for item in contract["pending_work"] if item)
+            current_history.append({"role": "system", "content": f"Continue delegated work. Remaining: {pending or 'verify the task against its criterion'}"})
+            update_job(db_path, child_job_id, status="running", history=current_history, error=None)
         status = result.get("status", "failed")
         if status not in {"completed", "failed", "awaiting_input", "cancelled"}:
             status = "failed"

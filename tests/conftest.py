@@ -11,11 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_backend.app import create_app
 import agent_backend.app.agent.loop as loop
+import agent_backend.app.agent.goals as goals
 
 
 @pytest.fixture
 def app_client(tmp_path, monkeypatch) -> None:
     """App client function."""
+    monkeypatch.setattr(goals, "evaluate_goal", lambda **kwargs: {
+        "criteria": [{**item, "status": "passed", "evidence": "stubbed evaluator evidence"}
+                     for item in kwargs["contract"].get("criteria", [])],
+        "pending_work": [], "blockers": [], "complete": True,
+    })
     monkeypatch.setattr(
         loop,
         "completion",

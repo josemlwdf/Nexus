@@ -454,6 +454,12 @@ class NexusHttpMixin:
 
     def _to_job_state(self, payload: dict[str, Any]) -> JobState:
         """Normalize API payload into JobState."""
+        raw_goal = payload.get("goal")
+        if isinstance(raw_goal, str):
+            try:
+                raw_goal = json.loads(raw_goal)
+            except (TypeError, ValueError):
+                raw_goal = {}
         return JobState(
             id=str(payload["id"]),
             status=str(payload.get("status", "unknown")),
@@ -471,4 +477,5 @@ class NexusHttpMixin:
             parent_status=str(payload.get("parent_status", "active")),
             outstanding_jobs=list(payload.get("outstanding_jobs", [])),
             mode=str(payload.get("mode", "agent")),
+            goal=dict(raw_goal) if isinstance(raw_goal, dict) else {},
         )

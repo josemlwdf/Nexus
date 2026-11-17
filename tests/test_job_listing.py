@@ -48,6 +48,8 @@ def test_list_jobs_returns_newest_first_with_history(tmp_path) -> None:
 
     assert [job["id"] for job in jobs] == [second["id"], first["id"]]
     assert jobs[1]["history"][-1] == {"role": "assistant", "content": "done"}
+    assert isinstance(jobs[0]["goal_contract"], dict)
+    assert jobs[0]["goal_contract"]["objective"] == "second"
 
 
 def test_list_jobs_respects_limit(tmp_path) -> None:
@@ -136,6 +138,8 @@ def test_jobs_endpoint_lists_persisted_jobs(app_client, wait_for_status) -> None
     assert jobs[0]["history"][0] == {"role": "user", "content": "hello list"}
     assert jobs[0]["parent_status"] == "active"
     assert jobs[0]["outstanding_jobs"] == []
+    assert isinstance(jobs[0]["goal"], dict)
+    assert jobs[0]["goal"]["objective"] == "hello list"
 
 
 def test_job_endpoint_exposes_parent_and_child_execution_state(app_client) -> None:
@@ -260,3 +264,21 @@ def test_tui_marks_running_parent_waiting_for_children(monkeypatch) -> None:
                 assert job.status == status
 
     asyncio.run(run_test())
+
+
+def test_to_job_state_handles_string_and_dict_goal() -> None:
+    """TUI _to_job_state should normalize string, dict, or missing goal payloads."""
+    app = NexusTUI(_settings())
+
+    dict_state = app._to_job_state({"id": "1", "goal": {"objective": "dict-goal"}})
+    assert dict_state.goal == {"objective": "dict-goal"}
+
+    str_state = app._to_job_state({"id": "2", "goal": '{"objective": "str-goal"}'})
+    assert str_state.goal == {"objective": "str-goal"}
+
+    none_state = app._to_job_state({"id": "3", "goal": None})
+    assert none_state.goal == {}
+
+    invalid_state = app._to_job_state({"id": "4", "goal": "not-valid-json"})
+    assert invalid_state.goal == {}
+

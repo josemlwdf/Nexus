@@ -32,6 +32,11 @@ def _label_text(label) -> str:
         return button_label
     if hasattr(button_label, "plain"):
         return button_label.plain
+    if hasattr(label, "render"):
+        rendered = label.render()
+        if hasattr(rendered, "plain"):
+            return str(rendered.plain)
+        return str(rendered)
     content = getattr(label, "renderable", getattr(label, "_content", ""))
     return content.plain if hasattr(content, "plain") else str(content)
 

@@ -38,11 +38,21 @@ def test_root_tools_formatting() -> None:
     assert "invoke_tool" in msg
 
 
-def test_scratchpad_tool_is_not_shown_in_conversation_tool_notices() -> None:
-    """Scratchpad updates are task state, not user-facing tool activity."""
-    assert format_tool_usage_system_message(
-        "update_scratchpad", {"content": "private task notes"}
-    ) == ""
+def test_scratchpad_tool_notice_shows_bounded_update_snippet() -> None:
+    message = format_tool_usage_system_message(
+        "update_task_context", {"content": "private task notes"}
+    )
+    assert Text.from_markup(message).plain == (
+        "NEXUS used native-tool / update_task_context: private task notes"
+    )
+
+    long_message = format_tool_usage_system_message(
+        "update_task_context", {"content": "x" * 200}
+    )
+    plain = Text.from_markup(long_message).plain
+    snippet = plain.rsplit(": ", 1)[1]
+    assert len(snippet) == 100
+    assert snippet.endswith("...")
 
 
 def test_nested_invoke_tool_dispatch() -> None:

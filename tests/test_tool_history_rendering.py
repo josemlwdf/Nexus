@@ -50,6 +50,14 @@ def test_persisted_events_render_once_by_id_and_hide_raw_results(monkeypatch) ->
                 },
                 _tool_call("call-error"),
                 _tool_call("call-ok"),
+                {
+                    "id": "scratchpad-call",
+                    "type": "function",
+                    "function": {
+                        "name": "update_scratchpad",
+                        "arguments": json.dumps({"content": "[stored in job scratchpad]"}),
+                    },
+                },
             ],
         },
         {"role": "tool", "tool_call_id": "capabilities", "content": json.dumps({"tools": ["terminal_exec"]})},
@@ -64,6 +72,19 @@ def test_persisted_events_render_once_by_id_and_hide_raw_results(monkeypatch) ->
             ],
         },
         {"role": "tool", "tool_call_id": "call-ok", "content": json.dumps({"exit_code": 0, "stdout": "PRIVATE SUCCESS BODY"})},
+        {"role": "tool", "tool_call_id": "scratchpad-call", "content": json.dumps({"status": "updated", "characters": 15})},
+        {
+            "role": "system",
+            "system_type": "tool_usage",
+            "events": [
+                {
+                    "tool_call_id": "scratchpad-call",
+                    "name": "update_scratchpad",
+                    "arguments": {"content": "Decision: retain SQLite"},
+                    "status": "SUCCESS",
+                }
+            ],
+        },
         {"role": "assistant", "content": "Done"},
     ]
     job = app._to_job_state({"id": "persisted", "status": "completed", "prompt": "Check this project", "history": history})
@@ -99,8 +120,9 @@ def test_persisted_events_render_once_by_id_and_hide_raw_results(monkeypatch) ->
     assert body.count("get_capabilities") == 1
     assert body.count("terminal_exec") == 2
     assert body.count("✗ ERROR") == 1
-    assert body.count("✓ SUCCESS") == 2
+    assert body.count("✓ SUCCESS") == 3
     assert body.count("python --version") == 2
+    assert "native-tool / update_scratchpad: Decision: retain SQLite" in body
     assert "PRIVATE ERROR BODY" not in body
     assert "PRIVATE SUCCESS BODY" not in body
 

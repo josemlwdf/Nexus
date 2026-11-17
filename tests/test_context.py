@@ -7,9 +7,9 @@ import pytest
 from agent_backend.app.agent import context as task_context
 
 
-def test_compaction_summarizes_complete_prefix_and_carries_existing_state(monkeypatch):
+def test_compaction_updates_prior_context_with_only_checkpoint_delta(monkeypatch):
     prior = task_context.empty_context()
-    prior["facts"] = ["SQLite is used"]
+    prior["project_facts"] = ["SQLite is used"]
     history = [
         {"role": "user", "content": f"old-{i}"} for i in range(4)
     ] + [{"role": "assistant", "content": "answer"}] + [
@@ -17,7 +17,7 @@ def test_compaction_summarizes_complete_prefix_and_carries_existing_state(monkey
     ]
     observed = []
     result = task_context.empty_context()
-    result["facts"] = ["SQLite is used", "new finding"]
+    result["project_facts"] = ["SQLite is used", "new finding"]
 
     def completion(**kwargs):
         observed.append(kwargs)
@@ -28,51 +28,53 @@ def test_compaction_summarizes_complete_prefix_and_carries_existing_state(monkey
     updated, checkpoint = task_context.compact_if_needed(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
-        context=prior, checkpoint=0, history=history, scratchpad="keep this note", budget=20,
+        context=prior, checkpoint=0, history=history, budget=20,
     )
 
     assert checkpoint == 5
-    assert updated["facts"] == ["SQLite is used"]
-    assert updated["summaries"][0]["facts"] == ["SQLite is used", "new finding"]
+    assert updated["project_facts"] == ["SQLite is used", "new finding"]
+    assert "summaries" not in updated
     prompt = observed[0]["messages"][0]["content"]
-    assert "SQLite is used" not in prompt
+    assert "SQLite is used" in prompt
+    assert "old-0" in prompt
     assert "keep this note" not in prompt
     assert "recent-0" not in prompt
     assert len(history) == 11
 
 
-def test_summary_stack_consolidates_on_fourth_compaction(monkeypatch):
+def test_successive_compactions_keep_prior_context_without_summary_stack(monkeypatch):
     monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: 99999)
     observed = []
 
     def completion(**kwargs):
-        observed.append(kwargs["messages"][0]["content"])
+        prompt = kwargs["messages"][0]["content"]
+        observed.append(prompt)
         result = task_context.empty_context()
-        result["facts"] = [f"summary-{len(observed)}"]
+        if "fact-1" in prompt:
+            result["project_facts"] = ["fact-1", "fact-2"]
+            result["decisions"] = ["decision-1", "decision-2"]
+        else:
+            result["project_facts"] = ["fact-1"]
+            result["decisions"] = ["decision-1"]
         return {"choices": [{"message": {"content": json.dumps(result)}}]}
 
     monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
     context = task_context.empty_context()
-    history = []
-    checkpoint = 0
-    for i in range(4):
-        history = ([{"role": "user", "content": f"segment-{i}"}] * 5
-                   + [{"role": "assistant", "content": f"done-{i}"}]
+    for turn in (1, 2):
+        history = ([{"role": "user", "content": f"new-{turn}"}] * 5
+                   + [{"role": "assistant", "content": f"done-{turn}"}]
                    + [{"role": "user", "content": f"recent-{j}"} for j in range(6)])
         context, checkpoint = task_context.compact_if_needed(
             model_entry={"provider": "openai", "model": "gpt-x"},
             providers=[{"provider": "openai", "model": "gpt-x"}], context=context,
-            checkpoint=0, history=history, scratchpad="", budget=1,
+            checkpoint=0, history=history, budget=1,
         )
         assert checkpoint == 6
-        if i < 3:
-            assert len(context["summaries"]) == i + 1
-            assert "summary-" not in observed[i]
-        else:
-            assert "summary-1" in observed[i]
-            assert "summary-2" in observed[i]
-            assert "summary-3" in observed[i]
-            assert len(context["summaries"]) == 1
+    assert context["project_facts"] == ["fact-1", "fact-2"]
+    assert context["decisions"] == ["decision-1", "decision-2"]
+    assert "new-1" not in observed[1]
+    assert "fact-1" in observed[1]
+    assert "summaries" not in context
 
 
 @pytest.mark.parametrize(("model_entry", "expected"), [
@@ -85,7 +87,7 @@ def test_trigger_uses_active_model_limit(monkeypatch, model_entry, expected):
     monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: observed.append(kwargs["model"]) or expected)
     context, checkpoint = task_context.compact_if_needed(
         model_entry=model_entry, providers=[model_entry], context=task_context.empty_context(),
-        checkpoint=0, history=[{"role": "user", "content": "one"}], scratchpad="",
+        checkpoint=0, history=[{"role": "user", "content": "one"}],
         budget=999999,
     )
     assert checkpoint == 0
@@ -106,7 +108,7 @@ def test_compaction_does_not_orphan_tool_results(monkeypatch):
     _, checkpoint = task_context.compact_if_needed(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
-        context=task_context.empty_context(), checkpoint=0, history=history, scratchpad="", budget=1,
+        context=task_context.empty_context(), checkpoint=0, history=history, budget=1,
     )
     assert checkpoint == 4
 
@@ -119,7 +121,7 @@ def test_failed_summary_keeps_checkpoint_for_pruning_fallback(monkeypatch):
     updated, checkpoint = task_context.compact_if_needed(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
-        context=original, checkpoint=0, history=history, scratchpad="", budget=1,
+        context=original, checkpoint=0, history=history, budget=1,
     )
     assert updated == original
     assert checkpoint == 0
@@ -153,10 +155,40 @@ def test_compaction_maps_thinking_level_and_records_effective_level(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
         context=task_context.empty_context(), checkpoint=0, history=history,
-        scratchpad="", budget=1, thinking_level=level, recorder=recorded.append,
+        budget=1, thinking_level=level, recorder=recorded.append,
     )
 
     assert {key: observed[0].get(key) for key in expected_kwargs} == expected_kwargs
     thinking_args = {key for key in ("think", "reasoning_effort") if key in observed[0]}
     assert thinking_args == set(expected_kwargs)
     assert recorded[0]["thinking_level"] == (level or "default")
+
+
+def test_empty_context_contains_plan():
+    ctx = task_context.empty_context()
+    assert "plan" in ctx
+    assert ctx["plan"] == []
+
+
+def test_normalize_context_preserves_custom_keys_and_coerces_single_strings():
+    raw = {
+        "goal": "ship feature",
+        "plan": "step 1: inspect code",
+        "decisions": "use sqlite",
+        "notes": "arbitrary note",
+        "custom_state": {"nested": True, "count": 1},
+    }
+    normalized = task_context.normalize_context(raw)
+    assert normalized["goal"] == "ship feature"
+    assert normalized["plan"] == ["step 1: inspect code"]
+    assert normalized["decisions"] == ["use sqlite"]
+    assert normalized["notes"] == "arbitrary note"
+    assert normalized["custom_state"] == {"nested": True, "count": 1}
+
+
+def test_valid_context_accepts_custom_keys_alongside_canonical_fields():
+    ctx = task_context.empty_context()
+    ctx["custom_meta"] = {"author": "agent"}
+    ctx["custom_flag"] = True
+    assert task_context._valid_context(ctx) is True
+

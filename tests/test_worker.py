@@ -2,6 +2,7 @@
 
 from agent_backend.app.agent.mcp_client import MCPClientManager
 import agent_backend.app.agent.loop as loop_module
+import agent_backend.app.agent.goals as goals_module
 from agent_backend.app.database import (
     create_job,
     create_subagent_job,
@@ -254,6 +255,11 @@ def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> Non
         "completion",
         lambda **_kwargs: {"choices": [{"message": {"content": ""}}]},
     )
+    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **kwargs: {
+        "criteria": [{**item, "status": "passed", "evidence": "mocked evidence"}
+                     for item in kwargs["contract"].get("criteria", [])],
+        "pending_work": [], "blockers": [], "complete": True,
+    })
     db_path, manager = _make_manager(tmp_path)
     job = create_job(db_path, prompt="normal prompt")
 
@@ -505,12 +511,12 @@ def test_run_job_passes_configured_provider_to_agent_loop(
     def _fake_run_agent_loop(
         *, prompt, history, model, provider, mcp_tools,
         llm_providers=None, mcp_tool_schemas=None, tool_executor=None,
-        steering_message_consumer=None, scratchpad="", scratchpad_updater=None,
+        steering_message_consumer=None, scratchpad_updater=None,
         model_request_recorder=None, history_updater=None, progress_publisher=None, **kwargs,
     ) -> dict:  # noqa: ANN001
         """Fake agent loop function."""
         del prompt, history, llm_providers, mcp_tool_schemas
-        del tool_executor, steering_message_consumer, scratchpad, scratchpad_updater
+        del tool_executor, steering_message_consumer
         del model_request_recorder
         del history_updater, progress_publisher
         del kwargs
@@ -547,13 +553,13 @@ def test_run_job_for_resumed_conversation_sends_full_history_to_agent_loop(
     def _fake_run_agent_loop(
         *, prompt, history, model, provider, mcp_tools,
         llm_providers=None, mcp_tool_schemas=None, tool_executor=None,
-        steering_message_consumer=None, scratchpad="", scratchpad_updater=None,
+        steering_message_consumer=None, scratchpad_updater=None,
         model_request_recorder=None, history_updater=None, progress_publisher=None, **kwargs,
     ) -> dict:  # noqa: ANN001
         """Capture incoming history and return an assistant reply."""
         del prompt, model, provider, mcp_tools, llm_providers
         del mcp_tool_schemas, tool_executor, steering_message_consumer
-        del scratchpad, scratchpad_updater
+
         del model_request_recorder
         del history_updater, progress_publisher
         del kwargs
@@ -580,46 +586,15 @@ def test_run_job_for_resumed_conversation_sends_full_history_to_agent_loop(
     ]
 
 
-def test_scratchpad_persists_across_internal_worker_cycles(
-    tmp_path, monkeypatch
-) -> None:
-    db_path, manager = _make_manager(tmp_path)
-    job = create_job(db_path, prompt="first turn")
-    seen_scratchpads = []
-
-    def fake_run_agent_loop(*, prompt, history, scratchpad, scratchpad_updater, **kwargs):
-        del prompt, kwargs
-        seen_scratchpads.append(scratchpad)
-        if len(seen_scratchpads) == 1:
-            scratchpad_updater("Known fact: this task uses SQLite")
-            submit_human_response(db_path, job["id"], "continue")
-            return {
-                "status": "completed",
-                "history": history + [{"role": "assistant", "content": "first answer"}],
-                "output": "first answer",
-                "error": None,
-            }
-        return {
-            "status": "completed",
-            "history": history + [{"role": "assistant", "content": "second answer"}],
-            "output": "second answer",
-            "error": None,
-        }
-
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
-    manager._run_job(job["id"])
-
-    assert seen_scratchpads == ["", "Known fact: this task uses SQLite"]
-    stored = get_job(db_path, job["id"])
-    assert stored is not None
-    assert stored["scratchpad"] == "Known fact: this task uses SQLite"
-    assert stored["status"] == "completed"
-
-
 def test_run_job_restarts_cycle_when_message_arrives_during_final_completion(
     tmp_path, monkeypatch
 ) -> None:
     db_path, manager = _make_manager(tmp_path)
+    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **kwargs: {
+        "criteria": [{**item, "status": "passed", "evidence": "mocked evidence"}
+                     for item in kwargs["contract"].get("criteria", [])],
+        "pending_work": [], "blockers": [], "complete": True,
+    })
     job = create_job(db_path, prompt="first turn")
     seen_histories = []
 

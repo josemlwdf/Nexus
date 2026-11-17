@@ -73,9 +73,6 @@ def format_tool_usage_system_message(
                 tool_name = next((name.strip() for name in legacy_names if isinstance(name, str) and name.strip()), tool_name)
         except (TypeError, ValueError):
             pass
-    if tool_name == "update_scratchpad":
-        return ""
-
     # MCP client tool IDs are serialized server/name pairs.
     mcp_server = None
     try:
@@ -111,7 +108,7 @@ def format_tool_usage_system_message(
         mcp_server = mcp_server or "handy-coder"
     elif not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
         mcp_server = "handy-coder"
-    source = mcp_server or "nativetool"
+    source = mcp_server or ("native-tool" if tool_name == "update_task_context" else "nativetool")
 
     # Select the most useful identifying argument for the called operation.
     candidates = [
@@ -122,7 +119,14 @@ def format_tool_usage_system_message(
     main_key = next((key for key in candidates if args.get(key)), None)
     if main_key is None and args:
         main_key = next(iter(args))
-    if main_key is None:
+    if tool_name == "update_task_context" and "content" in args:
+        # The call event already stores at most 100 characters; this limit also
+        # protects rendering of older histories that may contain the full value.
+        value = str(args["content"])
+        if len(value) > 100:
+            value = value[:97] + "..."
+        parameter = value or "empty context patch"
+    elif main_key is None:
         parameter = "no parameters"
     else:
         value = args[main_key]

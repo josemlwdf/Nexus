@@ -131,9 +131,9 @@ curl -sS -X POST http://127.0.0.1:8000/jobs/<job_id>/respond \
 
 The same endpoint accepts messages while a job is running and returns `steering_queued: true`. Messages are stored in FIFO order and appended to the conversation before its next LLM request. If the current turn finishes first, the worker automatically starts another turn with the queued messages.
 
-Each job also has a persistent scratchpad for concise task facts, constraints, decisions, open questions, and progress. The agent can replace it with the built-in `update_scratchpad` tool (up to 12,000 characters); an empty value clears it. Scratchpad state survives job resumes and backend restarts, is included in subsequent model requests as untrusted task data, and is returned as the read-only `scratchpad` field by `GET /jobs/<job_id>` and `GET /jobs`. It is deleted with its job and is not shown in the TUI conversation. It is intended for task state, not private chain-of-thought.
+Each job has one persistent structured task context. The agent patches it at meaningful milestones with `update_task_context`; directly observable tool outcomes are recorded concisely by the application. Full conversation and tool history remain in SQLite for audit and recovery, while model requests receive the canonical context and a bounded recent message window. The job API exposes the context as `task_context`.
 
-See [docs/SCRATCHPAD.md](docs/SCRATCHPAD.md) for the scratchpad lifecycle, prompt behavior, limits, and design tradeoffs.
+See [docs/TASK_CONTEXT.md](docs/TASK_CONTEXT.md) for task context lifecycle and migration details.
 
 ### List stored jobs — `GET /jobs?limit=50`
 

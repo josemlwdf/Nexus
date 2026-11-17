@@ -15,7 +15,6 @@ from agent_backend.app.database import (
     record_model_request,
     submit_human_response,
     update_job,
-    update_job_scratchpad,
 )
 
 
@@ -32,7 +31,7 @@ def test_create_and_get_job_roundtrip(tmp_path) -> None:
     assert fetched["status"] == "queued"
     assert fetched["history"][0]["content"] == "p1"
     assert fetched["context_checkpoint"] == 0
-    assert fetched["task_context"]["facts"] == []
+    assert fetched["task_context"]["project_facts"] == []
 
 
 def test_init_db_migrates_existing_jobs_to_agent_mode(tmp_path) -> None:
@@ -44,6 +43,7 @@ def test_init_db_migrates_existing_jobs_to_agent_mode(tmp_path) -> None:
     migrated = get_job(db_path, "legacy-id")
     assert migrated is not None
     assert migrated["mode"] == "agent"
+    assert migrated["goal_contract"] == {}
 
 
 def test_update_job_does_not_persist_internal_control_guidance(tmp_path) -> None:
@@ -249,12 +249,28 @@ def test_init_db_migrates_existing_jobs_table(tmp_path) -> None:
     init_db(db_path)
     created = create_job(db_path, "legacy")
     assert get_job(db_path, created["id"])["pending_question"] is None
-    assert get_job(db_path, created["id"])["scratchpad"] == ""
+    assert "scratchpad" not in get_job(db_path, created["id"])
     assert get_job(db_path, created["id"])["parent_status"] == "active"
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry'").fetchone()
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry_history'").fetchone()
+
+
+def test_migration_folds_scratchpad_and_legacy_context_into_canonical_state(tmp_path):
+    db_path = str(tmp_path / "legacy-context.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY,status TEXT NOT NULL,prompt TEXT NOT NULL,history TEXT,output TEXT,error TEXT,scratchpad TEXT NOT NULL DEFAULT '',task_context TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL,updated_at TEXT NOT NULL)")
+        legacy = {"goal": "build dashboard", "facts": ["Flask app"], "summaries": [{"facts": ["old directory listing"]}]}
+        conn.execute("INSERT INTO jobs(id,status,prompt,scratchpad,task_context,created_at,updated_at) VALUES('j','completed','p','SQLite is used',?,?,?)", (json.dumps(legacy), "now", "now"))
+    init_db(db_path)
+    job = get_job(db_path, "j")
+    assert job["task_context"]["goal"] == "build dashboard"
+    assert job["task_context"]["project_facts"] == ["Flask app", "SQLite is used"]
+    assert "summaries" not in job["task_context"]
+    assert "scratchpad" not in job
+    with sqlite3.connect(db_path) as conn:
+        assert "scratchpad" not in {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
 
 
 def test_thinking_level_survives_creation_retrieval_and_resume(tmp_path) -> None:
@@ -294,25 +310,6 @@ def test_init_db_migrates_legacy_thinking_level_to_default(tmp_path) -> None:
         conn.execute("INSERT INTO jobs VALUES ('legacy', 'completed', 'old', '[]', NULL, NULL, 'now', 'now')")
     init_db(db_path)
     assert get_job(db_path, "legacy")["thinking_level"] is None
-
-
-def test_job_scratchpad_persists_and_can_be_cleared(tmp_path) -> None:
-    db_path = str(tmp_path / "jobs.db")
-    init_db(db_path)
-    created = create_job(db_path, "task")
-
-    update_job_scratchpad(db_path, created["id"], "Known facts: SQLite")
-    assert get_job(db_path, created["id"])["scratchpad"] == "Known facts: SQLite"
-
-    update_job_scratchpad(db_path, created["id"], "")
-    assert get_job(db_path, created["id"])["scratchpad"] == ""
-
-    try:
-        update_job_scratchpad(db_path, "missing-job", "notes")
-    except ValueError as exc:
-        assert str(exc) == "job_not_found"
-    else:
-        raise AssertionError("Expected missing-job scratchpad update to fail")
 
 
 def test_list_jobs_by_status(tmp_path) -> None:
@@ -451,6 +448,9 @@ def test_interrupted_subagents_are_failed_and_summaries_append_once(tmp_path) ->
     assert stored_parent["history"][-1]["content"].endswith("interrupted")
     assert stored_parent["history"][-1]["role"] == "assistant"
     assert stored_parent["history"][-1]["system_type"] == "subagent_result"
+    assert stored_parent["task_context"]["subagents"]
+    assert stored_parent["task_context"]["subagents"][0].startswith("id 1: interrupted")
+    assert "Subagent 1 returned a result" in stored_parent["task_context"]["completed_work"]
 def test_execution_registry_persists_reports_coordination_and_cascades(tmp_path):
     from agent_backend.app.database import delete_job, db_connection, manage_execution_registry
 

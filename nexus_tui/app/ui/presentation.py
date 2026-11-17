@@ -30,6 +30,7 @@ from ..shared import (
     format_model_display_name,
     highlight,
 )
+from ...goal_progress import goal_progress_lines
 from .markdown import render_markdown_to_text
 from .widgets import ConfirmationPanel, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, SelectablePanel, SlashCommandItem
 
@@ -187,7 +188,7 @@ class NexusPresentation(App):
             return
         log = self.query_one("#log-output", RichLog)
         title = self.query_one("#cli-header", Label)
-        title.update(
+        title_text = (
             f"{escape(job.id[:8])}    [{self._job_status_color(job.status)}]"
             f" {escape(job.status.replace('_', ' ').upper())}[/]"
             + (
@@ -196,6 +197,10 @@ class NexusPresentation(App):
                 else ""
             )
         )
+        goal = job.goal if isinstance(job.goal, dict) else {}
+        for progress_line in goal_progress_lines(goal):
+            title_text += f"\n[dim]{escape(progress_line)}[/dim]"
+        title.update(title_text)
         # This label represents the configured model for the next prompt. It
         # must not be reset to the model recorded on an older assistant reply.
         model_name = format_model_display_name(self._selected_model_name)

@@ -23,7 +23,6 @@ from .database import (
     update_model_request_usage,
     update_job,
     update_job_mode,
-    update_job_scratchpad,
     update_task_context,
     append_subagent_summary,
     create_subagent_job,
@@ -34,6 +33,7 @@ from .database import (
     list_jobs_by_status,
     list_subagent_jobs,
     set_parent_coordination_status,
+    update_goal_contract,
 )
 from .llm import update_configured_model
 from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
@@ -381,6 +381,8 @@ class JobWorkerManager:
 
     def _probe_model(self, entry: dict[str, Any]) -> bool:
         try:
+            import litellm
+            litellm.drop_params = True
             from litellm import completion
             kwargs: dict[str, Any] = {"model": f"{entry['provider']}/{entry['model']}",
                 "messages": [{"role": "user", "content": "Answer Literally with `OK`"}], "timeout": 10}
@@ -464,6 +466,10 @@ class JobWorkerManager:
         job = get_job(self.db_path, job_id)
         if not job or job["status"] != "queued":
             return
+        if job.get("goal_contract", {}).get("status") == "blocked":
+            resumed_contract = job["goal_contract"]
+            resumed_contract.update(status="active", stop_reason=None, blockers=[])
+            update_goal_contract(self.db_path, job_id, resumed_contract)
         update_job(
             self.db_path,
             job_id,
@@ -477,19 +483,20 @@ class JobWorkerManager:
         conversation_mcp = self._conversation_client(job)
 
         history = job["history"]
-        scratchpad = job.get("scratchpad") or ""
         task_context = job.get("task_context") or {}
         context_checkpoint = job.get("context_checkpoint", 0)
+        from .agent.context import normalize_context
+        task_context = normalize_context(task_context)
+        if not task_context["goal"]:
+            task_context["goal"] = job.get("prompt", "")
+        if not task_context["workspace"]:
+            task_context["workspace"] = job.get("workspace_root", "/")
+        update_task_context(self.db_path, job_id, task_context, context_checkpoint)
 
         def persist_context(value: dict[str, Any], checkpoint: int) -> None:
             nonlocal task_context, context_checkpoint
             update_task_context(self.db_path, job_id, value, checkpoint)
             task_context, context_checkpoint = value, checkpoint
-
-        def persist_scratchpad(content: str) -> None:
-            nonlocal scratchpad
-            update_job_scratchpad(self.db_path, job_id, content)
-            scratchpad = content
 
         coordinator_working_path = os.getcwd()
 
@@ -667,7 +674,6 @@ class JobWorkerManager:
                 mcp_tools=conversation_mcp.list_tools(),
                 mcp_tool_schemas=conversation_mcp.tool_schemas(),
                 tool_executor=(lambda name, args: _plan_mode_tool_executor(conversation_mcp, name, args)) if mode == "plan" else conversation_mcp.call_tool,
-                scratchpad=scratchpad,
                 task_context=task_context,
                 context_checkpoint=context_checkpoint,
                 thinking_level=(
@@ -693,7 +699,6 @@ class JobWorkerManager:
                 allow_subagents=job.get("parent_job_id") is None and mode == "agent",
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
-                scratchpad_updater=persist_scratchpad,
                 steering_message_consumer=lambda current_history: consume_steering_messages(
                     self.db_path, job_id, current_history
                 ),
@@ -771,6 +776,72 @@ class JobWorkerManager:
             if cancel_event.is_set():
                 status = "cancelled"
                 result["output"] = "Stopped by user."
+            evaluation_job = get_job(self.db_path, job_id) or {}
+            contract = evaluation_job.get("goal_contract") or {}
+            if status == "completed" and contract and mode == "agent":
+                from .agent.goals import evaluate_goal
+                evaluation_entry = next((
+                    entry for entry in providers
+                    if entry.get("id") == result.get("selected_model")
+                ), providers[0] if providers else {"model": model, "provider": provider})
+                evaluation_api_key = evaluation_entry.get("api_key")
+                if not evaluation_api_key and evaluation_entry.get("api_key_env"):
+                    evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
+                try:
+                    evaluation = evaluate_goal(model=evaluation_entry.get("model", model),
+                                               provider=evaluation_entry.get("provider", provider),
+                                               contract=contract,
+                                               task_context=evaluation_job.get("task_context"),
+                                               history=result.get("history", history),
+                                               request_recorder=lambda request: record_model_request(
+                                                   self.db_path, job_id, request["model"], request,
+                                                   input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
+                                                   request_type="goal_evaluator"),
+                                               usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(
+                                                   self.db_path, request_id, input_tokens=input_tokens,
+                                                   output_tokens=output_tokens),
+                                               api_key=evaluation_api_key,
+                                               api_base=evaluation_entry.get("base_url"))
+                except Exception as exc:
+                    status = "failed"
+                    result["output"] = None
+                    result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
+                    contract["stop_reason"] = "goal_evaluation_failed"
+                    update_goal_contract(self.db_path, job_id, contract)
+                else:
+                    contract["criteria"] = evaluation["criteria"]
+                    contract["pending_work"] = evaluation["pending_work"]
+                    contract["blockers"] = evaluation["blockers"]
+                    if evaluation["complete"]:
+                        contract["status"] = "completed"
+                        contract["stop_reason"] = None
+                        update_goal_contract(self.db_path, job_id, contract)
+                    else:
+                        blockers = evaluation.get("blockers") or []
+                        if blockers:
+                            first_blocker = blockers[0]
+                            question = (first_blocker.get("question") if isinstance(first_blocker, dict)
+                                        else str(first_blocker))
+                            question = question or "I need your input to continue."
+                            contract.update(status="blocked", stop_reason="decision_required", blockers=blockers)
+                            result["pending_question"] = {"question": question, "options": []}
+                            result["output"] = question
+                            status = "awaiting_input"
+                            update_goal_contract(self.db_path, job_id, contract)
+                        else:
+                            contract["status"] = "active"
+                            update_goal_contract(self.db_path, job_id, contract)
+                            history = result.get("history", history)
+                            pending = "; ".join(str(item) for item in contract["pending_work"] if item)
+                            if not pending:
+                                pending = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
+                            history.append({"role": "system", "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, then provide a final response when evidence supports completion."})
+                            update_job(self.db_path, job_id, status="running", history=history, error=None)
+                            continue
+            elif status == "awaiting_input" and contract:
+                contract.update(status="blocked", stop_reason="awaiting_input",
+                                blockers=[(result.get("pending_question") or {}).get("question", "User input required")])
+                update_goal_contract(self.db_path, job_id, contract)
             if status not in {"awaiting_input", "completed", "failed", "cancelled"}:
                 status = "failed"
 
