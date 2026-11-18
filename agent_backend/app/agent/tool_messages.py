@@ -38,6 +38,18 @@ HANDY_CODER_CORE_TOOLS = {
     "subagent_manage",
 }
 
+NATIVE_TOOLS = {
+    "update_task_context",
+    "ask_question",
+    "set_thinking_level",
+    "spawn_subagent",
+    "manage_execution_registry",
+    "change_mode",
+    "generate_plan",
+    "search_repository",
+    "send_message",
+}
+
 
 def _truncate(text: str, max_length: int = MAX_PARAM_LENGTH) -> str:
     """Truncate text to max_length with ellipsis if needed."""
@@ -105,16 +117,17 @@ def format_tool_usage_system_message(
             tool_name = nested_tool_name
 
     if is_nested_invoke:
-        mcp_server = mcp_server or "handy-coder"
+        if tool_name not in NATIVE_TOOLS:
+            mcp_server = mcp_server or "handy-coder"
     elif not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
         mcp_server = "handy-coder"
-    source = mcp_server or ("native-tool" if tool_name == "update_task_context" else "nativetool")
+    source = mcp_server or ("native-tool" if tool_name in NATIVE_TOOLS else "nativetool")
 
     # Select the most useful identifying argument for the called operation.
     candidates = [
         "paths", "path", "file_path", "filePath", "command", "cmd",
         "query", "pattern", "url", "target", "tool_name", "action", "name",
-        "question", "message", "content",
+        "question", "message", "content", "kwargs",
     ]
     main_key = next((key for key in candidates if args.get(key)), None)
     if main_key is None and args:

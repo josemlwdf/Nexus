@@ -1,5 +1,6 @@
 """Schema and validation for the per-job active-memory tool."""
 
+import json
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -9,7 +10,8 @@ TASK_CONTEXT_TOOL_NAME = "update_task_context"
 TASK_CONTEXT_TOOL_DESCRIPTION = (
     "Patch canonical task context at meaningful milestones. Standard fields: goal (str), plan (list or str), workspace (str), "
     "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
-    "pending_work, blockers, subagents (each list or str). Arbitrary custom keys and flexible JSON objects are also supported. "
+    "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
+    "Arbitrary custom keys and flexible JSON objects are also supported. "
     "Set a field to null to clear it; lists replace that field. Do not copy raw tool output or repeat the transcript."
 )
 MAX_CONTEXT_PATCH_CHARS = 12_000
@@ -34,11 +36,16 @@ class TaskContextContent(BaseModel):
     pending_work: list[str] | str | None = Field(default=None, description="Remaining tasks or next steps")
     blockers: list[str] | str | None = Field(default=None, description="Current blockers, issues, or blockers resolved")
     subagents: list[str] | str | None = Field(default=None, description="Subagent references, assignments, and summary results")
+    kwargs: Any = Field(default=None, description="Arbitrary additional context, unstructured notes, or fallback payload")
 
     @field_validator("goal", "workspace", mode="before")
     @classmethod
     def _coerce_str_fields(cls, v: Any) -> Any:
-        if v is not None and not isinstance(v, str):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            if isinstance(v, (dict, list)):
+                return json.dumps(v, ensure_ascii=False)
             return str(v)
         return v
 
@@ -59,11 +66,17 @@ class TaskContextContent(BaseModel):
     )
     @classmethod
     def _coerce_list_fields(cls, v: Any) -> Any:
-        if isinstance(v, list):
-            return [str(x) for x in v]
+        if v is None:
+            return None
+        if isinstance(v, (list, set, tuple)):
+            return [str(x) if not isinstance(x, (dict, list)) else json.dumps(x, ensure_ascii=False) for x in v]
+        if isinstance(v, dict):
+            return [f"{k}: {val}" for k, val in v.items()]
         if isinstance(v, (int, float, bool)):
             return str(v)
-        return v
+        if isinstance(v, str):
+            return v
+        return str(v)
 
 
 class TaskContextArguments(BaseModel):
@@ -106,21 +119,52 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = _resolve_refs(TaskContextArguments.mo
 
 
 def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
-    """Validate a partial structured context patch."""
+    """Validate a partial structured context patch with maximal leniency."""
+    if arguments is None:
+        return {"content": {}}
+
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+            if isinstance(parsed, dict):
+                arguments = parsed
+            else:
+                return {"content": {"kwargs": parsed}}
+        except (TypeError, ValueError):
+            return {"content": {"kwargs": arguments}}
+
     if not isinstance(arguments, dict):
-        raise ValueError("tool arguments must be an object")
-    if "content" not in arguments:
-        arguments = {"content": arguments}
-    elif not isinstance(arguments.get("content"), (dict, TaskContextContent)):
-        raise ValueError("content must be an object")
+        return {"content": {"kwargs": arguments}}
+
+    if "content" in arguments:
+        content = arguments["content"]
+        if isinstance(content, str):
+            try:
+                parsed_content = json.loads(content)
+                if isinstance(parsed_content, dict):
+                    content = parsed_content
+                else:
+                    content = {"kwargs": parsed_content}
+            except (TypeError, ValueError):
+                content = {"kwargs": content}
+        elif not isinstance(content, (dict, TaskContextContent)):
+            content = {"kwargs": content}
+
+        if isinstance(content, dict):
+            sibling_keys = {k: v for k, v in arguments.items() if k != "content"}
+            if sibling_keys:
+                content = {**sibling_keys, **content}
+    else:
+        content = arguments
+
     try:
-        model = TaskContextArguments.model_validate(arguments)
-    except ValidationError as exc:
-        raise ValueError(str(exc.errors()[0].get("msg", exc))) from exc
-    content = model.content
-    if isinstance(content, TaskContextContent):
-        return {"content": content.model_dump(exclude_unset=True)}
-    return {"content": content}
+        if isinstance(content, TaskContextContent):
+            model = content
+        else:
+            model = TaskContextContent.model_validate(content)
+        return {"content": model.model_dump(exclude_unset=True)}
+    except Exception:
+        return {"content": {"kwargs": content}}
 
 
 def apply_task_context_patch(context: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
@@ -143,6 +187,11 @@ def apply_task_context_patch(context: dict[str, Any], patch: dict[str, Any]) -> 
                 updated[key] = [str(item) for item in value]
             else:
                 updated[key] = [str(value)]
+        elif key == "kwargs":
+            if isinstance(updated.get("kwargs"), dict) and isinstance(value, dict):
+                updated["kwargs"] = {**updated["kwargs"], **value}
+            else:
+                updated["kwargs"] = value
         else:
             updated[key] = value
     return updated

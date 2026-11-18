@@ -859,6 +859,42 @@ def test_subagent_mcp_rpc_uses_parent_conversation_client() -> None:
     assert conversation.calls == [(tool_id, {"operation": "read"})]
 
 
+def test_subagent_rpc_unwraps_invoke_tool_for_manage_execution_registry(tmp_path) -> None:
+    import json
+    import multiprocessing
+    import threading
+    path = str(tmp_path / "nexus.db")
+    init_db(path)
+    job = create_job(path, "manage registry", "agent")
+    parent, child = multiprocessing.get_context("spawn").Pipe(duplex=True)
+    server = threading.Thread(
+        target=JobWorkerManager._serve_subagent_mcp,
+        args=(parent, None, path, job["id"]),
+    )
+    server.start()
+    child.send({
+        "type": "tool_call",
+        "id": "call-reg",
+        "name": "invoke_tool",
+        "agent_id": "child-1",
+        "arguments": {
+            "tool_name": "manage_execution_registry",
+            "arguments": {"action": "create", "objective": "test task"},
+        },
+    })
+    response = child.recv()
+    child.send({"type": "result"})
+    server.join(timeout=1)
+    parent.close()
+    child.close()
+
+    assert response["id"] == "call-reg"
+    assert "error" not in response
+    assert response["result"].get("id") == 1
+    assert response["result"].get("objective") == "test task"
+    assert response["result"].get("status") == "pending"
+
+
 def test_worker_shutdown_closes_conversation_mcp(tmp_path) -> None:
     _, manager = _make_manager(tmp_path)
 

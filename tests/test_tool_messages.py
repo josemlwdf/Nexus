@@ -70,6 +70,20 @@ def test_nested_invoke_tool_dispatch() -> None:
     assert "agent_backend/app/worker.py" in nested_text
 
 
+def test_nested_invoke_tool_native_tool_formatting() -> None:
+    """It should unwrap invoke_tool for native tools and format as native-tool."""
+    msg = format_tool_usage_system_message(
+        "invoke_tool",
+        {
+            "tool_name": "update_task_context",
+            "arguments": {"content": "saved notes"},
+        },
+    )
+    assert "update_task_context" in msg
+    nested_text = Text.from_markup(msg).plain
+    assert nested_text.startswith("NEXUS used native-tool / update_task_context: saved notes")
+
+
 def test_legacy_json_array_tool_name_is_normalized() -> None:
     msg = format_tool_usage_system_message(
         '["discover_tools"]', {"query": "filesystem search"}

@@ -32,7 +32,8 @@ def _tokens(value: str) -> set[str]:
 
 
 def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
-                               task_context: dict[str, Any] | None = None) -> str:
+                               task_context: dict[str, Any] | None = None,
+                               has_spawned_subagents: bool = False) -> str:
     """Keep the core contract and add optional instruction sections as needed."""
     lines = prompt.splitlines()
     sections: list[tuple[str | None, list[str]]] = []
@@ -58,9 +59,13 @@ def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
     ))) or len(tokens) >= 8 or any(word in task_text.casefold() for word in (
         "implement", "multiple", "verify", "test", "refactor", "build", "create",
     ))
-    delegation_needed = mode == "multiagent" or bool(
-        {"parallel", "delegate", "delegation", "subagent", "independent"} & tokens
-    )
+    has_subagents = bool(has_spawned_subagents or context.get("subagents"))
+    if mode == "multiagent":
+        delegation_needed = True
+    elif mode == "agent":
+        delegation_needed = has_subagents
+    else:
+        delegation_needed = False
     selected = []
     for name, content in sections:
         keep = name is None or name in _CORE_INSTRUCTION_SECTIONS

@@ -15,8 +15,33 @@ def test_instruction_selection_keeps_safeguards_and_adds_relevant_modules():
         prompt, task_text="Implement several independent changes and verify them", mode="agent"
     )
     assert "Update context." in complex_task
-    assert "Verify child evidence." in complex_task
-    assert "Wait for children." in complex_task
+    assert "Verify child evidence." not in complex_task
+    assert "Wait for children." not in complex_task
+
+    with_subagents = select_instruction_modules(
+        prompt,
+        task_text="Implement several independent changes and verify them",
+        mode="agent",
+        has_spawned_subagents=True,
+    )
+    assert "Update context." in with_subagents
+    assert "Verify child evidence." in with_subagents
+    assert "Wait for children." in with_subagents
+
+    with_subagent_context = select_instruction_modules(
+        prompt,
+        task_text="Implement several independent changes and verify them",
+        mode="agent",
+        task_context={"subagents": [{"id": "sub-1"}]},
+    )
+    assert "Verify child evidence." in with_subagent_context
+    assert "Wait for children." in with_subagent_context
+
+    multiagent_task = select_instruction_modules(
+        prompt, task_text="read one file", mode="multiagent"
+    )
+    assert "Verify child evidence." in multiagent_task
+    assert "Wait for children." in multiagent_task
 
 
 def test_tool_selection_matches_current_task_and_keeps_capability_discovery():

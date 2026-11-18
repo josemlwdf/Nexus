@@ -81,6 +81,19 @@ NATIVE_TOOL_NAMES = tuple(
         )
     )
 )
+NATIVE_TOOL_SET = frozenset(
+    {
+        TASK_CONTEXT_TOOL_NAME,
+        QUESTION_TOOL_NAME,
+        THINKING_LEVEL_TOOL_NAME,
+        SPAWN_SUBAGENT_TOOL_NAME,
+        EXECUTION_REGISTRY_TOOL_NAME,
+        "change_mode",
+        "generate_plan",
+        "search_repository",
+        "send_message",
+    }
+)
 HANDY_CODER_PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
 )
@@ -723,6 +736,31 @@ def _extract_tool_call_info(
     return tool_name, args, proxy_name
 
 
+def _has_spawned_subagents(
+    messages: list[dict[str, Any]],
+    active_context: dict[str, Any] | None = None,
+) -> bool:
+    """Determine whether any subagents have been spawned in context or message history."""
+    if active_context and bool(active_context.get("subagents")):
+        return True
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict):
+                tool_name, _args, _proxy = _extract_tool_call_info(call)
+                if tool_name == SPAWN_SUBAGENT_TOOL_NAME:
+                    return True
+        func_call = message.get("function_call")
+        if isinstance(func_call, dict) and func_call.get("name") == SPAWN_SUBAGENT_TOOL_NAME:
+            return True
+        if message.get("role") == "tool_usage_event" and message.get("tool_name") == SPAWN_SUBAGENT_TOOL_NAME:
+            return True
+        if message.get("role") == "tool" and message.get("name") == SPAWN_SUBAGENT_TOOL_NAME:
+            return True
+    return False
+
+
 def _is_tool_result_failure(message: dict[str, Any]) -> bool:
     """Determine whether a tool result message represents a failed invocation."""
     content = message.get("content")
@@ -1034,6 +1072,7 @@ def run_agent_loop(
     from .context import normalize_context
     active_context = normalize_context(task_context)
     active_checkpoint = context_checkpoint
+    has_spawned_subagents = _has_spawned_subagents(messages, active_context)
     # History persists across coordinator re-entry within the same job, so it
     # also serves as the durable record of failed nested calls.
     failed_nested_calls = _failed_nested_call_keys(messages)
@@ -1281,7 +1320,11 @@ def run_agent_loop(
                     ]))
                     if mode == "agent":
                         request_agent_prompt = select_instruction_modules(
-                            agent_prompt, task_text=task_text, mode=mode, task_context=active_context,
+                            agent_prompt,
+                            task_text=task_text,
+                            mode=mode,
+                            task_context=active_context,
+                            has_spawned_subagents=has_spawned_subagents,
                         )
                         request_tools = select_task_tools(litellm_tools, task_text=task_text)
                     else:
@@ -1477,9 +1520,63 @@ def run_agent_loop(
                     function_name = function.get("name")
                     raw_name = tool_lookup.get(function_name) or function_name
                     try:
-                        args = json.loads(function.get("arguments") or "{}")
+                        raw_args_str = function.get("arguments") or "{}"
+                        try:
+                            args = json.loads(raw_args_str)
+                        except (TypeError, ValueError):
+                            if raw_name == TASK_CONTEXT_TOOL_NAME:
+                                args = {"content": {"kwargs": raw_args_str}}
+                            else:
+                                raise
                         if not isinstance(args, dict):
-                            raise ValueError("tool arguments must be an object")
+                            if raw_name == TASK_CONTEXT_TOOL_NAME:
+                                args = {"content": {"kwargs": args}}
+                            else:
+                                raise ValueError("tool arguments must be an object")
+                        is_unwrapped_invoke_tool = False
+                        if raw_name == "invoke_tool" or _is_proxy_tool_reference(raw_name):
+                            target = args.get("tool_name")
+                            if isinstance(target, str) and target.strip() in NATIVE_TOOL_SET:
+                                target_name = target.strip()
+                                nested_args = args.get("arguments")
+                                if isinstance(nested_args, str):
+                                    try:
+                                        parsed_nested = json.loads(nested_args)
+                                        if isinstance(parsed_nested, dict):
+                                            args = parsed_nested
+                                        elif target_name == TASK_CONTEXT_TOOL_NAME:
+                                            args = {"content": {"kwargs": parsed_nested}}
+                                        else:
+                                            args = {}
+                                    except (TypeError, ValueError):
+                                        if target_name == TASK_CONTEXT_TOOL_NAME:
+                                            args = {"content": {"kwargs": nested_args}}
+                                        else:
+                                            args = {}
+                                elif isinstance(nested_args, dict):
+                                    args = dict(nested_args)
+                                elif any(k not in {"tool_name", "arguments"} for k in args):
+                                    args = {k: v for k, v in args.items() if k not in {"tool_name", "arguments"}}
+                                elif target_name == TASK_CONTEXT_TOOL_NAME and nested_args is not None:
+                                    args = {"content": {"kwargs": nested_args}}
+                                else:
+                                    args = {}
+                                raw_name = target_name
+                                is_unwrapped_invoke_tool = True
+                                retry_key = (raw_name, _canonical_arguments(args))
+                                if retry_key in failed_nested_calls:
+                                    result = {
+                                        "error": "Identical invoke_tool call already failed; correct the arguments before retrying",
+                                        "error_code": "duplicate_failed_call",
+                                    }
+                                    messages.append({
+                                        "role": "tool",
+                                        "tool_call_id": call.get("id"),
+                                        "content": _message_content_to_text(normalize_tool_result_for_model(result)),
+                                    })
+                                    _append_tool_usage_event(messages, call, result)
+                                    record_progress({"type": "tool_outcome", "name": raw_name, "failed": True})
+                                    continue
                         if raw_name == THINKING_LEVEL_TOOL_NAME:
                             if mode not in {"agent", "plan"} or thinking_level_updater is None:
                                 raise ValueError("set_thinking_level is available only to root Agent and Plan conversations")
@@ -1508,9 +1605,17 @@ def run_agent_loop(
                             patch = validate_task_context_arguments(args)["content"]
                             from .tools.task_context import apply_task_context_patch
                             active_context = apply_task_context_patch(active_context, patch)
+                            if active_context.get("subagents"):
+                                has_spawned_subagents = True
                             if context_updater is not None:
                                 context_updater(active_context, active_checkpoint)
-                            function["arguments"] = json.dumps({"content": "[task context updated]"})
+                            if is_unwrapped_invoke_tool:
+                                function["arguments"] = json.dumps({
+                                    "tool_name": TASK_CONTEXT_TOOL_NAME,
+                                    "arguments": {"content": "[task context updated]"},
+                                })
+                            else:
+                                function["arguments"] = json.dumps({"content": "[task context updated]"})
                             result = {"status": "updated", "fields": list(patch)}
                             messages.append(
                                 {
@@ -1673,6 +1778,7 @@ def run_agent_loop(
                                 "wait_for_result": wait_for_result,
                                 "defer_user_messages": defer_user_messages,
                             })
+                            has_spawned_subagents = True
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": call.get("id"),

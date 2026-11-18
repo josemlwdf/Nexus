@@ -894,9 +894,22 @@ class JobWorkerManager:
                 if message.get("type") != "tool_call":
                     continue
                 try:
-                    if message["name"] == "manage_execution_registry" and db_path and conversation_id:
+                    tool_name = message.get("name")
+                    arguments = message.get("arguments", {})
+                    if tool_name == "invoke_tool" and isinstance(arguments, dict) and arguments.get("tool_name") == "manage_execution_registry":
+                        tool_name = "manage_execution_registry"
+                        nested_args = arguments.get("arguments")
+                        if isinstance(nested_args, dict):
+                            arguments = nested_args
+                        elif isinstance(nested_args, str):
+                            try:
+                                parsed = json.loads(nested_args)
+                                if isinstance(parsed, dict):
+                                    arguments = parsed
+                            except Exception:
+                                pass
+                    if tool_name == "manage_execution_registry" and db_path and conversation_id:
                         from .database import manage_execution_registry_for_agent
-                        arguments = message.get("arguments", {})
                         child_id = message.get("agent_id")
                         result = manage_execution_registry_for_agent(db_path, conversation_id, arguments["action"], owner=child_id, **{k:v for k,v in arguments.items() if k not in {"action", "conversation_id"}})
                     else:

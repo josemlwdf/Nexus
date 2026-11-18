@@ -1515,8 +1515,8 @@ def test_task_context_patch_schema_validation() -> None:
     assert validate_task_context_arguments({"content": {"decisions": ["x"]}})["content"] == {"decisions": ["x"]}
     # Omitting the outer {"content": ...} envelope
     assert validate_task_context_arguments({"plan": ["step 1"]})["content"] == {"plan": ["step 1"]}
-    with pytest.raises(ValueError):
-        validate_task_context_arguments({"content": "replace all"})
+    # Non-dict content falls back to kwargs gracefully instead of raising ValueError
+    assert validate_task_context_arguments({"content": "replace all"})["content"] == {"kwargs": "replace all"}
     context = {"goal": "ship dashboard", "project_facts": ["Flask"], "decisions": ["old"], "pending_work": ["finish"]}
     updated = apply_task_context_patch(context, {"decisions": None, "pending_work": ["verify"]})
     assert updated["decisions"] == []
@@ -1754,3 +1754,284 @@ def test_ask_question_arguments_validation() -> None:
                     {"question": "x", "options": ["A"], "recommended": "B"}):
         with pytest.raises(ValueError):
             validate_question_arguments(invalid)
+
+
+def test_invoke_tool_unwraps_update_task_context_for_parent_agent(monkeypatch) -> None:
+    calls = 0
+    persisted_context = []
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "ctx-1",
+                    "type": "function",
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps({
+                            "tool_name": "update_task_context",
+                            "arguments": {"content": {"decisions": ["Retain SQLite database"]}},
+                        }),
+                    },
+                }],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Context saved."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="start job",
+        history=[{"role": "user", "content": "start job"}],
+        is_parent_agent=True,
+        mode="multiagent",
+        context_updater=lambda ctx, cp: persisted_context.append(ctx),
+    )
+
+    assert result["status"] == "completed"
+    assert any("Retain SQLite database" in ctx.get("decisions", []) for ctx in persisted_context)
+    tool_messages = [msg for msg in result["history"] if msg.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    assert tool_messages[0]["tool_call_id"] == "ctx-1"
+    parsed_content = json.loads(tool_messages[0]["content"])
+    assert parsed_content.get("status") == "updated"
+    assert "decisions" in parsed_content.get("fields", [])
+
+
+def test_invoke_tool_unwraps_update_task_context_for_child_agent(monkeypatch) -> None:
+    calls = 0
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "ctx-child",
+                    "type": "function",
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps({
+                            "tool_name": "update_task_context",
+                            "arguments": '{"content": {"pending_work": ["Run tests"]}}',
+                        }),
+                    },
+                }],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Child done."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="subtask",
+        history=[{"role": "user", "content": "subtask"}],
+        is_parent_agent=False,
+    )
+
+    assert result["status"] == "completed"
+    tool_messages = [msg for msg in result["history"] if msg.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    parsed = json.loads(tool_messages[0]["content"])
+    assert parsed.get("status") == "updated"
+
+
+def test_invoke_tool_unwraps_other_native_tools(monkeypatch) -> None:
+    calls = 0
+    recorded_thinking = []
+    spawn_received = []
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call-think",
+                        "type": "function",
+                        "function": {
+                            "name": "invoke_tool",
+                            "arguments": json.dumps({
+                                "tool_name": "set_thinking_level",
+                                "arguments": {"level": "high"},
+                            }),
+                        },
+                    },
+                    {
+                        "id": "call-spawn",
+                        "type": "function",
+                        "function": {
+                            "name": "invoke_tool",
+                            "arguments": json.dumps({
+                                "tool_name": "spawn_subagent",
+                                "arguments": {
+                                    "goal": "check system",
+                                    "categories": ["exploration"],
+                                    "working_path": "/tmp",
+                                    "thinking_level": "medium",
+                                },
+                            }),
+                        },
+                    },
+                ],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "All native tools executed."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="manage",
+        history=[{"role": "user", "content": "manage"}],
+        is_parent_agent=True,
+        mode="agent",
+        allow_subagents=True,
+        thinking_level_updater=recorded_thinking.append,
+        spawn_subagent_callback=lambda args: spawn_received.append(args) or {"id": 1, "status": "running"},
+    )
+
+    assert result["status"] == "completed"
+    assert recorded_thinking == ["high"]
+    assert len(spawn_received) == 1
+    assert spawn_received[0]["goal"] == "check system"
+
+
+def test_invoke_tool_unwrapped_native_duplicate_failure(monkeypatch) -> None:
+    calls = 0
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": f"call-{calls}",
+                    "type": "function",
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps({
+                            "tool_name": "set_thinking_level",
+                            "arguments": {"level": "invalid_level"},
+                        }),
+                    },
+                }],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "stop"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="test invalid",
+        history=[{"role": "user", "content": "test invalid"}],
+        mode="agent",
+        thinking_level_updater=lambda lvl: None,
+    )
+
+    tool_messages = [msg for msg in result["history"] if msg.get("role") == "tool"]
+    assert len(tool_messages) == 2
+    assert "level must be" in tool_messages[0]["content"]
+    assert "duplicate_failed_call" in tool_messages[1]["content"]
+
+
+def test_agent_mode_subagent_rules_only_after_spawn(monkeypatch) -> None:
+    calls = 0
+    prompts_seen = []
+    spawn_received = []
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        messages = kwargs.get("messages", [])
+        system_content = next((m["content"] for m in messages if m.get("role") == "system" and "CORE RULES" in m.get("content", "")), "")
+        prompts_seen.append(system_content)
+
+        if calls == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call-spawn-1",
+                        "type": "function",
+                        "function": {
+                            "name": "spawn_subagent",
+                            "arguments": json.dumps({
+                                "goal": "delegate child task",
+                                "categories": ["exploration"],
+                                "working_path": "/tmp",
+                                "thinking_level": "medium",
+                                "wait_for_result": True,
+                                "defer_user_messages": False,
+                            }),
+                        },
+                    },
+                ],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Done with subagents."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    prompt = """ROLE\nAgent\nCORE RULES\nNever invent tools.\nSUBAGENT RULES\nVerify child evidence.\nASYNC EXECUTION\nWait for children.\nCOMMUNICATION RULES\nReport blockers.\nCORE LOOP\nExecute safely."""
+
+    result = run_agent_loop(
+        prompt="Please delegate to a subagent in parallel",
+        history=[{"role": "user", "content": "Please delegate to a subagent in parallel"}],
+        mode="agent",
+        agent_prompt=prompt,
+        allow_subagents=True,
+        spawn_subagent_callback=lambda args: spawn_received.append(args) or {"id": 1, "status": "running"},
+    )
+
+    assert result["status"] == "completed"
+    assert len(prompts_seen) == 2
+    assert "SUBAGENT RULES" not in prompts_seen[0]
+    assert "ASYNC EXECUTION" not in prompts_seen[0]
+    assert "SUBAGENT RULES" in prompts_seen[1]
+    assert "ASYNC EXECUTION" in prompts_seen[1]
+    assert "Verify child evidence." in prompts_seen[1]
+    assert "Wait for children." in prompts_seen[1]
+
+
+def test_agent_mode_subagent_rules_included_when_history_has_subagent(monkeypatch) -> None:
+    prompts_seen = []
+
+    def fake_completion(**kwargs):
+        messages = kwargs.get("messages", [])
+        system_content = next((m["content"] for m in messages if m.get("role") == "system" and "CORE RULES" in m.get("content", "")), "")
+        prompts_seen.append(system_content)
+        return {"choices": [{"message": {"role": "assistant", "content": "Acknowledged."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    prompt = """ROLE\nAgent\nCORE RULES\nNever invent tools.\nSUBAGENT RULES\nVerify child evidence.\nASYNC EXECUTION\nWait for children.\nCOMMUNICATION RULES\nReport blockers.\nCORE LOOP\nExecute safely."""
+
+    history = [
+        {"role": "user", "content": "run task"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call-prior",
+                    "type": "function",
+                    "function": {
+                        "name": "spawn_subagent",
+                        "arguments": json.dumps({"goal": "prior"}),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-prior", "content": "completed"},
+        {"role": "user", "content": "continue task"},
+    ]
+
+    result = run_agent_loop(
+        prompt="continue task",
+        history=history,
+        mode="agent",
+        agent_prompt=prompt,
+        allow_subagents=True,
+    )
+
+    assert result["status"] == "completed"
+    assert len(prompts_seen) == 1
+    assert "SUBAGENT RULES" in prompts_seen[0]
+    assert "ASYNC EXECUTION" in prompts_seen[0]
+
+
