@@ -45,15 +45,43 @@ EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
 EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "action": {"type": "string", "enum": ["list", "get", "create", "update"]},
-        "id": {"type": "integer", "description": "Optional short task number. Usually omit it when there is only one matching task."},
-        "task": {"type": "string", "description": "Exact task objective used to select a task for get or update when its number is unnecessary."},
-        "objective": {"type": "string"},
-        "resource_ids": {"type": "array", "items": {"type": "string"}},
-        "status": {"type": "string", "enum": ["pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"]},
-        "dependencies": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Task numbers or exact task objectives."},
+        "action": {
+            "type": "string",
+            "enum": ["list", "get", "create", "update"],
+        },
+        "id": {
+            "type": "integer",
+            "default": None,
+            "description": "Optional short task number. Usually omit it when there is only one matching task.",
+        },
+        "task": {
+            "type": "string",
+            "default": None,
+            "description": "Exact task objective used to select a task for get or update when its number is unnecessary.",
+        },
+        "objective": {
+            "type": "string",
+            "default": None,
+        },
+        "resource_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+            "default": None,
+        },
+        "status": {
+            "type": "string",
+            "default": None,
+            "enum": ["pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"],
+        },
+        "dependencies": {
+            "type": "array",
+            "items": {"type": "string"},
+            "default": None,
+            "description": "Task numbers or exact task objectives.",
+        },
         "verification": {
-            "type": ["object", "null"],
+            "type": "object",
+            "default": None,
             "description": "Optional verification checks keyed by check name. Each check must contain passed (boolean) and evidence (string).",
             "additionalProperties": {
                 "type": "object",
@@ -65,8 +93,14 @@ EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
-        "result": {"type": ["string", "null"]},
-        "error": {"type": ["string", "null"]},
+        "result": {
+            "type": "string",
+            "default": None,
+        },
+        "error": {
+            "type": "string",
+            "default": None,
+        },
     },
     "required": ["action"],
     "additionalProperties": False,

@@ -476,7 +476,8 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     assert "task" in registry_properties
     assert "child_job_id" not in registry_properties and "parent_job_id" not in registry_properties
     verification_schema = registry_properties["verification"]
-    assert verification_schema["type"] == ["object", "null"]
+    assert verification_schema["type"] == "object"
+    assert verification_schema.get("default") is None
     check_schema = verification_schema["additionalProperties"]
     assert check_schema["required"] == ["passed", "evidence"]
     assert check_schema["properties"]["passed"]["type"] == "boolean"

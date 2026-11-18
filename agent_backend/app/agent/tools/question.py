@@ -57,7 +57,28 @@ class AskQuestionArguments(BaseModel):
         return self
 
 
-QUESTION_TOOL_SCHEMA: dict[str, Any] = AskQuestionArguments.model_json_schema()
+QUESTION_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "question": {
+            "type": "string",
+            "description": "The question to ask user.",
+        },
+        "options": {
+            "type": "array",
+            "items": {"type": "string"},
+            "default": [],
+            "description": "Choices user can pick. Use an empty list for an open-ended question.",
+        },
+        "recommended": {
+            "type": "string",
+            "default": "",
+            "description": "Best pick. Must match one option; leave empty when there are no options.",
+        },
+    },
+    "required": ["question"],
+    "additionalProperties": False,
+}
 
 
 def validate_question_arguments(arguments: Any) -> dict[str, Any]:

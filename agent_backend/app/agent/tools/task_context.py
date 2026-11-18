@@ -79,43 +79,106 @@ class TaskContextContent(BaseModel):
         return str(v)
 
 
-class TaskContextArguments(BaseModel):
-    """Patch canonical structured task context."""
-
-    model_config = ConfigDict(extra="allow")
-
-    content: TaskContextContent = Field(
-        ...,
-        description="Partial field patch for task context containing standard fields or arbitrary custom keys",
-    )
-
-
-def _resolve_refs(schema: dict[str, Any]) -> dict[str, Any]:
-    """Inline all $ref entries from $defs so providers receive a flat schema."""
-    import copy
-
-    resolved = copy.deepcopy(schema)
-    defs = resolved.pop("$defs", {})
-
-    def _inline(node: Any) -> Any:
-        if isinstance(node, list):
-            return [_inline(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        if "$ref" in node:
-            ref_key = node["$ref"].split("/")[-1]
-            inlined = copy.deepcopy(defs.get(ref_key, {}))
-            # Merge sibling keys from the $ref node (e.g. description override)
-            for k, v in node.items():
-                if k != "$ref":
-                    inlined[k] = v
-            return _inline(inlined)
-        return {k: _inline(v) for k, v in node.items()}
-
-    return _inline(resolved)
-
-
-TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = _resolve_refs(TaskContextArguments.model_json_schema())
+TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "content": {
+            "type": "object",
+            "description": "Partial field patch for task context containing standard fields or arbitrary custom keys",
+            "additionalProperties": True,
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "default": None,
+                    "description": "Current primary objective or user goal",
+                },
+                "workspace": {
+                    "type": "string",
+                    "default": None,
+                    "description": "Workspace path or active working directory",
+                },
+                "plan": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Planned steps or approach to achieve the goal",
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Specific conditions required for completion",
+                },
+                "constraints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Technical, operational, or design boundaries",
+                },
+                "decisions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Key architectural or implementation decisions",
+                },
+                "project_facts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Important facts learned about the project/codebase",
+                },
+                "files_changed": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Paths of files created, modified, or removed",
+                },
+                "interfaces": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "API endpoints, CLI commands, or contracts added or changed",
+                },
+                "completed_work": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Verified steps and milestones completed",
+                },
+                "verification": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Test results, checks performed, and verification evidence",
+                },
+                "pending_work": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Remaining tasks or next steps",
+                },
+                "blockers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Current blockers, issues, or blockers resolved",
+                },
+                "subagents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Subagent references, assignments, and summary results",
+                },
+                "kwargs": {
+                    "default": None,
+                    "description": "Arbitrary additional context, unstructured notes, or fallback payload",
+                },
+            },
+        }
+    },
+    "required": ["content"],
+    "additionalProperties": False,
+}
 
 
 def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
