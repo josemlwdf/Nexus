@@ -117,7 +117,7 @@ def _initial_goal_contract(prompt: str) -> dict[str, Any]:
         match = re.match(r"\s*(?:[-*•]|\d+[.)])\s+(.+?)\s*$", line)
         if match and match.group(1).strip():
             bullets.append(match.group(1).strip().strip("*_` "))
-    criteria_text = bullets or ["Satisfy the user's request"]
+    criteria_text = bullets or [f"Fulfill objective: {prompt.strip()}" if prompt.strip() else "Satisfy the user's request"]
     criteria = [{"id": f"criterion_{index}", "description": text,
                  "status": "pending", "evidence": None}
                 for index, text in enumerate(criteria_text, 1)]

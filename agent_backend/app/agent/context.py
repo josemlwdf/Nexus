@@ -89,7 +89,7 @@ def _safe_cut(messages: list[dict[str, Any]], checkpoint: int, retain: int = 6) 
                 and messages[cut].get("role") == "user"
             )
         )
-        if calls <= results and complete_turn:
+        if calls == results and complete_turn:
             return cut
         cut -= 1
     return checkpoint

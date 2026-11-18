@@ -18,6 +18,12 @@ except Exception:  # pragma: no cover
 AWAITING_INPUT_MARKER = "need_input"
 MODEL_NOT_FOUND_ERROR = "llm_model_not_found"
 CONTEXT_LIMIT_ERROR = "context_window_limit_exceeded"
+
+
+class ConversationIntegrityError(ValueError):
+    """Raised when conversation history violates tool call/result pairing or objective retention."""
+    pass
+
 MODEL_LOG = logging.getLogger("nexus.models")
 from ..provider_logging import sanitize_provider_error, suppress_provider_output
 from .tools.question import (
@@ -591,7 +597,7 @@ def _messages_within_context_limit(
             for message in group
             if message.get("role") == "tool" and message.get("tool_call_id")
         }
-        return calls <= results
+        return calls == results
 
     removed_groups: set[int] = set()
     while count() > limit:
@@ -655,6 +661,204 @@ def _provider_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         provider_messages.append(provider_message)
     return provider_messages
+
+
+def validate_conversation_history(
+    messages: list[dict[str, Any]],
+    *,
+    task_context: dict[str, Any] | None = None,
+    allow_pending: bool = False,
+) -> None:
+    """Validate tool-call relationships and user objective availability.
+
+    Invariants:
+    1. Every role: tool message must reference an existing preceding assistant tool call.
+    2. Every completed assistant tool call must have its corresponding result.
+    3. Pending tool calls must be explicitly identifiable (only at the tail if allow_pending=True).
+    4. The latest user objective must remain available in messages or canonical task context.
+    """
+    seen_calls: dict[str, dict[str, Any]] = {}
+    seen_results: dict[str, dict[str, Any]] = {}
+    pending_calls: set[str] = set()
+
+    for i, msg in enumerate(messages):
+        role = msg.get("role")
+        if role == "assistant":
+            # If there were pending calls from a previous turn, they are invalid
+            if pending_calls:
+                raise ConversationIntegrityError(
+                    f"Assistant message at index {i} follows unfulfilled tool calls: {sorted(pending_calls)}"
+                )
+            for call in msg.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("id"):
+                    call_id = str(call["id"])
+                    seen_calls[call_id] = call
+                    pending_calls.add(call_id)
+        elif role == "tool":
+            tool_call_id = str(msg.get("tool_call_id") or "")
+            if not tool_call_id:
+                raise ConversationIntegrityError(f"Tool message at index {i} is missing tool_call_id")
+            if tool_call_id not in seen_calls:
+                raise ConversationIntegrityError(
+                    f"Orphaned tool response at index {i}: tool_call_id '{tool_call_id}' "
+                    "has no preceding assistant tool call in the request snapshot"
+                )
+            if tool_call_id in seen_results:
+                raise ConversationIntegrityError(
+                    f"Duplicate tool response at index {i} for tool_call_id '{tool_call_id}'"
+                )
+            seen_results[tool_call_id] = msg
+            pending_calls.discard(tool_call_id)
+        elif pending_calls:
+            raise ConversationIntegrityError(
+                f"Message at index {i} with role '{role}' follows unfulfilled tool calls: {sorted(pending_calls)}"
+            )
+
+    if pending_calls and not allow_pending:
+        raise ConversationIntegrityError(
+            f"Assistant tool calls have missing results in request: {sorted(pending_calls)}"
+        )
+
+    def _has_content(content: Any) -> bool:
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, (list, dict)):
+            return bool(content)
+        return False
+
+    has_user_objective = any(
+        m.get("role") == "user" and _has_content(m.get("content"))
+        for m in messages
+    ) or bool(task_context and str(task_context.get("goal") or "").strip())
+
+    if not has_user_objective:
+        raise ConversationIntegrityError(
+            "Request contains no user objective: no user message found and task context goal is empty"
+        )
+
+
+def _partition_interaction_groups_with_indices(
+    messages: list[dict[str, Any]],
+) -> list[tuple[list[dict[str, Any]], list[int]]]:
+    """Partition messages into atomic interaction units while tracking original indices."""
+    groups_with_indices: list[tuple[list[dict[str, Any]], list[int]]] = []
+    current_group: list[dict[str, Any]] | None = None
+    current_indices: list[int] = []
+    pending_tool_call_ids: set[str] = set()
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("system_type") == "tool_usage":
+            continue
+
+        role = msg.get("role")
+
+        if role == "tool" and current_group is not None and pending_tool_call_ids:
+            tool_call_id = str(msg.get("tool_call_id") or "")
+            if tool_call_id in pending_tool_call_ids:
+                current_group.append(msg)
+                current_indices.append(idx)
+                pending_tool_call_ids.remove(tool_call_id)
+                continue
+
+        if current_group is not None:
+            groups_with_indices.append((current_group, current_indices))
+            current_group = None
+            current_indices = []
+            pending_tool_call_ids.clear()
+
+        if role == "user":
+            if groups_with_indices and all(m.get("role") == "user" for m in groups_with_indices[-1][0]):
+                groups_with_indices[-1][0].append(msg)
+                groups_with_indices[-1][1].append(idx)
+            else:
+                groups_with_indices.append(([msg], [idx]))
+        elif role == "assistant":
+            tool_calls = [
+                str(c["id"])
+                for c in (msg.get("tool_calls") or [])
+                if isinstance(c, dict) and c.get("id")
+            ]
+            if tool_calls:
+                current_group = [msg]
+                current_indices = [idx]
+                pending_tool_call_ids = set(tool_calls)
+            else:
+                groups_with_indices.append(([msg], [idx]))
+        else:
+            groups_with_indices.append(([msg], [idx]))
+
+    if current_group is not None:
+        groups_with_indices.append((current_group, current_indices))
+
+    return groups_with_indices
+
+
+def _partition_interaction_groups(
+    messages: list[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Group messages into atomic interaction units.
+
+    Units include:
+    - User turn: one or more consecutive user messages.
+    - Assistant tool turn: assistant message with tool_calls and its matching tool messages.
+    - Assistant text turn: assistant message without tool_calls.
+    - System turn: system messages (ignoring UI tool_usage events).
+    """
+    return [group for group, _indices in _partition_interaction_groups_with_indices(messages)]
+
+
+def _interaction_aware_window(
+    messages: list[dict[str, Any]],
+    *,
+    checkpoint: int = 0,
+    target_recent: int = 8,
+    task_context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Select complete interaction groups up to target_recent messages, preserving pairing and user objective."""
+    if not messages:
+        return []
+
+    groups_with_indices = _partition_interaction_groups_with_indices(messages)
+    if not groups_with_indices:
+        return []
+
+    # Filter groups within the active checkpoint window.
+    # If checkpoint > 0, include groups that have messages at or after checkpoint.
+    eligible_groups: list[tuple[list[dict[str, Any]], list[int]]] = []
+    for group, indices in groups_with_indices:
+        if checkpoint <= 0 or any(idx >= checkpoint for idx in indices):
+            eligible_groups.append((group, indices))
+
+    selected_groups: list[list[dict[str, Any]]] = []
+    selected_first_idx: int | None = None
+    count = 0
+    for group, indices in reversed(eligible_groups):
+        selected_groups.append(group)
+        selected_first_idx = indices[0]
+        count += len(group)
+        if count >= target_recent:
+            break
+    selected_groups.reverse()
+
+    has_user = any(
+        m.get("role") == "user"
+        for g in selected_groups
+        for m in g
+    )
+
+    if not has_user:
+        # Retain the latest user message from prior history
+        cutoff = selected_first_idx if selected_first_idx is not None else len(messages)
+        latest_user_msg = next(
+            (m for m in reversed(messages[:cutoff]) if m.get("role") == "user"),
+            None,
+        )
+        if latest_user_msg is not None:
+            selected_groups.insert(0, [latest_user_msg])
+
+    flattened = [m for g in selected_groups for m in g]
+    return _provider_messages(flattened)
+
 
 
 def _append_tool_usage_event(
@@ -1365,7 +1569,12 @@ def run_agent_loop(
                         request_agent_prompt, request_tools = agent_prompt, litellm_tools
                     # Durable older state is represented by task_context; keep
                     # only the active checkpoint tail and a small recent window.
-                    request_messages = _provider_messages(messages[max(active_checkpoint, len(messages) - 8):])
+                    request_messages = _interaction_aware_window(
+                        messages,
+                        checkpoint=active_checkpoint,
+                        target_recent=8,
+                        task_context=active_context,
+                    )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
                     if request_agent_prompt:
@@ -1387,6 +1596,7 @@ def run_agent_loop(
                             limit=context_limit,
                             tools=request_tools or None,
                         )
+                    validate_conversation_history(request_messages, task_context=active_context)
                     completion_kwargs["messages"] = request_messages
                     if first_main_request_pending:
                         completion_kwargs["reasoning_effort"] = "high"
@@ -1422,6 +1632,10 @@ def run_agent_loop(
                     # Consume the one-time override before dispatch so a
                     # provider fallback or later loop iteration cannot reuse it.
                     first_main_request_pending = False
+                    validate_conversation_history(
+                        completion_kwargs["messages"],
+                        task_context=active_context,
+                    )
                     with suppress_provider_output():
                         response = completion(**completion_kwargs)
                     if model_usage_recorder is not None:

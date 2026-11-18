@@ -5,6 +5,231 @@ from __future__ import annotations
 import json
 from typing import Any
 
+_GENERIC_CRITERIA_PHRASES = frozenset({
+    "satisfy the user's request",
+    "satisfy the users request",
+    "complete the request",
+    "fulfill the request",
+})
+
+_INTERNAL_META_TOOLS = frozenset({"update_task_context"})
+
+_MAX_TOOL_OUTPUT_CHARS = 1_000
+
+
+def _resolve_explicit_criteria(
+    contract: dict[str, Any],
+    task_context: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Extract explicit acceptance criteria, replacing generic placeholders when possible."""
+    contract_criteria: list[dict[str, Any]] = contract.get("criteria") or []
+    tc_acceptance: list[Any] = (task_context or {}).get("acceptance_criteria") or []
+
+    # Normalise task-context acceptance criteria to dicts with id/description
+    tc_criteria: list[dict[str, Any]] = []
+    for index, item in enumerate(tc_acceptance, 1):
+        if isinstance(item, str) and item.strip():
+            tc_criteria.append({
+                "id": f"ac_{index}",
+                "description": item.strip(),
+                "status": "pending",
+                "evidence": None,
+            })
+        elif isinstance(item, dict) and isinstance(item.get("description"), str) and item["description"].strip():
+            tc_criteria.append({
+                "id": item.get("id") or f"ac_{index}",
+                "description": item["description"].strip(),
+                "status": item.get("status", "pending"),
+                "evidence": item.get("evidence"),
+            })
+
+    # Identify which contract criteria are purely generic
+    generic_ids: set[str] = set()
+    explicit_contract: list[dict[str, Any]] = []
+    for criterion in contract_criteria:
+        if not isinstance(criterion, dict):
+            continue
+        desc = (criterion.get("description") or "").strip().casefold()
+        if desc in _GENERIC_CRITERIA_PHRASES:
+            generic_ids.add(str(criterion.get("id", "")))
+        else:
+            explicit_contract.append(criterion)
+
+    # Merge: prefer task-context acceptance criteria when contract is entirely generic
+    if tc_criteria:
+        # Extend explicit_contract with any tc_criteria not already represented
+        existing_descriptions = {
+            (c.get("description") or "").strip().casefold() for c in explicit_contract
+        }
+        for tc in tc_criteria:
+            if tc["description"].casefold() not in existing_descriptions:
+                explicit_contract.append(tc)
+                existing_descriptions.add(tc["description"].casefold())
+        if explicit_contract:
+            return explicit_contract
+
+    # If only generic criteria remain and no tc_criteria, synthesise one from the objective
+    if not explicit_contract:
+        objective = (contract.get("objective") or "").strip()
+        fallback_desc = (
+            f"Fulfill objective: {objective}" if objective
+            else "Satisfy the user's request"
+        )
+        return [{
+            "id": "criterion_1",
+            "description": fallback_desc,
+            "status": "pending",
+            "evidence": None,
+        }]
+
+    return explicit_contract
+
+
+def _extract_relevant_tool_results(
+    history: list[dict[str, Any]],
+    max_results: int = 10,
+) -> list[dict[str, Any]]:
+    """Extract up to max_results recent tool executions from history."""
+    # Build a map from tool_call_id -> tool result message
+    tool_results_by_id: dict[str, dict[str, Any]] = {}
+    for message in history:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "tool":
+            tool_call_id = message.get("tool_call_id") or message.get("id")
+            if tool_call_id:
+                tool_results_by_id[str(tool_call_id)] = message
+
+    extracted: list[dict[str, Any]] = []
+    for message in reversed(history):
+        if len(extracted) >= max_results:
+            break
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") != "assistant":
+            continue
+        tool_calls = message.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            continue
+        for tc in reversed(tool_calls):
+            if len(extracted) >= max_results:
+                break
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            tool_name = fn.get("name") or ""
+            raw_args: dict[str, Any] = {}
+            args_str = fn.get("arguments") or ""
+            if args_str:
+                try:
+                    raw_args = json.loads(args_str)
+                except (TypeError, ValueError):
+                    raw_args = {"raw": args_str}
+
+            # Unwrap invoke_tool calls to their actual target
+            if tool_name == "invoke_tool":
+                tool_name = raw_args.get("tool_name") or raw_args.get("name") or tool_name
+                inner_args = raw_args.get("tool_input") or raw_args.get("arguments") or {}
+                if isinstance(inner_args, str):
+                    try:
+                        inner_args = json.loads(inner_args)
+                    except (TypeError, ValueError):
+                        inner_args = {"raw": inner_args}
+                raw_args = inner_args if isinstance(inner_args, dict) else raw_args
+
+            # Skip internal meta-tools whose state is captured in task_context
+            if tool_name in _INTERNAL_META_TOOLS:
+                continue
+
+            tool_call_id = tc.get("id")
+            output: str | None = None
+            if tool_call_id and tool_call_id in tool_results_by_id:
+                result_msg = tool_results_by_id[tool_call_id]
+                raw_output = result_msg.get("content") or ""
+                if isinstance(raw_output, list):
+                    # Some providers return content as a list of blocks
+                    raw_output = " ".join(
+                        block.get("text", "") if isinstance(block, dict) else str(block)
+                        for block in raw_output
+                    )
+                raw_output = str(raw_output)
+                if len(raw_output) > _MAX_TOOL_OUTPUT_CHARS:
+                    half = _MAX_TOOL_OUTPUT_CHARS // 2
+                    output = (
+                        raw_output[:half]
+                        + f"\n... [{len(raw_output) - _MAX_TOOL_OUTPUT_CHARS} chars truncated] ...\n"
+                        + raw_output[-half:]
+                    )
+                else:
+                    output = raw_output
+
+            entry: dict[str, Any] = {"tool": tool_name, "args": raw_args}
+            if output is not None:
+                entry["output"] = output
+            extracted.append(entry)
+
+    extracted.reverse()
+    return extracted
+
+
+def _extract_unresolved_issues(
+    contract: dict[str, Any],
+    task_context: dict[str, Any] | None,
+    tool_results: list[dict[str, Any]],
+) -> list[str]:
+    """Aggregate pending work, blockers, and recent failed tool errors into a deduplicated list."""
+    issues: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        normalised = text.strip()
+        if normalised and normalised.casefold() not in seen:
+            seen.add(normalised.casefold())
+            issues.append(normalised)
+
+    for item in contract.get("pending_work") or []:
+        if isinstance(item, str):
+            _add(item)
+
+    for item in contract.get("blockers") or []:
+        if isinstance(item, str):
+            _add(item)
+
+    tc = task_context or {}
+    for item in tc.get("pending_work") or []:
+        if isinstance(item, str):
+            _add(item)
+    for item in tc.get("blockers") or []:
+        if isinstance(item, str):
+            _add(item)
+
+    # Surface any tool outputs that look like errors
+    error_keywords = ("error", "failed", "exception", "traceback", "not found", "exit code 1")
+    for result in tool_results:
+        output = result.get("output") or ""
+        if any(kw in output.lower() for kw in error_keywords):
+            tool_name = result.get("tool", "unknown_tool")
+            snippet = output[:200].strip()
+            _add(f"Tool '{tool_name}' reported an issue: {snippet}")
+
+    return issues
+
+
+def _clean_task_context(task_context: dict[str, Any] | None) -> dict[str, Any]:
+    """Omit empty lists, empty strings, and null fields from task_context."""
+    if not isinstance(task_context, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key, value in task_context.items():
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, list) and not value:
+            continue
+        cleaned[key] = value
+    return cleaned
+
 
 def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], history: list[dict[str, Any]],
                   request_recorder=None, usage_recorder=None, api_key: str | None = None,
@@ -13,20 +238,28 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
     from litellm import completion
     from .loop import _resolve_litellm_model
 
-    criteria = contract.get("criteria") or []
+    explicit_criteria = _resolve_explicit_criteria(contract, task_context)
+    relevant_tool_results = _extract_relevant_tool_results(history)
+    clean_context = _clean_task_context(task_context)
+    unresolved_issues = _extract_unresolved_issues(contract, task_context, relevant_tool_results)
+
     messages = [
         {"role": "system", "content": (
             "Evaluate whether the user's request is complete. Return JSON only: "
             '{"criteria":[{"id":"...","passed":true,"evidence":"..."}],"additional_criteria":[],"pending_work":[],"blockers":[]} '
             "Return exactly one result per supplied criterion. Also identify concrete requirements introduced by later user "
             "steering that are not already covered as additional_criteria [{id,description}]. A pass requires specific "
-            "evidence from the transcript, canonical task context, or tool results; do not infer unseen work. If evidence "
-            "is insufficient, mark it false. Include every action still needed in pending_work."
+            "evidence from the canonical task context, relevant tool results, or verification evidence; do not infer unseen work. "
+            "If evidence is insufficient, mark it false. Check unresolved issues, and include every action still needed in pending_work."
         )},
-        {"role": "user", "content": json.dumps({"objective": contract.get("objective"), "criteria": criteria,
-                                                    "constraints": contract.get("constraints", []),
-                                                    "task_context": task_context or {},
-                                                    "transcript": history[-24:]}, ensure_ascii=False)},
+        {"role": "user", "content": json.dumps({
+            "objective": contract.get("objective"),
+            "criteria": explicit_criteria,
+            "acceptance_criteria": [c.get("description") for c in explicit_criteria if isinstance(c, dict)],
+            "relevant_tool_results": relevant_tool_results,
+            "task_context": clean_context,
+            "unresolved_issues": unresolved_issues,
+        }, ensure_ascii=False)},
     ]
     request = {"model": _resolve_litellm_model(model=model, provider=provider), "messages": messages,
                "response_format": {"type": "json_object"}}
@@ -52,7 +285,7 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
     if not isinstance(content, str):
         raise ValueError("goal_evaluator_missing_response")
     result = json.loads(content)
-    return apply_evaluation(criteria, result)
+    return apply_evaluation(explicit_criteria, result)
 
 
 def apply_evaluation(criteria: list[dict[str, Any]], result: dict[str, Any]) -> dict[str, Any]:
