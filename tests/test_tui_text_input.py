@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 from textual import on
@@ -78,7 +79,7 @@ def test_inline_text_input_enter_emits_submitted_value() -> None:
     asyncio.run(run_test())
 
 
-def test_inline_text_input_escape_returns_focus_to_prompt(monkeypatch) -> None:
+def test_inline_text_input_escape_returns_to_question_choices(monkeypatch) -> None:
     async def run_test() -> None:
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
@@ -89,7 +90,6 @@ def test_inline_text_input_escape_returns_focus_to_prompt(monkeypatch) -> None:
             app._render_question_panel(job)
             await pilot.pause()
             choices = app.query_one("#question-list")
-            assert choices.has_focus
 
             await app._submit_question_choice(QuestionItem("Other", other=True))
             await pilot.pause()
@@ -100,7 +100,7 @@ def test_inline_text_input_escape_returns_focus_to_prompt(monkeypatch) -> None:
             await pilot.pause()
             assert not app.query_one("#inline-text-input").display
             assert app.query_one("#question-panel").display
-            assert app.query_one("#command-input").has_focus
+            assert app.query_one("#question-list").has_focus
             app.client = None
 
     asyncio.run(run_test())
@@ -130,6 +130,63 @@ def test_inline_custom_answer_is_sent_on_enter(monkeypatch) -> None:
             assert submitted == [("question-job", "custom answer")]
             assert not app.query_one("#inline-text-input").display
             assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_cancel_question_success_closes_panel_and_failure_preserves_it(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = _question_job(app)
+        app.jobs = {job.id: job}
+        calls: list[str] = []
+        updated = replace(job, status="queued", pending_question=None)
+
+        async def cancel(job_id: str):
+            calls.append(job_id)
+            return updated
+
+        monkeypatch.setattr(app, "_cancel_question", cancel)
+        async with app.run_test() as pilot:
+            app._render_question_panel(job)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert calls == [job.id]
+            assert not app.query_one("#question-panel").display
+
+            app._render_question_panel(job)
+            async def fail(_job_id: str):
+                raise RuntimeError("network unavailable")
+            monkeypatch.setattr(app, "_cancel_question", fail)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.query_one("#question-panel").display
+            assert app.query_one("#question-list").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_long_question_wraps_and_choices_remain_reachable(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = _question_job(app)
+        job = replace(job, pending_question={"question": "A long question " * 50, "options": ["A", "B"]})
+        app.jobs = {job.id: job}
+        async with app.run_test(size=(36, 18)) as pilot:
+            app._render_question_panel(job)
+            await pilot.pause()
+            heading = app.query_one("#question-heading")
+            assert heading.region.width < len("A long question " * 50)
+            assert heading.region.height > 1
+            choices = app.query_one("#question-list")
+            assert len(choices.children) == 3
+            choices.focus()
+            await pilot.press("down", "down")
+            assert choices.index == 2
             app.client = None
 
     asyncio.run(run_test())

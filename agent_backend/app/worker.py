@@ -34,6 +34,8 @@ from .database import (
     list_subagent_jobs,
     set_parent_coordination_status,
     update_goal_contract,
+    update_goal_contract_for_task,
+    classify_and_maybe_start_task,
 )
 from .llm import update_configured_model
 from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
@@ -466,6 +468,24 @@ class JobWorkerManager:
         job = get_job(self.db_path, job_id)
         if not job or job["status"] != "queued":
             return
+        if (job.get("output") == "Resumed with user input." and job.get("history")
+                and job["history"][-1].get("role") == "user"):
+            latest_user = next((item.get("content") for item in reversed(job["history"])
+                                if item.get("role") == "user"), None)
+            if isinstance(latest_user, str) and latest_user.strip():
+                try:
+                    from .agent.goals import classify_task_turn
+                    switched = classify_and_maybe_start_task(
+                        self.db_path, job_id, latest_user,
+                        lambda objective, message: classify_task_turn(
+                            model=self.llm_model, provider=self.llm_provider,
+                            objective=objective, message=message),
+                        history_start_index=len(job["history"]) - 1)
+                    if switched:
+                        job = get_job(self.db_path, job_id) or job
+                except Exception:
+                    # Classification errors default to a continuation.
+                    pass
         if job.get("goal_contract", {}).get("status") == "blocked":
             resumed_contract = job["goal_contract"]
             resumed_contract.update(status="active", stop_reason=None, blockers=[])
@@ -497,6 +517,28 @@ class JobWorkerManager:
             nonlocal task_context, context_checkpoint
             update_task_context(self.db_path, job_id, value, checkpoint)
             task_context, context_checkpoint = value, checkpoint
+
+        def consume_and_classify(current_history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            nonlocal task_context, context_checkpoint
+            messages = consume_steering_messages(self.db_path, job_id, current_history)
+            if not messages:
+                return messages
+            try:
+                from .agent.goals import classify_task_turn
+                for index, message in enumerate(messages):
+                    switched = classify_and_maybe_start_task(
+                        self.db_path, job_id, str(message.get("content") or ""),
+                        lambda objective, text: classify_task_turn(
+                            model=model, provider=provider, objective=objective, message=text),
+                        history_start_index=max(0, len(current_history) + index))
+                    if switched:
+                        fresh = get_job(self.db_path, job_id) or {}
+                        task_context = fresh.get("task_context") or {}
+                        context_checkpoint = 0
+            except Exception:
+                # Classification failures retain the current episode.
+                pass
+            return messages
 
         coordinator_working_path = os.getcwd()
 
@@ -675,6 +717,9 @@ class JobWorkerManager:
                 mcp_tool_schemas=conversation_mcp.tool_schemas(),
                 tool_executor=(lambda name, args: _plan_mode_tool_executor(conversation_mcp, name, args)) if mode == "plan" else conversation_mcp.call_tool,
                 task_context=task_context,
+                session_context=job.get("session_context") or {},
+                task_context_provider=lambda: ((get_job(self.db_path, job_id) or {}).get("task_context") or {},
+                                               (get_job(self.db_path, job_id) or {}).get("context_checkpoint", 0)),
                 context_checkpoint=context_checkpoint,
                 thinking_level=(
                     job.get("thinking_level")
@@ -699,9 +744,7 @@ class JobWorkerManager:
                 allow_subagents=job.get("parent_job_id") is None and mode == "agent",
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
-                steering_message_consumer=lambda current_history: consume_steering_messages(
-                    self.db_path, job_id, current_history
-                ),
+                steering_message_consumer=consume_and_classify,
                 model_request_recorder=lambda request: record_model_request(
                     self.db_path, job_id, request["model"],
                     {key: value for key, value in request.items() if key != "request_type"},
@@ -778,6 +821,7 @@ class JobWorkerManager:
                 result["output"] = "Stopped by user."
             evaluation_job = get_job(self.db_path, job_id) or {}
             contract = evaluation_job.get("goal_contract") or {}
+            evaluation_task_id = (evaluation_job.get("active_task") or {}).get("id")
             if status == "completed" and contract and mode == "agent":
                 from .agent.goals import evaluate_goal
                 evaluation_entry = next((
@@ -792,7 +836,7 @@ class JobWorkerManager:
                                                provider=evaluation_entry.get("provider", provider),
                                                contract=contract,
                                                task_context=evaluation_job.get("task_context"),
-                                               history=result.get("history", history),
+                                               history=(result.get("history", history)[(evaluation_job.get("active_task") or {}).get("history_start_index", 0):]),
                                                request_recorder=lambda request: record_model_request(
                                                    self.db_path, job_id, request["model"], request,
                                                    input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
@@ -803,19 +847,33 @@ class JobWorkerManager:
                                                api_key=evaluation_api_key,
                                                api_base=evaluation_entry.get("base_url"))
                 except Exception as exc:
+                    latest_job = get_job(self.db_path, job_id) or {}
+                    if (latest_job.get("active_task") or {}).get("id") != evaluation_task_id:
+                        history = latest_job.get("history", history)
+                        continue
                     status = "failed"
                     result["output"] = None
                     result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
                     contract["stop_reason"] = "goal_evaluation_failed"
-                    update_goal_contract(self.db_path, job_id, contract)
+                    if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                        latest_job = get_job(self.db_path, job_id) or {}
+                        history = latest_job.get("history", history)
+                        continue
                 else:
+                    latest_job = get_job(self.db_path, job_id) or {}
+                    if (latest_job.get("active_task") or {}).get("id") != evaluation_task_id:
+                        history = latest_job.get("history", history)
+                        continue
                     contract["criteria"] = evaluation["criteria"]
                     contract["pending_work"] = evaluation["pending_work"]
                     contract["blockers"] = evaluation["blockers"]
                     if evaluation["complete"]:
                         contract["status"] = "completed"
                         contract["stop_reason"] = None
-                        update_goal_contract(self.db_path, job_id, contract)
+                        if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                            latest_job = get_job(self.db_path, job_id) or {}
+                            history = latest_job.get("history", history)
+                            continue
                     else:
                         blockers = evaluation.get("blockers") or []
                         if blockers:
@@ -827,21 +885,27 @@ class JobWorkerManager:
                             result["pending_question"] = {"question": question, "options": []}
                             result["output"] = question
                             status = "awaiting_input"
-                            update_goal_contract(self.db_path, job_id, contract)
+                            if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                                latest_job = get_job(self.db_path, job_id) or {}
+                                history = latest_job.get("history", history)
+                                continue
                         else:
                             contract["status"] = "active"
-                            update_goal_contract(self.db_path, job_id, contract)
+                            if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                                latest_job = get_job(self.db_path, job_id) or {}
+                                history = latest_job.get("history", history)
+                                continue
                             history = result.get("history", history)
                             pending = "; ".join(str(item) for item in contract["pending_work"] if item)
                             if not pending:
                                 pending = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
-                            history.append({"role": "system", "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, then provide a final response when evidence supports completion."})
+                            history.append({"role": "system", "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion."})
                             update_job(self.db_path, job_id, status="running", history=history, error=None)
                             continue
             elif status == "awaiting_input" and contract:
                 contract.update(status="blocked", stop_reason="awaiting_input",
                                 blockers=[(result.get("pending_question") or {}).get("question", "User input required")])
-                update_goal_contract(self.db_path, job_id, contract)
+                update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract)
             if status not in {"awaiting_input", "completed", "failed", "cancelled"}:
                 status = "failed"
 
@@ -856,6 +920,20 @@ class JobWorkerManager:
                 pending_tool_call_id=result.get("pending_tool_call_id"),
             )
             if should_continue:
+                prior_length = len(result.get("history", history))
+                try:
+                    from .agent.goals import classify_task_turn
+                    for index, message in enumerate(history[prior_length:]):
+                        if message.get("role") != "user":
+                            continue
+                        classify_and_maybe_start_task(
+                            self.db_path, job_id, str(message.get("content") or ""),
+                            lambda objective, text: classify_task_turn(
+                                model=model, provider=provider, objective=objective, message=text),
+                            history_start_index=prior_length + index)
+                except Exception:
+                    # A classifier failure leaves the active episode unchanged.
+                    pass
                 continue
 
             with self._model_lock:

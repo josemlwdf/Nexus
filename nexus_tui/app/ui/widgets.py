@@ -15,6 +15,7 @@ from ..shared import (
     HIGHLIGHT,
     INPUT_BACKGROUND_COLOR,
     JobState,
+    TEXT_COLOR,
     format_model_display_name,
     highlight,
 )
@@ -80,13 +81,14 @@ class ModelItem(ListItem):
 class QuestionItem(ListItem):
     """Selectable answer option for a pending agent question."""
 
-    def __init__(self, value: str, recommended: bool = False, other: bool = False) -> None:
+    def __init__(self, value: str, recommended: bool = False, other: bool = False, cancel: bool = False) -> None:
         label = escape(value)
         if recommended:
             label += f" [bold {highlight}](Recommended)[/]"
         super().__init__(Label(label))
         self.value = value
         self.other = other
+        self.cancel = cancel
 
 
 class SelectablePanel(Vertical):
@@ -109,6 +111,18 @@ class SelectablePanel(Vertical):
     def compose(self) -> ComposeResult:
         yield Label(self.title, id=self.heading_id)
         yield ListView(id=self.list_id)
+
+
+class QuestionPanel(Vertical):
+    """Panel for a pending question and its keyboard hint."""
+
+    def compose(self) -> ComposeResult:
+        yield Label("", id="question-heading")
+        yield Label(
+            f"[bold {highlight}]Esc[/] [{TEXT_COLOR}]Cancel[/]",
+            id="question-cancel-hint",
+        )
+        yield ListView(id="question-list")
 
 
 class ConfirmationPanel(Vertical):

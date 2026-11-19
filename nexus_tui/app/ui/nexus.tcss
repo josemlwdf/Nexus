@@ -311,6 +311,34 @@ SelectablePanel {
     max-height: 10;
 }
 
+#question-panel {
+    width: 80;
+    max-width: 100%;
+    height: auto;
+    max-height: 1fr;
+    border: round $accent;
+    margin-bottom: 1;
+    padding: 0 1;
+}
+
+#question-heading {
+    height: auto;
+    max-height: 1fr;
+    width: 1fr;
+    color: $color-heading;
+}
+
+#question-cancel-hint {
+    height: 1;
+    color: $text-muted;
+}
+
+#question-list {
+    height: auto;
+    max-height: 1fr;
+    overflow-y: auto;
+}
+
 ConfirmationPanel {
     width: 80;
     max-width: 100%;

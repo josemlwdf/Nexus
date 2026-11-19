@@ -2,14 +2,17 @@ from agent_backend.app.agent.goals import (
     apply_evaluation,
     _resolve_explicit_criteria,
     _extract_relevant_tool_results,
-    _extract_unresolved_issues,
+    _extract_issue_sections,
     _clean_task_context,
 )
-from agent_backend.app.database import create_job, get_job, init_db, update_job_mode, update_task_context
+from agent_backend.app.database import (create_job, get_job, init_db, update_job_mode,
+    update_task_context, start_task_episode, update_goal_contract_for_task,
+    classify_and_maybe_start_task, update_session_context, finalize_job_or_continue)
 import agent_backend.app.agent.goals as goals
 import agent_backend.app.agent.loop as loop
 import json
 import sys
+import threading
 from types import SimpleNamespace
 
 
@@ -31,7 +34,105 @@ def test_project_facts_carry_forward_to_a_new_goal_in_same_workspace(tmp_path):
     context["project_facts"] = ["Uses SQLite"]
     update_task_context(path, first["id"], context, 1)
     second = create_job(path, "next request", workspace_root=str(tmp_path))
-    assert second["task_context"]["project_facts"] == ["Uses SQLite"]
+    assert second["session_context"]["project_facts"] == ["Uses SQLite"]
+
+
+def test_task_episode_switch_archives_result_and_resets_task_context(tmp_path):
+    path = str(tmp_path / "episodes.db")
+    init_db(path)
+    created = create_job(path, "first request", workspace_root=str(tmp_path))
+    task_id = created["active_task"]["id"]
+    context = created["task_context"]
+    context["decisions"] = ["temporary decision"]
+    update_task_context(path, created["id"], context, 7)
+    start_task_episode(path, created["id"], "unrelated second request", history_start_index=1)
+    switched = get_job(path, created["id"])
+    assert switched["task_history"][0]["id"] == task_id
+    assert switched["active_task"]["objective"] == "unrelated second request"
+    assert switched["active_task"]["id"] != task_id
+    assert switched["task_context"]["decisions"] == []
+    assert switched["context_checkpoint"] == 0
+    assert update_goal_contract_for_task(path, created["id"], task_id, {"status": "completed"}) is False
+    assert get_job(path, created["id"])["goal_contract"]["status"] == "active"
+
+
+def test_continuation_and_classifier_failure_preserve_active_episode(tmp_path):
+    path = str(tmp_path / "continuation.db")
+    init_db(path)
+    created = create_job(path, "implement feature", workspace_root=str(tmp_path))
+    context = created["task_context"]
+    context["decisions"] = ["Keep the existing API"]
+    update_task_context(path, created["id"], context, 4)
+    original = get_job(path, created["id"])
+    assert classify_and_maybe_start_task(path, created["id"], "also add a regression check",
+                                         lambda _objective, _message: False) is False
+    def failed_classifier(_objective, _message):
+        raise RuntimeError("classification unavailable")
+    assert classify_and_maybe_start_task(path, created["id"], "unclear request",
+                                         failed_classifier) is False
+    continued = get_job(path, created["id"])
+    assert continued["active_task"]["id"] == original["active_task"]["id"]
+    assert continued["goal_contract"]["criteria"] == original["goal_contract"]["criteria"]
+    assert continued["task_context"]["decisions"] == ["Keep the existing API"]
+    assert continued["context_checkpoint"] == 4
+
+
+def test_new_episode_archives_result_and_inherits_session_context(tmp_path):
+    path = str(tmp_path / "switch.db")
+    init_db(path)
+    created = create_job(path, "implement feature", workspace_root=str(tmp_path))
+    update_session_context(path, created["id"], {"workspace": str(tmp_path), "project_facts": ["Uses SQLite"]})
+    finalize_job_or_continue(path, created["id"], status="completed", history=created["history"],
+                             output="Feature implemented", error=None)
+    original = get_job(path, created["id"])
+    assert classify_and_maybe_start_task(path, created["id"], "Now summarize the quarterly report",
+                                         lambda _objective, _message: True, history_start_index=1)
+    switched = get_job(path, created["id"])
+    archived = switched["task_history"][0]
+    assert archived["result"] == "Feature implemented"
+    assert archived["status"] == "completed"
+    assert archived["goal_contract"]["criteria"] == original["goal_contract"]["criteria"]
+    assert switched["active_task"]["objective"] == "Now summarize the quarterly report"
+    assert switched["goal_contract"]["criteria"] != original["goal_contract"]["criteria"]
+    assert switched["task_context"]["decisions"] == []
+    assert switched["context_checkpoint"] == 0
+    assert switched["session_context"]["project_facts"] == ["Uses SQLite"]
+
+
+def test_turn_arriving_during_evaluation_is_excluded_from_old_episode(app_client, wait_for_status, monkeypatch):
+    _, client = app_client
+    evaluation_entered = threading.Event()
+    release_evaluation = threading.Event()
+    evaluations = []
+    monkeypatch.setattr(loop, "completion", lambda **_kwargs: {
+        "choices": [{"message": {"content": "done"}}]
+    })
+    monkeypatch.setattr(goals, "classify_task_turn", lambda *, message, **_kwargs:
+        "Mars" in message)
+
+    def evaluate(**kwargs):
+        evaluations.append(kwargs)
+        if len(evaluations) == 1:
+            evaluation_entered.set()
+            assert release_evaluation.wait(5)
+        criteria = [{**item, "status": "passed", "evidence": "Observed completion"}
+                    for item in kwargs["contract"]["criteria"]]
+        return {"criteria": criteria, "pending_work": [], "blockers": [], "complete": True}
+
+    monkeypatch.setattr(goals, "evaluate_goal", evaluate)
+    created = client.post("/jobs", json={"prompt": "Implement the parser"}).get_json()
+    assert evaluation_entered.wait(5)
+    response = client.post(f"/jobs/{created['job_id']}/respond", json={"response": "Now summarize Mars"})
+    assert response.status_code == 200
+    release_evaluation.set()
+    final = wait_for_status(client, created["job_id"], {"completed", "failed"})
+    assert final["status"] == "completed"
+    assert len(evaluations) >= 2
+    assert evaluations[0]["contract"]["objective"] == "Implement the parser"
+    assert all("Mars" not in str(item) for item in evaluations[0]["history"])
+    assert evaluations[1]["contract"]["objective"] == "Now summarize Mars"
+    assert any("Mars" in str(item) for item in evaluations[1]["history"])
+    assert final["task_history"][0]["result"] == "done"
 
 
 def test_evaluation_does_not_pass_without_evidence():
@@ -356,8 +457,8 @@ def test_evaluator_receives_relevant_tool_results_and_no_transcript():
     assert terminal_result.get("output") == "5 passed, 0 failed"
 
 
-def test_evaluator_receives_unresolved_issues():
-    """Blockers and pending work from task_context and failed tools appear in unresolved_issues."""
+def test_evaluator_receives_separate_issue_sections():
+    """Current blockers/work stay distinct; historical errors need a demonstrated recovery."""
     contract = {
         "objective": "Deploy",
         "criteria": [],
@@ -370,14 +471,22 @@ def test_evaluator_receives_unresolved_issues():
     }
     tool_results = [
         {"tool": "terminal_exec", "args": {"command": "make deploy"}, "output": "Error: connection refused"},
+        {"tool": "terminal_exec", "args": {"command": "make deploy"}, "output": "Deployment succeeded"},
     ]
-    issues = _extract_unresolved_issues(contract, task_context, tool_results)
-    assert any("Restart the server" in i for i in issues)
-    assert any("DATABASE_URL" in i for i in issues)
-    assert any("Apply database migration" in i for i in issues)
-    assert any("terminal_exec" in i and "error" in i.lower() for i in issues)
-    # No duplicates
-    assert len(issues) == len(set(i.casefold() for i in issues))
+    sections = _extract_issue_sections(contract, task_context, tool_results)
+    assert any("Restart the server" in i["issue"] for i in sections["pending_work"])
+    assert any("DATABASE_URL" in i["issue"] for i in sections["active_blockers"])
+    assert any("Apply database migration" in i["issue"] for i in sections["pending_work"])
+    assert sections["resolved_issues"][0]["supporting_evidence"]["tool"] == "terminal_exec"
+    assert "Deployment succeeded" in sections["resolved_issues"][0]["supporting_evidence"]["result"]
+    # An error without later recovery evidence is not promoted to a current blocker.
+    unrecovered = _extract_issue_sections(contract, task_context, tool_results[:1])
+    assert not unrecovered["resolved_issues"]
+    assert not any("connection refused" in i["issue"] for i in unrecovered["active_blockers"])
+    ambiguous = _extract_issue_sections(contract, task_context, [
+        tool_results[0], {"tool": "terminal_exec", "output": "Command output collected"},
+    ])
+    assert not ambiguous["resolved_issues"]
 
 
 def test_evaluator_system_prompt_omits_transcript_evidence_requirement(monkeypatch):
@@ -405,3 +514,39 @@ def test_evaluator_system_prompt_omits_transcript_evidence_requirement(monkeypat
     )
     # Must reference canonical task context and tool results
     assert "task context" in system_prompt.lower() or "tool results" in system_prompt.lower()
+
+
+def test_evaluator_request_has_four_sections_and_preserves_evidence_sources(monkeypatch):
+    captured = []
+
+    def fake_completion(**kwargs):
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": json.dumps({
+            "criteria": [], "pending_work": [], "blockers": [],
+        })}}], "usage": {}}
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=fake_completion))
+    goals.evaluate_goal(
+        model="test-model", provider="openai",
+        contract={"objective": "Commit", "criteria": [], "blockers": ["Check CI"],
+                  "pending_work": ["Push the commit"]},
+        history=[
+            {"role": "assistant", "tool_calls": [{"id": "c1", "function": {
+                "name": "git_commit", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "Commit created"},
+        ],
+        task_context={"verification": ["commit created"]},
+    )
+    payload = json.loads(captured[0]["messages"][1]["content"])
+    for section in ("resolved_issues", "active_blockers", "pending_work", "verification_evidence"):
+        assert section in payload
+    assert "unresolved_issues" not in payload
+    assert any(item["issue"] == "Check CI" for item in payload["active_blockers"])
+    assert any(item["issue"] == "Push the commit" for item in payload["pending_work"])
+    assert payload["verification_evidence"] == [{"claim": "commit created", "source": "task_context.verification"}]
+    tool = next(item for item in payload["relevant_tool_results"] if item["tool"] == "git_commit")
+    assert tool["output"] == "Commit created"
+    assert "git status" not in tool["output"].lower()
+    system_prompt = captured[0]["messages"][0]["content"].lower()
+    assert "originating tool and result" in system_prompt
+    assert "never represent a commit operation as a git status check" in system_prompt

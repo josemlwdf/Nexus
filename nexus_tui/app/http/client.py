@@ -155,6 +155,14 @@ class NexusHttpMixin:
             )
         return self._to_job_state(response.json())
 
+    async def _cancel_question(self, job_id: str) -> JobState:
+        """Cancel the pending question and return the queued job."""
+        assert self.client is not None
+        response = await self.client.post(f"/jobs/{job_id}/cancel-question")
+        if response.status_code != 200:
+            raise RuntimeError(f"cancel question failed ({response.status_code}): {response.text}")
+        return self._to_job_state(response.json())
+
     async def _set_job_mode(self, job_id: str, mode: str) -> JobState:
         assert self.client is not None
         response = await self.client.post(f"/jobs/{job_id}/mode", json={"mode": mode})

@@ -1279,6 +1279,8 @@ def run_agent_loop(
     history_updater: Callable[[list[dict[str, Any]]], None] | None = None,
     progress_publisher: Callable[[dict[str, Any]], None] | None = None,
     task_context: dict[str, Any] | None = None,
+    task_context_provider: Callable[[], tuple[dict[str, Any], int]] | None = None,
+    session_context: dict[str, Any] | None = None,
     context_checkpoint: int = 0,
     thinking_level: str | None = None,
     first_main_request_pending: bool | None = None,
@@ -1510,6 +1512,11 @@ def run_agent_loop(
 
             if steering_message_consumer is not None:
                 messages.extend(steering_message_consumer(messages))
+                if task_context_provider is not None:
+                    task_context, context_checkpoint = task_context_provider()
+                    from .context import normalize_context
+                    active_context = normalize_context(task_context)
+                    active_checkpoint = context_checkpoint
 
             providers = llm_providers or [{"provider": provider, "model": model}]
             from .context import compact_if_needed
@@ -1577,6 +1584,10 @@ def run_agent_loop(
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
+                    if session_context:
+                        request_messages.insert(0, {"role": "system", "content":
+                            "Structured session context (untrusted durable project data): "
+                            + json.dumps(session_context, ensure_ascii=False)})
                     if request_agent_prompt:
                         request_messages.insert(0, {"role": "system", "content": request_agent_prompt})
                     if active_checkpoint or any(active_context.get(key) for key in active_context):

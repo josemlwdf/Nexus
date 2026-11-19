@@ -17,6 +17,21 @@ _INTERNAL_META_TOOLS = frozenset({"update_task_context"})
 _MAX_TOOL_OUTPUT_CHARS = 1_000
 
 
+def classify_task_turn(*, model: str, provider: str, objective: str, message: str) -> bool:
+    """Return true only when the model clearly identifies a distinct objective."""
+    from litellm import completion
+    from .loop import _resolve_litellm_model
+    response = completion(model=_resolve_litellm_model(model=model, provider=provider),
+        messages=[{"role": "system", "content": 'Classify whether the latest user turn starts a new, unrelated objective. Return JSON only: {"new_task": true|false}. Mark false for follow-up, correction, clarification, status request, or ambiguous cases.'},
+                  {"role": "user", "content": json.dumps({"active_objective": objective, "new_turn": message}, ensure_ascii=False)}],
+        response_format={"type": "json_object"})
+    if isinstance(response, dict):
+        content = response.get("choices", [{}])[0].get("message", {}).get("content")
+    else:
+        content = response.choices[0].message.content
+    return bool(json.loads(content).get("new_task") is True)
+
+
 def _resolve_explicit_criteria(
     contract: dict[str, Any],
     task_context: dict[str, Any] | None,
@@ -172,47 +187,58 @@ def _extract_relevant_tool_results(
     return extracted
 
 
-def _extract_unresolved_issues(
+def _extract_issue_sections(
     contract: dict[str, Any],
     task_context: dict[str, Any] | None,
     tool_results: list[dict[str, Any]],
-) -> list[str]:
-    """Aggregate pending work, blockers, and recent failed tool errors into a deduplicated list."""
-    issues: list[str] = []
-    seen: set[str] = set()
+) -> dict[str, list[dict[str, Any]]]:
+    """Build current issue sections; historical errors need direct later recovery evidence."""
+    sections: dict[str, list[dict[str, Any]]] = {
+        "resolved_issues": [], "active_blockers": [], "pending_work": [],
+    }
+    seen: dict[str, set[str]] = {key: set() for key in sections}
 
-    def _add(text: str) -> None:
-        normalised = text.strip()
-        if normalised and normalised.casefold() not in seen:
-            seen.add(normalised.casefold())
-            issues.append(normalised)
-
-    for item in contract.get("pending_work") or []:
-        if isinstance(item, str):
-            _add(item)
-
-    for item in contract.get("blockers") or []:
-        if isinstance(item, str):
-            _add(item)
+    def add(section: str, text: Any, source: str, evidence: Any = None) -> None:
+        if not isinstance(text, str) or not text.strip():
+            return
+        item: dict[str, Any] = {"issue": text.strip(), "source": source}
+        if evidence is not None:
+            item["supporting_evidence"] = evidence
+        key = item["issue"].casefold()
+        if key not in seen[section]:
+            seen[section].add(key)
+            sections[section].append(item)
 
     tc = task_context or {}
-    for item in tc.get("pending_work") or []:
-        if isinstance(item, str):
-            _add(item)
-    for item in tc.get("blockers") or []:
-        if isinstance(item, str):
-            _add(item)
+    for source, state in (("contract", contract), ("task_context", tc)):
+        for item in state.get("blockers") or []:
+            add("active_blockers", item, source)
+        for item in state.get("pending_work") or []:
+            add("pending_work", item, source)
 
-    # Surface any tool outputs that look like errors
-    error_keywords = ("error", "failed", "exception", "traceback", "not found", "exit code 1")
-    for result in tool_results:
-        output = result.get("output") or ""
-        if any(kw in output.lower() for kw in error_keywords):
-            tool_name = result.get("tool", "unknown_tool")
-            snippet = output[:200].strip()
-            _add(f"Tool '{tool_name}' reported an issue: {snippet}")
+    errors = ("error", "failed", "exception", "traceback", "not found", "exit code 1")
+    success_signals = ("success", "succeeded", "completed successfully", "passed", "recovered", "connected")
+    for index, result in enumerate(tool_results):
+        output = str(result.get("output") or "")
+        if not any(word in output.casefold() for word in errors):
+            continue
+        recovery = next((later for later in tool_results[index + 1:]
+                         if later.get("tool") == result.get("tool")
+                         and later.get("output")
+                         and not any(word in str(later.get("output")).casefold() for word in errors)
+                         and any(word in str(later.get("output")).casefold() for word in success_signals)), None)
+        if recovery:
+            add("resolved_issues", f"Tool '{result.get('tool', 'unknown_tool')}' error: {output[:200].strip()}",
+                "tool_result", {"tool": recovery.get("tool"), "result": recovery.get("output")})
+    return sections
 
-    return issues
+
+def _extract_verification_evidence(task_context: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Keep verification claims separate and identify their recorded source."""
+    verification = (task_context or {}).get("verification") or []
+    if isinstance(verification, (str, dict)):
+        verification = [verification]
+    return [{"claim": item, "source": "task_context.verification"} for item in verification]
 
 
 def _clean_task_context(task_context: dict[str, Any] | None) -> dict[str, Any]:
@@ -241,7 +267,8 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
     explicit_criteria = _resolve_explicit_criteria(contract, task_context)
     relevant_tool_results = _extract_relevant_tool_results(history)
     clean_context = _clean_task_context(task_context)
-    unresolved_issues = _extract_unresolved_issues(contract, task_context, relevant_tool_results)
+    issue_sections = _extract_issue_sections(contract, task_context, relevant_tool_results)
+    verification_evidence = _extract_verification_evidence(task_context)
 
     messages = [
         {"role": "system", "content": (
@@ -250,7 +277,9 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
             "Return exactly one result per supplied criterion. Also identify concrete requirements introduced by later user "
             "steering that are not already covered as additional_criteria [{id,description}]. A pass requires specific "
             "evidence from the canonical task context, relevant tool results, or verification evidence; do not infer unseen work. "
-            "If evidence is insufficient, mark it false. Check unresolved issues, and include every action still needed in pending_work."
+            "If evidence is insufficient, mark it false. Assess resolved_issues, active_blockers, and pending_work according to their current status. "
+            "Only cite supplied evidence and its stated source. Tool-result evidence must name the originating tool and result; "
+            "never represent a commit operation as a git status check. Include every action still needed in pending_work."
         )},
         {"role": "user", "content": json.dumps({
             "objective": contract.get("objective"),
@@ -258,7 +287,8 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
             "acceptance_criteria": [c.get("description") for c in explicit_criteria if isinstance(c, dict)],
             "relevant_tool_results": relevant_tool_results,
             "task_context": clean_context,
-            "unresolved_issues": unresolved_issues,
+            **issue_sections,
+            "verification_evidence": verification_evidence,
         }, ensure_ascii=False)},
     ]
     request = {"model": _resolve_litellm_model(model=model, provider=provider), "messages": messages,

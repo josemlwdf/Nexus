@@ -14,12 +14,15 @@ from .provider_logging import sanitize_provider_error
 from .worker import BACKEND_LOG
 from .database import (
     create_job,
+    cancel_pending_question,
     delete_all_jobs,
     delete_job,
     get_job,
     list_jobs,
     submit_human_response,
     update_job_mode,
+    update_session_context,
+    update_task_context,
 )
 from .worker import JobWorkerManager
 
@@ -45,7 +48,9 @@ def _serialize_job(job: dict) -> dict:
         "output": job.get("output"),
         "error": job.get("error"),
         "pending_question": job.get("pending_question"),
-        "task_context": job.get("task_context", {}),
+        "session_context": job.get("session_context", {}),
+        "active_task": job.get("active_task", {}),
+        "task_history": job.get("task_history", []),
         "goal": goal if isinstance(goal, dict) else {},
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
@@ -279,5 +284,40 @@ def create_blueprint(
         if steering_queued:
             response_payload["steering_queued"] = True
         return jsonify(response_payload), 200
+
+    @bp.post("/jobs/<job_id>/cancel-question")
+    def cancel_question_endpoint(job_id: str) -> tuple:
+        try:
+            updated_job = cancel_pending_question(db_path, job_id)
+        except ValueError:
+            return jsonify({"error": "job_not_awaiting_input"}), 409
+        if not updated_job:
+            return jsonify({"error": "job_not_found"}), 404
+        worker_manager.enqueue(job_id)
+        return jsonify(_serialize_job(updated_job)), 200
+
+    @bp.patch("/jobs/<job_id>/context/session")
+    def update_session_context_endpoint(job_id: str) -> tuple:
+        body = request.get_json(silent=True) or {}
+        context = body.get("context")
+        if not isinstance(context, dict):
+            return jsonify({"error": "'context' (object) is required."}), 400
+        job = get_job(db_path, job_id)
+        if not job:
+            return jsonify({"error": "job_not_found"}), 404
+        update_session_context(db_path, job_id, context)
+        return jsonify(_serialize_job(get_job(db_path, job_id))), 200
+
+    @bp.patch("/jobs/<job_id>/context/task")
+    def update_task_context_endpoint(job_id: str) -> tuple:
+        body = request.get_json(silent=True) or {}
+        context = body.get("context")
+        if not isinstance(context, dict):
+            return jsonify({"error": "'context' (object) is required."}), 400
+        job = get_job(db_path, job_id)
+        if not job:
+            return jsonify({"error": "job_not_found"}), 404
+        update_task_context(db_path, job_id, context, job.get("context_checkpoint", 0))
+        return jsonify(_serialize_job(get_job(db_path, job_id))), 200
 
     return bp

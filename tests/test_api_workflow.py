@@ -56,6 +56,46 @@ def test_job_mode_defaults_validates_and_updates(app_client) -> None:
     assert explicitly_multiagent.get_json()["mode"] == "multiagent"
 
 
+def test_cancel_question_endpoint_state_checks_and_queues(app_client) -> None:
+    app, client = app_client
+    created = client.post("/jobs", json={"prompt": "pick"}).get_json()
+    job_id = created["job_id"]
+    db_path = app.extensions["agent_backend"]["db_path"]
+    from agent_backend.app.database import update_job
+    update_job(db_path, job_id, status="awaiting_input",
+               history=[{"role": "user", "content": "pick"}, {"role": "assistant", "tool_calls": [{"id": "q"}]}],
+               pending_question={"question": "Pick?", "options": ["A"]}, pending_tool_call_id="q")
+    response = client.post(f"/jobs/{job_id}/cancel-question")
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "queued"
+    assert response.get_json()["history"][0] == {"role": "user", "content": "pick"}
+    assert not any("tool_calls" in item for item in response.get_json()["history"])
+    assert response.get_json()["pending_question"] is None
+    assert "cancelled the pending question without answering" in response.get_json()["history"][-1]["content"]
+    assert client.post("/jobs/missing/cancel-question").status_code == 404
+    assert client.post(f"/jobs/{job_id}/cancel-question").status_code == 409
+
+
+def test_cancel_evaluator_question_queues_without_inventing_answer(app_client) -> None:
+    app, client = app_client
+    created = client.post("/jobs", json={"prompt": "pick"}).get_json()
+    job_id = created["job_id"]
+    db_path = app.extensions["agent_backend"]["db_path"]
+    from agent_backend.app.database import update_job
+    update_job(db_path, job_id, status="awaiting_input",
+               history=[{"role": "user", "content": "pick"}, {"role": "assistant", "content": "Which?"}],
+               pending_question={"question": "Which?", "options": []})
+    response = client.post(f"/jobs/{job_id}/cancel-question")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["status"] == "queued"
+    assert payload["pending_question"] is None
+    assert payload["history"][-1] == {
+        "role": "system",
+        "content": "The user cancelled the pending question without answering it. Continue without inferring or inventing an answer.",
+    }
+
+
 def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     """Test mcp endpoint reports configured servers and tools function."""
     _, client = app_client
@@ -385,14 +425,19 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
 
     final_job = wait_for_status(client, job_id, {"completed", "failed"})
     assert final_job["status"] == "completed"
-    assert final_job["task_context"]["decisions"] == ["Use SQLite"]
+    assert final_job["active_task"]["task_context"]["decisions"] == ["Use SQLite"]
+    assert "task_context" not in final_job
     assert any("Structured task context" in str(item.get("content", "")) for item in requests[1]["messages"])
 
     fetched = client.get(f"/jobs/{job_id}").get_json()
     listed = client.get("/jobs").get_json()["jobs"][0]
-    assert fetched["task_context"] == final_job["task_context"]
+    assert fetched["active_task"] == final_job["active_task"]
+    assert "task_context" not in fetched
+    assert "task_context" not in listed
+    assert isinstance(fetched["session_context"], dict)
+    assert isinstance(fetched["task_history"], list)
     assert "scratchpad" not in fetched
-    assert listed["task_context"] == final_job["task_context"]
+    assert listed["active_task"] == final_job["active_task"]
 
 
 def test_respond_to_running_job_queues_and_processes_steering(

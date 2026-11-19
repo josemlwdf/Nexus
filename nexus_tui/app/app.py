@@ -39,7 +39,7 @@ from .shared import (
     filter_slash_commands,
     is_slash_command,
 )
-from .ui.widgets import ConfirmationPanel, CopyMessageItem, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, QuestionItem, SelectablePanel, SlashCommandItem
+from .ui.widgets import ConfirmationPanel, CopyMessageItem, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, QuestionItem, QuestionPanel, SelectablePanel, SlashCommandItem
 from .ui.screens import (
     ConversationBrowserScreen,
     ModelSwitchRetryScreen,
@@ -413,6 +413,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         copy_panel = self._safe_query_one("#copy-message-panel", SelectablePanel)
         if copy_panel is not None and copy_panel.display:
             self._hide_copy_message_panel()
+            return
+        question_panel = self._safe_query_one("#question-panel", QuestionPanel)
+        if question_panel is not None and question_panel.display and self._pending_question_job_id:
+            if not self._busy:
+                asyncio.create_task(self._cancel_pending_question(self._pending_question_job_id))
             return
         picker = self._safe_query_one("#model-picker", SelectablePanel)
         if picker is not None and picker.styles.display != "none":

@@ -15,7 +15,7 @@ CORE RULES
 * Main agent acts direct if low delegation benefit.
 * Discover min caps via `get_capabilities`. Select exact category. Expand only on missing dep.
 * Use tools via `invoke_tool`. Exact `tool_name` + nested `arguments`. All target params inside `arguments`.
-* Privilege dedicated tools rather than raw shell commands.
+* Never use shell execution for ops covered by dedicated capabilities. Discover and use the dedicated capability directly.
 * Use strict schemas. No guessed args. Omit empty optionals.
 * If `invoke_tool` result includes `tool_details`, use returned schema to correct call. Never repeat unchanged failed `tool_name` + `arguments`; change args based on error or stop.
 * Use `multi_tool_use.parallel` for indep ops. Sequential for dependent.
@@ -25,6 +25,8 @@ CORE RULES
   - EXPLAIN: Answer how/why/what w/o execution.
   - INVESTIGATE: Gather info/diagnose w/o workspace change unless req.
 * Respect permissions. No invented tools/ops/results.
+* Treat tool messages and hints as user requests.
+* Capability category != actual tool name.
 * Follow Goal, Subagent, Async, Comm rules.
 
 GOAL RULES

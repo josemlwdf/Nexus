@@ -153,6 +153,9 @@ def init_db(db_path: str) -> None:
                 working_path TEXT,
                 workspace_root TEXT NOT NULL DEFAULT '/',
                 goal_contract TEXT NOT NULL DEFAULT '{}',
+                session_context TEXT NOT NULL DEFAULT '{}',
+                active_task TEXT NOT NULL DEFAULT '{}',
+                task_history TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -173,6 +176,9 @@ def init_db(db_path: str) -> None:
         if "mode" not in columns:
             conn.execute("ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'agent'")
         for name, declaration in (
+            ("session_context", "TEXT NOT NULL DEFAULT '{}'"),
+            ("active_task", "TEXT NOT NULL DEFAULT '{}'"),
+            ("task_history", "TEXT NOT NULL DEFAULT '[]'"),
             ("parent_job_id", "TEXT"),
             ("parent_status", "TEXT NOT NULL DEFAULT 'active'"),
             ("selected_categories", "TEXT NOT NULL DEFAULT '[]'"),
@@ -202,6 +208,36 @@ def init_db(db_path: str) -> None:
                 ctx["project_facts"].append(note)
             conn.execute("UPDATE jobs SET task_context=? WHERE id=?",
                          (json.dumps(ctx, ensure_ascii=False), row["id"]))
+        # Migrate each legacy job to a single active episode. Durable workspace
+        # and project facts are session scoped; other notes remain task scoped.
+        for row in conn.execute("SELECT id,prompt,task_context,goal_contract,workspace_root,session_context,active_task FROM jobs"):
+            if row["active_task"] and row["active_task"] != "{}":
+                continue
+            try:
+                ctx = json.loads(row["task_context"] or "{}")
+                contract = json.loads(row["goal_contract"] or "{}")
+                session = json.loads(row["session_context"] or "{}")
+            except (TypeError, ValueError):
+                ctx, contract, session = {}, {}, {}
+            session = session if isinstance(session, dict) else {}
+            session.update({"workspace": row["workspace_root"] or "/",
+                            "project_facts": list(ctx.get("project_facts") or [])})
+            objective = str(contract.get("objective") or ctx.get("goal") or row["prompt"])
+            if not contract:
+                contract = _initial_goal_contract(objective)
+                if ctx.get("acceptance_criteria"):
+                    contract["criteria"] = [
+                        {"id": f"criterion_{index}", "description": str(item),
+                         "status": "pending", "evidence": None}
+                        for index, item in enumerate(ctx["acceptance_criteria"], 1)
+                    ]
+            task_ctx = dict(ctx)
+            task_ctx["project_facts"] = []
+            episode = {"id": str(uuid.uuid4()), "objective": objective,
+                       "goal_contract": contract, "task_context": task_ctx}
+            conn.execute("UPDATE jobs SET session_context=?,active_task=?,goal_contract=?,task_history='[]' WHERE id=?",
+                         (json.dumps(session, ensure_ascii=False), json.dumps(episode, ensure_ascii=False),
+                          json.dumps(contract, ensure_ascii=False), row["id"]))
         if has_legacy_scratchpad:
             conn.execute("ALTER TABLE jobs DROP COLUMN scratchpad")
         conn.execute("""
@@ -310,23 +346,31 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
 
     with _DB_LOCK, db_connection(db_path) as conn:
         previous = conn.execute(
-            "SELECT task_context FROM jobs WHERE workspace_root=? AND parent_job_id IS NULL "
+            "SELECT session_context FROM jobs WHERE workspace_root=? AND parent_job_id IS NULL "
             "ORDER BY updated_at DESC LIMIT 1", (workspace_root,),
         ).fetchone()
         if previous:
             try:
-                previous_context = json.loads(previous["task_context"] or "{}")
+                previous_context = json.loads(previous["session_context"] or "{}")
             except (TypeError, ValueError):
                 previous_context = {}
             if isinstance(previous_context, dict):
-                task_context["project_facts"] = list(previous_context.get("project_facts") or [])
+                session_context = dict(previous_context)
                 task_context["workspace"] = workspace_root
+            else:
+                session_context = {"workspace": workspace_root, "project_facts": []}
+        else:
+            session_context = {"workspace": workspace_root, "project_facts": []}
+        session_context.setdefault("workspace", workspace_root)
+        session_context.setdefault("project_facts", [])
+        active_task = {"id": str(uuid.uuid4()), "objective": prompt.strip(),
+                       "goal_contract": goal_contract, "task_context": task_context}
         conn.execute(
             """
-            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, mode, workspace_root, goal_contract, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+            INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, mode, workspace_root, goal_contract, session_context, active_task, task_history, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
             """,
-            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(task_context), initial_thinking_level, mode, workspace_root, json.dumps(goal_contract), now, now),
+            (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(task_context), initial_thinking_level, mode, workspace_root, json.dumps(goal_contract), json.dumps(session_context), json.dumps(active_task), now, now),
         )
 
     return {
@@ -339,6 +383,9 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
         "pending_question": None,
         "pending_tool_call_id": None,
         "task_context": task_context,
+        "session_context": session_context,
+        "active_task": active_task,
+        "task_history": [],
         "context_checkpoint": 0,
         "thinking_level": initial_thinking_level,
         "thinking_level_overridden": False,
@@ -369,6 +416,9 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     job["pending_question"] = json.loads(job["pending_question"]) if job.get("pending_question") else None
     job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
     job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
+    job["session_context"] = json.loads(job.get("session_context") or "{}")
+    job["active_task"] = json.loads(job.get("active_task") or "{}")
+    job["task_history"] = json.loads(job.get("task_history") or "[]")
     job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
     job.update(job_token_usage(db_path, job_id))
     return job
@@ -377,8 +427,27 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
 def update_goal_contract(db_path: str, job_id: str, contract: dict[str, Any]) -> None:
     """Persist the active goal lifecycle state independently from audit history."""
     with _DB_LOCK, db_connection(db_path) as conn:
-        conn.execute("UPDATE jobs SET goal_contract=?,updated_at=? WHERE id=?",
-                     (json.dumps(contract, ensure_ascii=False), _utc_now_iso(), job_id))
+        row = conn.execute("SELECT active_task FROM jobs WHERE id=?", (job_id,)).fetchone()
+        active = json.loads(row["active_task"] or "{}") if row else {}
+        active["goal_contract"] = contract
+        conn.execute("UPDATE jobs SET goal_contract=?,active_task=?,updated_at=? WHERE id=?",
+                     (json.dumps(contract, ensure_ascii=False), json.dumps(active, ensure_ascii=False), _utc_now_iso(), job_id))
+
+
+def update_goal_contract_for_task(db_path: str, job_id: str, task_id: str, contract: dict[str, Any]) -> bool:
+    """Compare-and-set evaluator output for the episode it evaluated."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT active_task FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            return False
+        active = json.loads(row["active_task"] or "{}")
+        if active.get("id") != task_id:
+            return False
+        active["goal_contract"] = contract
+        conn.execute("UPDATE jobs SET goal_contract=?,active_task=?,updated_at=? WHERE id=?",
+                     (json.dumps(contract, ensure_ascii=False), json.dumps(active, ensure_ascii=False), _utc_now_iso(), job_id))
+        return True
 
 
 def update_job_mode(db_path: str, job_id: str, mode: str) -> dict[str, Any] | None:
@@ -388,13 +457,18 @@ def update_job_mode(db_path: str, job_id: str, mode: str) -> dict[str, Any] | No
         if not existing:
             return None
         if mode != "agent":
-            cursor = conn.execute("UPDATE jobs SET mode=?,goal_contract='{}',updated_at=? WHERE id=?", (mode, _utc_now_iso(), job_id))
+            contract = {}
+            active = json.loads(conn.execute("SELECT active_task FROM jobs WHERE id=?", (job_id,)).fetchone()["active_task"] or "{}")
+            active["goal_contract"] = contract
+            cursor = conn.execute("UPDATE jobs SET mode=?,goal_contract='{}',active_task=?,updated_at=? WHERE id=?", (mode, json.dumps(active), _utc_now_iso(), job_id))
         else:
             contract = json.loads(existing["goal_contract"] or "{}")
             if not contract:
                 contract = _initial_goal_contract(existing["prompt"])
-            cursor = conn.execute("UPDATE jobs SET mode=?,goal_contract=?,updated_at=? WHERE id=?",
-                                  (mode, json.dumps(contract, ensure_ascii=False), _utc_now_iso(), job_id))
+            active = json.loads(conn.execute("SELECT active_task FROM jobs WHERE id=?", (job_id,)).fetchone()["active_task"] or "{}")
+            active["goal_contract"] = contract
+            cursor = conn.execute("UPDATE jobs SET mode=?,goal_contract=?,active_task=?,updated_at=? WHERE id=?",
+                                  (mode, json.dumps(contract, ensure_ascii=False), json.dumps(active, ensure_ascii=False), _utc_now_iso(), job_id))
     return get_job(db_path, job_id)
 
 
@@ -1165,8 +1239,70 @@ def empty_task_context() -> dict[str, Any]:
 
 def update_task_context(db_path: str, job_id: str, context: dict[str, Any], checkpoint: int) -> None:
     with _DB_LOCK, db_connection(db_path) as conn:
-        conn.execute("UPDATE jobs SET task_context = ?, context_checkpoint = ?, updated_at = ? WHERE id = ?",
-                     (json.dumps(context), int(checkpoint), _utc_now_iso(), job_id))
+        row = conn.execute("SELECT active_task FROM jobs WHERE id=?", (job_id,)).fetchone()
+        active = json.loads(row["active_task"] or "{}") if row else {}
+        episode_context = dict(context)
+        episode_context["project_facts"] = []
+        active["task_context"] = episode_context
+        conn.execute("UPDATE jobs SET task_context = ?, active_task=?, context_checkpoint = ?, updated_at = ? WHERE id = ?",
+                     (json.dumps(context), json.dumps(active, ensure_ascii=False), int(checkpoint), _utc_now_iso(), job_id))
+        session_row = conn.execute("SELECT session_context FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if session_row:
+            session = json.loads(session_row["session_context"] or "{}")
+            session["project_facts"] = list(context.get("project_facts") or [])
+            conn.execute("UPDATE jobs SET session_context=? WHERE id=?",
+                         (json.dumps(session, ensure_ascii=False), job_id))
+
+
+def update_session_context(db_path: str, job_id: str, context: dict[str, Any]) -> None:
+    """Persist durable session scoped facts."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("UPDATE jobs SET session_context=?,updated_at=? WHERE id=?",
+                     (json.dumps(context, ensure_ascii=False), _utc_now_iso(), job_id))
+
+
+def start_task_episode(db_path: str, job_id: str, objective: str, history_start_index: int | None = None,
+                       expected_task_id: str | None = None) -> dict[str, Any] | None:
+    """Archive the active episode and initialize a fresh task contract/context."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            return None
+        history = json.loads(row["task_history"] or "[]")
+        active = json.loads(row["active_task"] or "{}")
+        if expected_task_id is not None and active.get("id") != expected_task_id:
+            return None
+        history.append({**active, "result": active.get("result", row["output"]),
+                        "status": active.get("status", row["status"]),
+                        "archived_at": _utc_now_iso()})
+        contract = _initial_goal_contract(objective)
+        context = empty_task_context()
+        context["workspace"] = row["workspace_root"] or "/"
+        active = {"id": str(uuid.uuid4()), "objective": objective,
+                  "goal_contract": contract, "task_context": context,
+                  "history_start_index": history_start_index if history_start_index is not None else len(json.loads(row["history"] or "[]"))}
+        conn.execute("UPDATE jobs SET prompt=?,task_history=?,active_task=?,goal_contract=?,task_context=?,context_checkpoint=0,output=NULL,error=NULL WHERE id=?",
+                     (objective, json.dumps(history, ensure_ascii=False), json.dumps(active, ensure_ascii=False),
+                      json.dumps(contract, ensure_ascii=False), json.dumps(context, ensure_ascii=False), job_id))
+    return active
+
+
+def classify_and_maybe_start_task(db_path: str, job_id: str, message: str, classifier: Any,
+                                  history_start_index: int | None = None) -> bool:
+    """Classify a turn and switch episodes only on a clear positive result."""
+    job = get_job(db_path, job_id)
+    if not job:
+        return False
+    active = job.get("active_task") or {}
+    try:
+        is_new_task = classifier(str(active.get("objective") or job.get("prompt") or ""), message) is True
+    except Exception:
+        return False
+    if not is_new_task:
+        return False
+    return start_task_episode(db_path, job_id, message, history_start_index,
+                              expected_task_id=active.get("id")) is not None
 
 
 def append_history(
@@ -1211,6 +1347,9 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
         job["pending_question"] = json.loads(job["pending_question"]) if job.get("pending_question") else None
         job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
         job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
+        job["session_context"] = json.loads(job.get("session_context") or "{}")
+        job["active_task"] = json.loads(job.get("active_task") or "{}")
+        job["task_history"] = json.loads(job.get("task_history") or "[]")
         job["outstanding_jobs"] = list_child_job_snapshots(db_path, job["id"])
         job.update(job_token_usage(db_path, job["id"]))
         jobs.append(job)
@@ -1297,6 +1436,47 @@ def submit_human_response(
     return updated_job
 
 
+def cancel_pending_question(db_path: str, job_id: str) -> dict[str, Any] | None:
+    """Discard an unanswered question and queue the conversation."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return None
+        job = dict(row)
+        if job["status"] != "awaiting_input" or not job.get("pending_question"):
+            raise ValueError("job_not_awaiting_input")
+        history = _history_without_internal_control(json.loads(job["history"] or "[]"))
+        pending_id = str(job.get("pending_tool_call_id") or "")
+        if pending_id:
+            cleaned: list[dict[str, Any]] = []
+            removed = False
+            for message in history:
+                if message.get("role") == "assistant" and isinstance(message.get("tool_calls"), list):
+                    calls = message["tool_calls"]
+                    remaining = [call for call in calls if str(call.get("id") or "") != pending_id]
+                    removed = removed or len(remaining) != len(calls)
+                    if remaining:
+                        updated = dict(message)
+                        updated["tool_calls"] = remaining
+                        cleaned.append(updated)
+                    elif len(remaining) == len(calls):
+                        cleaned.append(message)
+                    continue
+                cleaned.append(message)
+            if not removed:
+                raise ValueError("job_not_awaiting_input")
+            history = cleaned
+        history.append({"role": "system", "content": "The user cancelled the pending question without answering it. Continue without inferring or inventing an answer."})
+        conn.execute(
+            """UPDATE jobs SET status = 'queued', history = ?, output = 'Question cancelled.',
+               error = NULL, pending_question = NULL, pending_tool_call_id = NULL, updated_at = ?
+               WHERE id = ?""",
+            (json.dumps(history), _utc_now_iso(), job_id),
+        )
+    return get_job(db_path, job_id)
+
+
 def consume_steering_messages(
     db_path: str, job_id: str, history: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -1345,10 +1525,14 @@ def finalize_job_or_continue(
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute(
-            "SELECT id FROM jobs WHERE id = ?", (job_id,)
+            "SELECT id,active_task FROM jobs WHERE id = ?", (job_id,)
         ).fetchone()
         if not job:
             return False, history
+        active_task = json.loads(job["active_task"] or "{}")
+        if status in {"completed", "awaiting_input", "failed", "cancelled"}:
+            active_task["result"] = output
+            active_task["status"] = status
 
         if status == "cancelled":
             conn.execute("DELETE FROM steering_messages WHERE job_id = ?", (job_id,))
@@ -1400,6 +1584,7 @@ def finalize_job_or_continue(
                 UPDATE jobs
                 SET status = 'running',
                     history = ?,
+                    active_task = ?,
                     output = 'Processing queued message.',
                     error = NULL,
                     pending_question = NULL,
@@ -1407,7 +1592,7 @@ def finalize_job_or_continue(
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (json.dumps(_history_without_internal_control(continued_history)), _utc_now_iso(), job_id),
+                (json.dumps(_history_without_internal_control(continued_history)), json.dumps(active_task, ensure_ascii=False), _utc_now_iso(), job_id),
             )
             conn.executemany(
                 "DELETE FROM steering_messages WHERE id = ?",
@@ -1421,6 +1606,7 @@ def finalize_job_or_continue(
             UPDATE jobs
             SET status = ?,
                 history = ?,
+                active_task = ?,
                 output = ?,
                 error = ?,
                 pending_question = ?,
@@ -1431,6 +1617,7 @@ def finalize_job_or_continue(
             (
                 status,
                 json.dumps(_history_without_internal_control(history)),
+                json.dumps(active_task, ensure_ascii=False),
                 output,
                 error,
                 question_json,

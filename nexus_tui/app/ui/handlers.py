@@ -28,6 +28,7 @@ from .widgets import (
     ModelItem,
     PromptTextArea,
     QuestionItem,
+    QuestionPanel,
     SelectablePanel,
 )
 
@@ -328,7 +329,7 @@ class NexusHandlersMixin:
     # ------------------------------------------------------------------
 
     def _render_question_panel(self, job: JobState) -> None:
-        panel = self.query_one("#question-panel", SelectablePanel)
+        panel = self.query_one("#question-panel", QuestionPanel)
         choices = self.query_one("#question-list", ListView)
         if self._custom_answer_job_id == job.id:
             return
@@ -384,9 +385,44 @@ class NexusHandlersMixin:
         if item.other:
             self._custom_answer_job_id = job_id
             self._show_inline_text_input("Write your answer", "Your answer")
-            self.query_one("#question-panel", SelectablePanel).styles.display = "none"
+            self.query_one("#question-panel", QuestionPanel).styles.display = "none"
+            return
+        if item.cancel:
+            await self._cancel_pending_question(job_id)
             return
         await self._send_question_answer(job_id, item.value)
+
+    async def _cancel_pending_question(self, job_id: str) -> None:
+        self._busy = True
+        try:
+            updated = await self._cancel_question(job_id)
+            self._upsert_job(updated)
+            self._render_job(updated)
+        except Exception as exc:
+            message = str(exc)
+            if "(409)" in message:
+                refreshed = await self._get_job(job_id)
+                if refreshed is not None:
+                    self._upsert_job(refreshed)
+                    self._render_job(refreshed)
+                    self._focus_question_choices()
+                else:
+                    self._pending_question_job_id = None
+                    self.query_one("#question-panel", QuestionPanel).display = False
+            else:
+                self.query_one("#log-output", RichLog).write(
+                    f"[{ERROR_COLOR}]Question cancellation failed:[/{ERROR_COLOR}] {exc}",
+                    scroll_end=False,
+                )
+                self._focus_question_choices()
+        finally:
+            self._busy = False
+
+    def _focus_question_choices(self) -> None:
+        panel = self._safe_query_one("#question-panel", QuestionPanel)
+        choices = self._safe_query_one("#question-list", ListView)
+        if panel is not None and panel.display and choices is not None:
+            choices.focus()
 
     async def _send_question_answer(self, job_id: str, answer: str) -> None:
         self._busy = True
@@ -416,7 +452,8 @@ class NexusHandlersMixin:
         job = self.jobs.get(job_id)
         if job is not None and job.status == "awaiting_input":
             self._render_question_panel(job)
-        self._hide_inline_text_input(restore_focus=True)
+        self._hide_inline_text_input(restore_focus=False)
+        self._focus_question_choices()
 
     # ------------------------------------------------------------------
     # Help / system messages

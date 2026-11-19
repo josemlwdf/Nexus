@@ -6,6 +6,7 @@ import sqlite3
 from agent_backend.app.database import (
     consume_steering_messages,
     create_job,
+    cancel_pending_question,
     finalize_job_or_continue,
     get_job,
     has_main_agent_model_request,
@@ -43,7 +44,8 @@ def test_init_db_migrates_existing_jobs_to_agent_mode(tmp_path) -> None:
     migrated = get_job(db_path, "legacy-id")
     assert migrated is not None
     assert migrated["mode"] == "agent"
-    assert migrated["goal_contract"] == {}
+    assert migrated["goal_contract"]["objective"] == "old"
+    assert migrated["active_task"]["goal_contract"] == migrated["goal_contract"]
 
 
 def test_update_job_does_not_persist_internal_control_guidance(tmp_path) -> None:
@@ -137,6 +139,34 @@ def test_submit_question_answer_completes_tool_exchange(tmp_path) -> None:
         "arguments": {},
         "status": "SUCCESS",
     }]
+
+
+def test_cancel_pending_question_removes_only_pending_call(tmp_path) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    created = create_job(db_path, prompt="pick")
+    call_history = [
+        {"role": "user", "content": "pick"},
+        {"role": "assistant", "content": "Before question"},
+        {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "ask_question", "arguments": "{}"}}]},
+    ]
+    update_job(db_path, created["id"], status="awaiting_input", history=call_history,
+               pending_question={"question": "Pick?", "options": ["A"]}, pending_tool_call_id="call-1")
+    updated = cancel_pending_question(db_path, created["id"])
+    assert updated is not None and updated["status"] == "queued"
+    assert updated["history"] == call_history[:2]
+    assert updated["pending_question"] is None
+    assert updated["pending_tool_call_id"] is None
+
+
+def test_cancel_pending_question_requires_awaiting_input(tmp_path) -> None:
+    db_path = str(tmp_path / "jobs.db")
+    init_db(db_path)
+    created = create_job(db_path, prompt="pick")
+    assert cancel_pending_question(db_path, "missing") is None
+    import pytest
+    with pytest.raises(ValueError, match="job_not_awaiting_input"):
+        cancel_pending_question(db_path, created["id"])
 
 
 def test_running_job_queues_and_consumes_steering_messages_in_order(tmp_path) -> None:
@@ -261,12 +291,22 @@ def test_migration_folds_scratchpad_and_legacy_context_into_canonical_state(tmp_
     db_path = str(tmp_path / "legacy-context.db")
     with sqlite3.connect(db_path) as conn:
         conn.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY,status TEXT NOT NULL,prompt TEXT NOT NULL,history TEXT,output TEXT,error TEXT,scratchpad TEXT NOT NULL DEFAULT '',task_context TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL,updated_at TEXT NOT NULL)")
-        legacy = {"goal": "build dashboard", "facts": ["Flask app"], "summaries": [{"facts": ["old directory listing"]}]}
+        legacy = {"goal": "build dashboard", "facts": ["Flask app"],
+                  "decisions": ["Use SQL"], "constraints": ["Retain current routes"],
+                  "acceptance_criteria": ["List dashboards"],
+                  "summaries": [{"facts": ["old directory listing"]}]}
         conn.execute("INSERT INTO jobs(id,status,prompt,scratchpad,task_context,created_at,updated_at) VALUES('j','completed','p','SQLite is used',?,?,?)", (json.dumps(legacy), "now", "now"))
     init_db(db_path)
     job = get_job(db_path, "j")
     assert job["task_context"]["goal"] == "build dashboard"
     assert job["task_context"]["project_facts"] == ["Flask app", "SQLite is used"]
+    assert job["session_context"]["project_facts"] == ["Flask app", "SQLite is used"]
+    assert job["active_task"]["objective"] == "build dashboard"
+    assert job["active_task"]["task_context"]["decisions"] == ["Use SQL"]
+    assert job["active_task"]["task_context"]["constraints"] == ["Retain current routes"]
+    assert job["goal_contract"]["criteria"][0]["description"] == "List dashboards"
+    assert job["active_task"]["task_context"]["project_facts"] == []
+    assert job["task_history"] == []
     assert "summaries" not in job["task_context"]
     assert "scratchpad" not in job
     with sqlite3.connect(db_path) as conn:

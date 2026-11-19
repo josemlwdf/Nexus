@@ -32,7 +32,7 @@ from ..shared import (
 )
 from ...goal_progress import goal_progress_lines
 from .markdown import render_markdown_to_text
-from .widgets import ConfirmationPanel, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, SelectablePanel, SlashCommandItem
+from .widgets import ConfirmationPanel, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, QuestionPanel, SelectablePanel, SlashCommandItem
 
 
 class NexusPresentation(App):
@@ -111,7 +111,7 @@ class NexusPresentation(App):
                     "↑/↓ Select · Enter Copy · Esc Back",
                     id="copy-message-hints",
                 )
-                yield SelectablePanel("Question", id="question-panel", heading_id="question-heading", list_id="question-list")
+                yield QuestionPanel(id="question-panel")
                 yield RichLog(id="log-output", highlight=True, markup=True, wrap=True)
                 with Vertical(id="prompt-box"):
                     with Horizontal():
