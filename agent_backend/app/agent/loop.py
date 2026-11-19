@@ -2147,7 +2147,13 @@ def run_agent_loop(
                                                     }
                                             except Exception:
                                                 result = original_error
-                                        if _is_tool_result_failure({"content": result}):
+                                        if (
+                                            _is_tool_result_failure({"content": result})
+                                            and not (
+                                                isinstance(result, dict)
+                                                and result.get("retryable") is True
+                                            )
+                                        ):
                                             failed_nested_calls.add(retry_key)
                             else:
                                 result = tool_executor(raw_name, args)
@@ -2180,6 +2186,19 @@ def run_agent_loop(
                             )
                             if not tool_error:
                                 result["error"] = "Tool failed without an error message"
+                    except TimeoutError as exc:
+                        timeout_message = str(exc).strip() or "Tool execution timed out"
+                        MODEL_LOG.warning(
+                            "tool execution timed out: tool=%s call_id=%s error=%s",
+                            raw_name or "<unknown>",
+                            call.get("id"),
+                            timeout_message,
+                        )
+                        result: dict = {
+                            "error": timeout_message,
+                            "error_code": "tool_timeout",
+                            "retryable": True,
+                        }
                     except Exception as exc:
                         MODEL_LOG.exception(
                             "tool execution failed: tool=%s call_id=%s",
@@ -2191,6 +2210,7 @@ def run_agent_loop(
                     failed = _is_tool_result_failure({"content": result})
                     if (
                         failed and proxy_name == "invoke_tool" and effective_tool_name
+                        and not (isinstance(result, dict) and result.get("retryable") is True)
                         and not (
                             isinstance(result, dict)
                             and result.get("error_code") == "schema_feedback_required"

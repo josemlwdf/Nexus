@@ -419,7 +419,13 @@ class _PersistentStdioSession:
         if not self._loop or not self._session:
             raise RuntimeError("Handy Coder MCP session is not running")
         future = asyncio.run_coroutine_threadsafe(self._session.call_tool(name, arguments), self._loop)
-        result = future.result(timeout=self.timeout)
+        try:
+            result = future.result(timeout=self.timeout)
+        except TimeoutError as exc:
+            # Stop the pending request where possible so a timed out call does
+            # not continue consuming the persistent session in the background.
+            future.cancel()
+            raise TimeoutError(f"MCP tool '{name}' timed out after {self.timeout:g} seconds") from exc
         return result.model_dump(mode="json") if hasattr(result, "model_dump") else str(result)
 
     def close(self) -> None:
