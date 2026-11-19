@@ -431,6 +431,7 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
         return {"choices": [{"message": {"content": "The decision is SQLite."}}]}
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
     created = client.post("/jobs", json={"prompt": "Choose task-note storage"})
     job_id = created.get_json()["job_id"]
 
@@ -472,6 +473,7 @@ def test_respond_to_running_job_queues_and_processes_steering(
         return {"choices": [{"message": {"content": f"answer-{len(observed_messages)}"}}]}
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
     create_response = client.post("/jobs", json={"prompt": "first turn"})
     assert create_response.status_code == 202
     job_id = create_response.get_json()["job_id"]
@@ -484,18 +486,21 @@ def test_respond_to_running_job_queues_and_processes_steering(
         assert steering_response.status_code == 200
         assert steering_response.get_json()["status"] == "running"
         assert steering_response.get_json()["steering_queued"] is True
+        assert steering_response.get_json()["active_task"]["objective"] == "steer this turn"
     finally:
         release_completion.set()
 
     final_job = wait_for_status(client, job_id, {"completed", "failed"})
 
     assert final_job["status"] == "completed"
-    assert final_job["goal"]["objective"] == "first turn"
+    assert final_job["goal"]["objective"] == "steer this turn"
     assert len(observed_messages) == 2
     assert observed_messages[1][-1] == {
         "role": "user",
         "content": "steer this turn",
     }
+    assert any("steer this turn" in message.get("content", "")
+               for message in observed_messages[1] if message.get("role") == "system")
     assert [message["content"] for message in final_job["history"] if message["role"] == "user"] == [
         "first turn",
         "steer this turn",
@@ -529,10 +534,13 @@ def test_hitl_resume_flow(app_client, wait_for_status) -> None:
 
 
 def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch) -> None:
-    _, client = app_client
+    app, client = app_client
+    monkeypatch.setattr(app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_args: None)
     monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
     created = client.post("/jobs", json={"prompt": "first objective"})
     job_id = created.get_json()["job_id"]
+    from agent_backend.app.database import update_job
+    update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
     initial = client.get(f"/jobs/{job_id}").get_json()
     initial["active_task"]["task_context"]["decisions"] = ["old decision"]
     # Persist prior episode state through the task context endpoint.
@@ -548,6 +556,28 @@ def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch)
     assert active["task_context"]["goal"] == "second objective"
     assert active["task_context"]["decisions"] == []
     assert active["task_context"]["files_changed"] == []
+
+
+def test_response_ingress_classification_failure_keeps_response_and_episode(app_client, monkeypatch) -> None:
+    app, client = app_client
+    monkeypatch.setattr(app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_args: None)
+
+    def unavailable(**_kwargs):
+        raise RuntimeError("classifier unavailable")
+
+    monkeypatch.setattr(goals_module, "classify_task_turn", unavailable)
+    created = client.post("/jobs", json={"prompt": "keep this task"})
+    job_id = created.get_json()["job_id"]
+    from agent_backend.app.database import update_job
+    update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
+    original = client.get(f"/jobs/{job_id}").get_json()
+    response = client.post(f"/jobs/{job_id}/respond", json={"response": "continue with details"})
+
+    assert response.status_code == 200
+    resumed = response.get_json()
+    assert resumed["active_task"]["id"] == original["active_task"]["id"]
+    assert resumed["active_task"]["objective"] == "keep this task"
+    assert resumed["history"][-1] == {"role": "user", "content": "continue with details"}
 
 
 def test_llm_models_endpoint_returns_configured_entries(app_client, monkeypatch) -> None:

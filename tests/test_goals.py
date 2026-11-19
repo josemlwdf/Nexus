@@ -86,6 +86,43 @@ def test_continuation_and_classifier_failure_preserve_active_episode(tmp_path):
     assert continued["context_checkpoint"] == 4
 
 
+def test_concurrent_task_classifications_retry_against_winning_episode(tmp_path):
+    path = str(tmp_path / "concurrent-episodes.db")
+    init_db(path)
+    created = create_job(path, "initial task", workspace_root=str(tmp_path))
+    initial_id = created["active_task"]["id"]
+    barrier = threading.Barrier(2)
+    first_calls = set()
+    first_calls_lock = threading.Lock()
+    results = {}
+
+    def classify(objective, _message):
+        with first_calls_lock:
+            first = objective == "initial task" and len(first_calls) < 2
+            if first:
+                first_calls.add(threading.get_ident())
+        if first:
+            barrier.wait(timeout=3)
+        return True
+
+    def respond(text):
+        results[text] = classify_and_maybe_start_task(path, created["id"], text, classify)
+
+    threads = [threading.Thread(target=respond, args=(text,)) for text in ("task one", "task two")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert results == {"task one": True, "task two": True}
+    final = get_job(path, created["id"])
+    assert final["active_task"]["objective"] in {"task one", "task two"}
+    assert final["task_history"][0]["id"] == initial_id
+    assert final["task_history"][1]["objective"] in {"task one", "task two"}
+    assert final["task_history"][1]["id"] != initial_id
+
+
 def test_new_episode_archives_result_and_inherits_session_context(tmp_path):
     path = str(tmp_path / "switch.db")
     init_db(path)
