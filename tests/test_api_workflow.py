@@ -107,8 +107,19 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     assert payload == {
         "servers": [],
         "tools": [],
-        "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_task_context"],
+        "native_tools": ["ask_question", "change_mode", "generate_plan", "manage_execution_registry", "search_repository", "send_message", "set_thinking_level", "spawn_subagent", "update_task_context"],
     }
+
+
+def test_mcp_native_tools_follow_registry_entries(app_client, monkeypatch) -> None:
+    from agent_backend.app.agent.native_tool_registry import NATIVE_TOOL_REGISTRY
+
+    _, client = app_client
+    added = {"description": "Temporary native tool", "schema": {"type": "object"}}
+    monkeypatch.setitem(NATIVE_TOOL_REGISTRY, "temporary_native_tool", added)
+    assert "temporary_native_tool" in client.get("/mcp").get_json()["native_tools"]
+    del NATIVE_TOOL_REGISTRY["temporary_native_tool"]
+    assert "temporary_native_tool" not in client.get("/mcp").get_json()["native_tools"]
 
 
 def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
@@ -215,7 +226,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                     }
                 ],
                 "tools": ["discovered_tool"],
-                "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_task_context"],
+                "native_tools": ["ask_question", "change_mode", "generate_plan", "manage_execution_registry", "search_repository", "send_message", "set_thinking_level", "spawn_subagent", "update_task_context"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -276,7 +287,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                     }
                 ],
                 "tools": [],
-                "native_tools": ["ask_question", "manage_execution_registry", "spawn_subagent", "update_task_context"],
+                "native_tools": ["ask_question", "change_mode", "generate_plan", "manage_execution_registry", "search_repository", "send_message", "set_thinking_level", "spawn_subagent", "update_task_context"],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
@@ -358,9 +369,9 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             assert isinstance(tools_payload, list)
             assert [item["function"]["name"] for item in tools_payload] == [
                 "update_task_context", "get_capabilities",
-                "get_tool_details", "invoke_tool", "change_mode", "set_thinking_level", "spawn_subagent",
+                "get_tool_details", "invoke_tool", "set_thinking_level",
             ]
-            assert "Delegate a bounded task" in tools_payload[-1]["function"]["description"]
+            assert "change_mode" not in [item["function"]["name"] for item in tools_payload]
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
 
@@ -515,6 +526,28 @@ def test_hitl_resume_flow(app_client, wait_for_status) -> None:
     assert resumed_job["status"] == "completed"
     assert resumed_job["goal"]["status"] == "completed"
     assert "the detail is 42" in resumed_job["output"]
+
+
+def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch) -> None:
+    _, client = app_client
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
+    created = client.post("/jobs", json={"prompt": "first objective"})
+    job_id = created.get_json()["job_id"]
+    initial = client.get(f"/jobs/{job_id}").get_json()
+    initial["active_task"]["task_context"]["decisions"] = ["old decision"]
+    # Persist prior episode state through the task context endpoint.
+    app_context = client.patch(
+        f"/jobs/{job_id}/context/task",
+        json={"context": initial["active_task"]["task_context"]},
+    )
+    assert app_context.status_code == 200
+    response = client.post(f"/jobs/{job_id}/respond", json={"response": "second objective"})
+    assert response.status_code == 200
+    active = response.get_json()["active_task"]
+    assert active["objective"] == "second objective"
+    assert active["task_context"]["goal"] == "second objective"
+    assert active["task_context"]["decisions"] == []
+    assert active["task_context"]["files_changed"] == []
 
 
 def test_llm_models_endpoint_returns_configured_entries(app_client, monkeypatch) -> None:

@@ -1237,10 +1237,13 @@ def empty_task_context() -> dict[str, Any]:
     }
 
 
-def update_task_context(db_path: str, job_id: str, context: dict[str, Any], checkpoint: int) -> None:
+def update_task_context(db_path: str, job_id: str, context: dict[str, Any], checkpoint: int,
+                        expected_task_id: str | None = None) -> None:
     with _DB_LOCK, db_connection(db_path) as conn:
         row = conn.execute("SELECT active_task FROM jobs WHERE id=?", (job_id,)).fetchone()
         active = json.loads(row["active_task"] or "{}") if row else {}
+        if expected_task_id is not None and active.get("id") != expected_task_id:
+            return
         episode_context = dict(context)
         episode_context["project_facts"] = []
         active["task_context"] = episode_context
@@ -1278,6 +1281,7 @@ def start_task_episode(db_path: str, job_id: str, objective: str, history_start_
                         "archived_at": _utc_now_iso()})
         contract = _initial_goal_contract(objective)
         context = empty_task_context()
+        context["goal"] = objective
         context["workspace"] = row["workspace_root"] or "/"
         active = {"id": str(uuid.uuid4()), "objective": objective,
                   "goal_contract": contract, "task_context": context,
@@ -1291,18 +1295,57 @@ def start_task_episode(db_path: str, job_id: str, objective: str, history_start_
 def classify_and_maybe_start_task(db_path: str, job_id: str, message: str, classifier: Any,
                                   history_start_index: int | None = None) -> bool:
     """Classify a turn and switch episodes only on a clear positive result."""
-    job = get_job(db_path, job_id)
-    if not job:
-        return False
-    active = job.get("active_task") or {}
-    try:
-        is_new_task = classifier(str(active.get("objective") or job.get("prompt") or ""), message) is True
-    except Exception:
-        return False
-    if not is_new_task:
-        return False
-    return start_task_episode(db_path, job_id, message, history_start_index,
-                              expected_task_id=active.get("id")) is not None
+    while True:
+        job = get_job(db_path, job_id)
+        if not job:
+            return False
+        active = job.get("active_task") or {}
+        task_id = active.get("id")
+        try:
+            is_new_task = classifier(str(active.get("objective") or job.get("prompt") or ""), message) is True
+        except Exception:
+            return False
+        latest = get_job(db_path, job_id)
+        if not latest:
+            return False
+        if (latest.get("active_task") or {}).get("id") != task_id:
+            # Another response switched tasks while this classifier was running.
+            # Reclassify this response against the now active episode.
+            continue
+        if not is_new_task:
+            return False
+        if start_task_episode(db_path, job_id, message, history_start_index,
+                              expected_task_id=task_id) is not None:
+            return True
+
+
+def update_goal_in_episode(db_path: str, job_id: str, new_goal: str) -> bool:
+    """Update the goal field of the active episode without resetting context.
+
+    Called when a steering message is classified as a follow-up (not a new task)
+    but contains a new concrete objective.
+    """
+    with _DB_LOCK, db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT task_context, active_task FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if not row:
+            return False
+        ctx = json.loads(row["task_context"] or "{}") or empty_task_context()
+        active = json.loads(row["active_task"] or "{}")
+        ctx["goal"] = new_goal
+        # Clear pending_work so stale steps from previous sub-task don't persist.
+        ctx["pending_work"] = []
+        active["objective"] = new_goal
+        active["task_context"] = {k: v for k, v in ctx.items()
+                                   if k != "project_facts"}
+        conn.execute(
+            "UPDATE jobs SET task_context=?, active_task=?, updated_at=? WHERE id=?",
+            (json.dumps(ctx, ensure_ascii=False),
+             json.dumps(active, ensure_ascii=False),
+             _utc_now_iso(), job_id),
+        )
+    return True
 
 
 def append_history(
@@ -1357,7 +1400,8 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
 
 
 def submit_human_response(
-    db_path: str, job_id: str, response_text: str
+    db_path: str, job_id: str, response_text: str,
+    expected_task_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Queue steering while a job runs, or resume a stopped conversation."""
     steering_queued = False
@@ -1368,6 +1412,10 @@ def submit_human_response(
             return None
 
         job = dict(row)
+        if expected_task_id is not None:
+            active = json.loads(job.get("active_task") or "{}")
+            if active.get("id") != expected_task_id:
+                raise ValueError("active_task_changed")
         history = _history_without_internal_control(json.loads(job["history"] or "[]"))
         if job["status"] == "running":
             now = _utc_now_iso()
@@ -1519,6 +1567,7 @@ def finalize_job_or_continue(
     error: str | None,
     pending_question: dict[str, Any] | None = None,
     pending_tool_call_id: str | None = None,
+    expected_task_id: str | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Persist a result, continuing if steering arrived during its last LLM call."""
     history = _history_without_internal_control(history)
@@ -1530,6 +1579,11 @@ def finalize_job_or_continue(
         if not job:
             return False, history
         active_task = json.loads(job["active_task"] or "{}")
+        if expected_task_id is not None and active_task.get("id") != expected_task_id:
+            latest = conn.execute("SELECT history FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return True, _history_without_internal_control(
+                json.loads(latest["history"] or "[]") if latest else history
+            )
         if status in {"completed", "awaiting_input", "failed", "cancelled"}:
             active_task["result"] = output
             active_task["status"] = status

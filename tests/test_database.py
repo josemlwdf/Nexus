@@ -16,6 +16,8 @@ from agent_backend.app.database import (
     record_model_request,
     submit_human_response,
     update_job,
+    classify_and_maybe_start_task,
+    update_task_context,
 )
 
 
@@ -33,6 +35,21 @@ def test_create_and_get_job_roundtrip(tmp_path) -> None:
     assert fetched["history"][0]["content"] == "p1"
     assert fetched["context_checkpoint"] == 0
     assert fetched["task_context"]["project_facts"] == []
+
+
+def test_new_task_episode_sets_goal_and_followup_keeps_episode(tmp_path) -> None:
+    db_path = str(tmp_path / "episodes.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="old objective")
+    update_task_context(db_path, job["id"], {**job["task_context"], "goal": "old objective", "decisions": ["old"]}, 4)
+    assert not classify_and_maybe_start_task(db_path, job["id"], "continue old work", lambda *_: False)
+    retained = get_job(db_path, job["id"])
+    assert retained["task_context"]["decisions"] == ["old"]
+    assert classify_and_maybe_start_task(db_path, job["id"], "new objective", lambda *_: True)
+    fresh = get_job(db_path, job["id"])
+    assert fresh["task_context"]["goal"] == "new objective"
+    assert fresh["task_context"]["decisions"] == []
+    assert fresh["context_checkpoint"] == 0
 
 
 def test_init_db_migrates_existing_jobs_to_agent_mode(tmp_path) -> None:
@@ -154,7 +171,7 @@ def test_cancel_pending_question_removes_only_pending_call(tmp_path) -> None:
                pending_question={"question": "Pick?", "options": ["A"]}, pending_tool_call_id="call-1")
     updated = cancel_pending_question(db_path, created["id"])
     assert updated is not None and updated["status"] == "queued"
-    assert updated["history"] == call_history[:2]
+    assert updated["history"] == call_history[:2] + [{"role": "system", "content": "The user cancelled the pending question without answering it. Continue without inferring or inventing an answer."}]
     assert updated["pending_question"] is None
     assert updated["pending_tool_call_id"] is None
 

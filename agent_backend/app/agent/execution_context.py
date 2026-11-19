@@ -14,7 +14,7 @@ _OPTIONAL_INSTRUCTION_SECTIONS = {
 }
 _CORE_TOOLS = {
     "ask_question", "update_task_context", "get_capabilities", "get_tool_details",
-    "invoke_tool", "change_mode", "set_thinking_level", "spawn_subagent",
+    "invoke_tool", "change_mode", "set_thinking_level",
     "manage_execution_registry",
 }
 _STOP_WORDS = {
@@ -62,8 +62,6 @@ def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
     has_subagents = bool(has_spawned_subagents or context.get("subagents"))
     if mode == "multiagent":
         delegation_needed = True
-    elif mode == "agent":
-        delegation_needed = has_subagents
     else:
         delegation_needed = False
     selected = []

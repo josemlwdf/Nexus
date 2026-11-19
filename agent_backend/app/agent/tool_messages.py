@@ -6,6 +6,7 @@ import json
 from typing import Any
 from rich.markup import escape
 from nexus_tui.palette import palette_color
+from .native_tool_registry import NATIVE_TOOL_REGISTRY
 
 MAX_PARAM_LENGTH = 150
 
@@ -37,19 +38,6 @@ HANDY_CODER_CORE_TOOLS = {
     "web_fetch_docs",
     "subagent_manage",
 }
-
-NATIVE_TOOLS = {
-    "update_task_context",
-    "ask_question",
-    "set_thinking_level",
-    "spawn_subagent",
-    "manage_execution_registry",
-    "change_mode",
-    "generate_plan",
-    "search_repository",
-    "send_message",
-}
-
 
 def _truncate(text: str, max_length: int = MAX_PARAM_LENGTH) -> str:
     """Truncate text to max_length with ellipsis if needed."""
@@ -117,11 +105,11 @@ def format_tool_usage_system_message(
             tool_name = nested_tool_name
 
     if is_nested_invoke:
-        if tool_name not in NATIVE_TOOLS:
+        if tool_name not in NATIVE_TOOL_REGISTRY:
             mcp_server = mcp_server or "handy-coder"
     elif not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
         mcp_server = "handy-coder"
-    source = mcp_server or ("native-tool" if tool_name in NATIVE_TOOLS else "nativetool")
+    source = mcp_server or ("native-tool" if tool_name in NATIVE_TOOL_REGISTRY else "nativetool")
 
     # Select the most useful identifying argument for the called operation.
     candidates = [

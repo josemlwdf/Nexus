@@ -445,12 +445,16 @@ def test_command_output_survives_refresh_and_clears_on_next_message(monkeypatch)
 
 
 def test_mcp_output_is_shown_without_existing_conversation(monkeypatch) -> None:
+    from agent_backend.app.agent.native_tool_registry import NATIVE_TOOL_REGISTRY
+
+    native_tools = sorted(NATIVE_TOOL_REGISTRY)
+
     class Response:
         def raise_for_status(self) -> None:
             return None
 
         def json(self) -> dict:
-            return {"servers": [], "native_tools": ["search"]}
+            return {"servers": [], "native_tools": native_tools}
 
     class Client:
         async def get(self, *_args, **_kwargs) -> Response:
@@ -466,7 +470,9 @@ def test_mcp_output_is_shown_without_existing_conversation(monkeypatch) -> None:
             await pilot.pause()
             assert app._transient_command_output is not None
             assert "MCP Servers" in app._transient_command_output.plain
-            assert "search (Nexus)" in app._transient_command_output.plain
+            rendered = app._transient_command_output.plain
+            for tool_name in native_tools:
+                assert f"{tool_name} (Nexus)" in rendered
             assert app._log_view_mode == "conversation"
             app.client = None
 

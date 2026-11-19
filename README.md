@@ -131,7 +131,7 @@ curl -sS -X POST http://127.0.0.1:8000/jobs/<job_id>/respond \
 
 The same endpoint accepts messages while a job is running and returns `steering_queued: true`. Messages are stored in FIFO order and appended to the conversation before its next LLM request. If the current turn finishes first, the worker automatically starts another turn with the queued messages.
 
-Each job has one persistent structured task context. The agent patches it at meaningful milestones with `update_task_context`; directly observable tool outcomes are recorded concisely by the application. Full conversation and tool history remain in SQLite for audit and recovery, while model requests receive the canonical context and a bounded recent message window. The job API exposes the context as `task_context`.
+Each job has one persistent structured task context. The agent patches it at meaningful milestones with `update_task_context`; tool outcomes remain in tool history, while `verification` is reserved for checks and evidence. Full conversation and tool history remain in SQLite for audit and recovery, while model requests receive the canonical context and a bounded recent message window. The job API exposes the context as `task_context`.
 
 See [docs/TASK_CONTEXT.md](docs/TASK_CONTEXT.md) for task context lifecycle and migration details.
 

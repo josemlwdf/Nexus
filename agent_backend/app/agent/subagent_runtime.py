@@ -71,15 +71,13 @@ def run_subagent_process(
             )
             if result.get("status") != "completed" or not contract:
                 break
-            from .goals import evaluate_goal
-            evaluation_entry = next((entry for entry in llm_providers
-                                     if entry.get("id") == result.get("selected_model")),
-                                    llm_providers[0] if llm_providers else {"model": model, "provider": provider})
+            from .goals import evaluate_goal, configured_evaluation_entry
+            evaluation_entry = configured_evaluation_entry(llm_providers, result.get("selected_model"))
             evaluation_api_key = evaluation_entry.get("api_key")
             if not evaluation_api_key and evaluation_entry.get("api_key_env"):
                 evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
             evaluation = evaluate_goal(
-                model=evaluation_entry.get("model", model), provider=evaluation_entry.get("provider", provider),
+                model=evaluation_entry["model"], provider=evaluation_entry["provider"],
                 contract=contract, task_context=child.get("task_context"),
                 api_key=evaluation_api_key, api_base=evaluation_entry.get("base_url"),
                 history=result.get("history", current_history),

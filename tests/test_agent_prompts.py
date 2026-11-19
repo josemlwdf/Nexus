@@ -28,6 +28,13 @@ def test_main_prompt_explains_subagent_wait_controls():
     assert "send_message" not in main_prompt
 
 
+def test_mode_change_instruction_is_plan_only():
+    prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
+    assert "change_mode" not in prompts["agent"]
+    assert "change_mode" not in prompts["multiagent"]
+    assert "change_mode" in prompts["plan"]
+
+
 @pytest.mark.parametrize("role,prompt_text", [("agent", "Agent identity."), ("multiagent", "Multiagent identity."), ("plan", "Plan identity."), ("subagent", "Child identity.")])
 def test_identity_prompt_is_sent_but_not_persisted(monkeypatch, role, prompt_text):
     requests = []
@@ -156,13 +163,15 @@ def test_plan_writer_replaces_plan_symlink_without_writing_outside_workspace(tmp
     assert outside.read_text(encoding="utf-8") == "protected"
 
 
-def test_plan_implementation_mode_change_requires_question_flow_approval(monkeypatch):
+@pytest.mark.parametrize("target_mode", ["agent", "multiagent"])
+def test_plan_implementation_mode_change_requires_question_flow_approval(monkeypatch, target_mode):
     callback_modes = []
     monkeypatch.setattr(loop, "completion", lambda **_kwargs: {"choices": [{"message": {"role": "assistant", "tool_calls": [{
         "id": "mode-call", "type": "function",
-        "function": {"name": "change_mode", "arguments": json.dumps({"mode": "agent"})},
+        "function": {"name": "change_mode", "arguments": json.dumps({"mode": target_mode})},
     }]}}]})
     approval_history = [
+        {"role": "user", "content": "Please implement the approved plan."},
         {"role": "assistant", "tool_calls": [{"id": "approval-question", "type": "function", "function": {"name": "ask_question", "arguments": json.dumps({"question": "May I implement this plan?"})}}]},
         {"role": "tool", "tool_call_id": "approval-question", "content": "Yes, proceed"},
     ]
@@ -171,7 +180,7 @@ def test_plan_implementation_mode_change_requires_question_flow_approval(monkeyp
         mode_change_callback=callback_modes.append,
     )
     assert result["status"] == "mode_changed"
-    assert callback_modes == ["agent"]
+    assert callback_modes == [target_mode]
 
 
 def test_plan_mode_denies_mode_change_without_explicit_approval(monkeypatch):

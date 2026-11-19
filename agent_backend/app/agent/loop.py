@@ -26,137 +26,27 @@ class ConversationIntegrityError(ValueError):
 
 MODEL_LOG = logging.getLogger("nexus.models")
 from ..provider_logging import sanitize_provider_error, suppress_provider_output
-from .tools.question import (
-    QUESTION_TOOL_NAME,
-    QUESTION_TOOL_SCHEMA,
-    validate_question_arguments,
+from .native_tool_registry import (
+    CHANGE_MODE_TOOL_NAME, EXECUTION_REGISTRY_TOOL_NAME,
+    GENERATE_PLAN_TOOL_NAME, NATIVE_TOOL_REGISTRY, SEARCH_REPOSITORY_TOOL_NAME,
+    QUESTION_TOOL_NAME, SEND_MESSAGE_TOOL_NAME, SPAWN_SUBAGENT_TOOL_NAME, SPAWN_SUBAGENT_TOOL_SCHEMA,
+    TASK_CONTEXT_TOOL_NAME, THINKING_LEVEL_TOOL_NAME,
 )
-from .tools.task_context import (
-    TASK_CONTEXT_TOOL_DESCRIPTION,
-    TASK_CONTEXT_TOOL_NAME,
-    TASK_CONTEXT_TOOL_SCHEMA,
-    validate_task_context_arguments,
-)
+from .tools.question import validate_question_arguments
+from .tools.task_context import validate_task_context_arguments
 from .execution_context import select_instruction_modules, select_task_tools
 
-SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
-THINKING_LEVEL_TOOL_NAME = "set_thinking_level"
-THINKING_LEVEL_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {"level": {"type": "string", "enum": ["default", "none", "low", "medium", "high"]}},
-    "required": ["level"],
-    "additionalProperties": False,
-}
-EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
-EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "action": {
-            "type": "string",
-            "enum": ["list", "get", "create", "update"],
-        },
-        "id": {
-            "type": "integer",
-            "default": None,
-            "description": "Optional short task number. Usually omit it when there is only one matching task.",
-        },
-        "task": {
-            "type": "string",
-            "default": None,
-            "description": "Exact task objective used to select a task for get or update when its number is unnecessary.",
-        },
-        "objective": {
-            "type": "string",
-            "default": None,
-        },
-        "resource_ids": {
-            "type": "array",
-            "items": {"type": "string"},
-            "default": None,
-        },
-        "status": {
-            "type": "string",
-            "default": None,
-            "enum": ["pending", "running", "verifying", "completed", "partially_completed", "blocked", "failed", "cancelled"],
-        },
-        "dependencies": {
-            "type": "array",
-            "items": {"type": "string"},
-            "default": None,
-            "description": "Task numbers or exact task objectives.",
-        },
-        "verification": {
-            "type": "object",
-            "default": None,
-            "description": "Optional verification checks keyed by check name. Each check must contain passed (boolean) and evidence (string).",
-            "additionalProperties": {
-                "type": "object",
-                "properties": {
-                    "passed": {"type": "boolean"},
-                    "evidence": {"type": "string"},
-                },
-                "required": ["passed", "evidence"],
-                "additionalProperties": False,
-            },
-        },
-        "result": {
-            "type": "string",
-            "default": None,
-        },
-        "error": {
-            "type": "string",
-            "default": None,
-        },
-    },
-    "required": ["action"],
-    "additionalProperties": False,
-}
-NATIVE_TOOL_NAMES = tuple(
-    sorted(
-        (
-            QUESTION_TOOL_NAME,
-            TASK_CONTEXT_TOOL_NAME,
-            SPAWN_SUBAGENT_TOOL_NAME,
-            EXECUTION_REGISTRY_TOOL_NAME,
-        )
-    )
-)
-NATIVE_TOOL_SET = frozenset(
-    {
-        TASK_CONTEXT_TOOL_NAME,
-        QUESTION_TOOL_NAME,
-        THINKING_LEVEL_TOOL_NAME,
-        SPAWN_SUBAGENT_TOOL_NAME,
-        EXECUTION_REGISTRY_TOOL_NAME,
-        "change_mode",
-        "generate_plan",
-        "search_repository",
-        "send_message",
-    }
-)
 HANDY_CODER_PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
 )
-SPAWN_SUBAGENT_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "goal": {"type": "string", "minLength": 1, "description": "The child agent's concrete task."},
-        "categories": {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "description": "Handy Coder categories relevant to the task. The child retains access to all configured MCP tools."},
-        "working_path": {"type": "string", "minLength": 1, "description": "Absolute working directory for the child."},
-        "thinking_level": {"type": "string", "enum": ["none", "low", "medium", "high"]},
-        "wait_for_result": {"type": "boolean", "default": True, "description": "Pause the parent loop until this child reports. Defaults to true."},
-        "defer_user_messages": {"type": "boolean", "default": False, "description": "Keep working while withholding assistant replies until this child reports. At least one of wait_for_result and defer_user_messages must be true."},
-    },
-    "required": ["goal", "categories", "working_path", "thinking_level"],
-    "additionalProperties": False,
-}
+
 def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
-    """Return native tool definitions in stable alphabetical order."""
-    entries: list = [
-        (QUESTION_TOOL_NAME, "Ask user. Wait for answer.", QUESTION_TOOL_SCHEMA),
-        (TASK_CONTEXT_TOOL_NAME, TASK_CONTEXT_TOOL_DESCRIPTION, TASK_CONTEXT_TOOL_SCHEMA),
+    """Return core native tool definitions in stable alphabetical order."""
+    return [
+        (name, entry["description"], entry["schema"])
+        for name, entry in sorted(NATIVE_TOOL_REGISTRY.items())
+        if entry.get("registration") == "builtin"
     ]
-    return sorted(entries, key=lambda entry: entry[0].casefold())
 
 def _resolve_litellm_model(*, model: str, provider: str) -> str:
     """Build a LiteLLM model selector with provider prefix when needed."""
@@ -477,7 +367,7 @@ def _to_litellm_tool_schemas(
         server_name = item.get("server")
         if not isinstance(raw_name, str) or not raw_name or not isinstance(server_name, str):
             continue
-        if raw_name.casefold() == "send_message":
+        if raw_name.casefold() == SEND_MESSAGE_TOOL_NAME:
             continue
         # Handy Coder's underlying operations are descriptive capabilities,
         # not provider-callable tools. Expose only its proxy entry points;
@@ -1262,6 +1152,44 @@ def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int
             count = count + 1 if failed else 0
     return count
 
+
+def _maybe_auto_record_context(
+    tool_name: str,
+    result: dict | Any,
+    active_context: dict[str, Any],
+    *,
+    failed: bool,
+) -> dict[str, Any] | None:
+    """Return a context patch dict when the tool outcome warrants auto-recording.
+
+    Only patches fields that are otherwise frequently missed:
+    - Persistent tool failures → blockers
+    - File write / commit successes → files_changed / completed_work
+    Returns None when no auto-patch is needed.
+    """
+    if not isinstance(result, dict):
+        result = {"result": result}
+    patch: dict[str, Any] = {}
+    if failed:
+        error_msg = str(result.get("error") or result.get("message") or "")
+        if error_msg:
+            blocker = f"{tool_name}: {error_msg[:200]}"
+            existing = list(active_context.get("blockers") or [])
+            if blocker not in existing:
+                patch["blockers"] = existing + [blocker]
+    else:
+        # Heuristic: if the successful tool name implies a file write or commit,
+        # capture the first path-like string in the result.
+        if any(kw in tool_name.casefold() for kw in ("write", "commit", "create", "move")):
+            paths = re.findall(r"[^\s\"']+\.[\w]+", json.dumps(result, ensure_ascii=False))
+            if paths:
+                existing_changed = list(active_context.get("files_changed") or [])
+                new_paths = [p for p in paths[:5] if p not in existing_changed]
+                if new_paths:
+                    patch["files_changed"] = existing_changed + new_paths
+    return patch or None
+
+
 def run_agent_loop(
     *,
     prompt: str,
@@ -1399,36 +1327,36 @@ def run_agent_loop(
             ]
     if mode == "plan":
         search_tool = {"type": "function", "function": {
-            "name": "search_repository",
-            "description": "Search readable source and documentation files under the conversation working directory. This tool is read-only.",
-            "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "path": {"type": "string"}}, "required": ["query"], "additionalProperties": False},
+            "name": SEARCH_REPOSITORY_TOOL_NAME,
+            "description": NATIVE_TOOL_REGISTRY[SEARCH_REPOSITORY_TOOL_NAME]["description"],
+            "parameters": deepcopy(NATIVE_TOOL_REGISTRY[SEARCH_REPOSITORY_TOOL_NAME]["schema"]),
         }}
         litellm_tools.append(search_tool)
-        tool_lookup["search_repository"] = "search_repository"
+        tool_lookup[SEARCH_REPOSITORY_TOOL_NAME] = SEARCH_REPOSITORY_TOOL_NAME
         plan_tool = {"type": "function", "function": {
-            "name": "generate_plan",
-            "description": "Write or replace plan.md in the conversation working directory.",
-            "parameters": {"type": "object", "properties": {"plan": {"type": "string"}}, "required": ["plan"], "additionalProperties": False},
+            "name": GENERATE_PLAN_TOOL_NAME,
+            "description": NATIVE_TOOL_REGISTRY[GENERATE_PLAN_TOOL_NAME]["description"],
+            "parameters": deepcopy(NATIVE_TOOL_REGISTRY[GENERATE_PLAN_TOOL_NAME]["schema"]),
         }}
         litellm_tools.append(plan_tool)
-        tool_lookup["generate_plan"] = "generate_plan"
+        tool_lookup[GENERATE_PLAN_TOOL_NAME] = GENERATE_PLAN_TOOL_NAME
     mode_tool = {"type": "function", "function": {
-        "name": "change_mode",
-        "description": "Switch this conversation to agent or multiagent. In Plan mode, call only after the user explicitly approves implementation.",
-        "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["agent", "multiagent"]}}, "required": ["mode"], "additionalProperties": False},
+        "name": CHANGE_MODE_TOOL_NAME,
+        "description": NATIVE_TOOL_REGISTRY[CHANGE_MODE_TOOL_NAME]["description"],
+        "parameters": deepcopy(NATIVE_TOOL_REGISTRY[CHANGE_MODE_TOOL_NAME]["schema"]),
     }}
-    if mode_change_callback is not None:
+    if mode == "plan" and mode_change_callback is not None:
         litellm_tools.append(mode_tool)
-        tool_lookup["change_mode"] = "change_mode"
+        tool_lookup[CHANGE_MODE_TOOL_NAME] = CHANGE_MODE_TOOL_NAME
     if thinking_level_updater is not None and mode in {"agent", "plan"}:
         litellm_tools.append({"type": "function", "function": {
             "name": THINKING_LEVEL_TOOL_NAME,
             "description": "Set reasoning effort for subsequent main-agent model requests. Use default to reset to the provider default.",
-            "parameters": deepcopy(THINKING_LEVEL_TOOL_SCHEMA),
+            "parameters": deepcopy(NATIVE_TOOL_REGISTRY[THINKING_LEVEL_TOOL_NAME]["schema"]),
         }})
         tool_lookup[THINKING_LEVEL_TOOL_NAME] = THINKING_LEVEL_TOOL_NAME
     if is_parent_agent and mode == "multiagent":
-        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":"Manage tasks. Omit the task number when your current task is clear. For get or update, you may select by exact task objective; if selection is ambiguous, use one candidate's short integer ID. Verification is an object keyed by check name, with each value containing passed (boolean) and evidence (string). Registry errors mean the update was not applied; inspect the returned error details before retrying. Conversation and child IDs are managed automatically.","parameters":deepcopy(EXECUTION_REGISTRY_TOOL_SCHEMA)}})
+        litellm_tools.append({"type":"function","function":{"name":EXECUTION_REGISTRY_TOOL_NAME,"description":NATIVE_TOOL_REGISTRY[EXECUTION_REGISTRY_TOOL_NAME]["description"],"parameters":deepcopy(NATIVE_TOOL_REGISTRY[EXECUTION_REGISTRY_TOOL_NAME]["schema"])}})
         tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
         # Coordinators retain their assembled tools and may delegate bounded tasks.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
@@ -1795,7 +1723,7 @@ def run_agent_loop(
                         is_unwrapped_invoke_tool = False
                         if raw_name == "invoke_tool" or _is_proxy_tool_reference(raw_name):
                             target = args.get("tool_name")
-                            if isinstance(target, str) and target.strip() in NATIVE_TOOL_SET:
+                            if isinstance(target, str) and target.strip() in NATIVE_TOOL_REGISTRY:
                                 target_name = target.strip()
                                 nested_args = args.get("arguments")
                                 if isinstance(nested_args, str):
@@ -1897,7 +1825,7 @@ def run_agent_loop(
                                 }
                             )
                             continue
-                        if raw_name == "generate_plan":
+                        if raw_name == GENERATE_PLAN_TOOL_NAME:
                             if mode != "plan" or not plan_path:
                                 raise ValueError("generate_plan is available only in Plan mode")
                             plan_text = args.get("plan")
@@ -1928,7 +1856,7 @@ def run_agent_loop(
                             _append_tool_usage_event(messages, call, result)
                             record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
                             continue
-                        if raw_name == "search_repository":
+                        if raw_name == SEARCH_REPOSITORY_TOOL_NAME:
                             if mode != "plan" or not plan_path:
                                 raise ValueError("search_repository is available only in Plan mode")
                             query = args.get("query")
@@ -1964,9 +1892,9 @@ def run_agent_loop(
                             _append_tool_usage_event(messages, call, result)
                             record_progress({"type": "tool_outcome", "name": raw_name, "failed": False})
                             continue
-                        if raw_name == "change_mode":
+                        if raw_name == CHANGE_MODE_TOOL_NAME:
                             target_mode = args.get("mode")
-                            if target_mode not in {"agent", "multiagent"} or mode_change_callback is None:
+                            if mode != "plan" or target_mode not in {"agent", "multiagent"} or mode_change_callback is None:
                                 raise ValueError("mode change is unavailable or invalid")
                             if mode == "plan":
                                 latest_question: tuple[str, str] | None = None
@@ -2079,7 +2007,7 @@ def run_agent_loop(
                                 "failed":_is_tool_result_failure({"content": tool_result}),
                             })
                             continue
-                        if raw_name == "send_message":
+                        if raw_name == SEND_MESSAGE_TOOL_NAME:
                             result: dict = {
                                 "error": "send_message is unavailable; use assistant replies for user messages.",
                                 "error_code": "tool_removed",
@@ -2220,16 +2148,6 @@ def run_agent_loop(
                             effective_tool_name,
                             _canonical_arguments(nested_arguments),
                         ))
-                    # Persist only a concise outcome fact, never the result body.
-                    if not failed:
-                        from .context import normalize_context
-                        active_context = normalize_context(active_context)
-                        outcome = f"{effective_tool_name or raw_name or 'tool'} completed successfully"
-                        if outcome not in active_context["verification"]:
-                            active_context["verification"].append(outcome)
-                            active_context["verification"] = active_context["verification"][-20:]
-                            if context_updater is not None:
-                                context_updater(active_context, active_checkpoint)
                     if isinstance(result, dict) and (
                         bool(result.get("error"))
                         or str(result.get("status", "")).lower() in {"error", "failed"}
@@ -2257,6 +2175,17 @@ def run_agent_loop(
                             "failed": failed,
                         }
                     )
+                    auto_patch = _maybe_auto_record_context(
+                        effective_tool_name or raw_name or "tool",
+                        result if isinstance(result, dict) else {"result": result},
+                        active_context,
+                        failed=failed,
+                    )
+                    if auto_patch:
+                        from .tools.task_context import apply_task_context_patch
+                        active_context = apply_task_context_patch(active_context, auto_patch)
+                        if context_updater is not None:
+                            context_updater(active_context, active_checkpoint)
                 if wait_for_result_pending and wait_for_result_pending():
                     record_progress()
                     return {"status": "waiting_for_children", "history": messages, "output": None, "error": None}

@@ -14,6 +14,15 @@ import json
 import sys
 import threading
 from types import SimpleNamespace
+import pytest
+
+
+@pytest.mark.parametrize("model_id", [None, "unknown"])
+def test_configured_evaluation_entry_rejects_missing_or_unknown_model_id(model_id):
+    with pytest.raises(ValueError, match="goal_evaluation_(missing|unknown)_completed_model_id"):
+        goals.configured_evaluation_entry(
+            [{"id": "known", "provider": "openai", "model": "gpt-test"}], model_id
+        )
 
 
 def test_agent_job_automatically_persists_goal_contract(tmp_path):
@@ -205,6 +214,82 @@ def test_model_evaluator_records_request_usage_and_uses_configured_endpoint(monk
     assert usages == [(73, 40, 12)]
 
 
+def test_evaluator_retries_response_format_rejection_once(monkeypatch):
+    class BadRequestError(Exception):
+        pass
+
+    calls = []
+    valid = {"choices": [{"message": {"content": json.dumps({
+        "criteria": [{"id": "one", "passed": True, "evidence": "verified"}],
+        "pending_work": [], "blockers": [],
+    })}}]}
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise BadRequestError("response_format json_object is not supported")
+        return valid
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    result = goals.evaluate_goal(
+        model="test-model", provider="openai",
+        contract={"objective": "test", "criteria": [{"id": "one", "description": "verify"}]},
+        history=[],
+    )
+    assert result["complete"]
+    assert len(calls) == 2
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in calls[1]
+
+
+def test_evaluator_does_not_retry_unrelated_bad_request(monkeypatch):
+    class BadRequestError(Exception):
+        pass
+
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        raise BadRequestError("invalid prompt content")
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    with pytest.raises(BadRequestError):
+        goals.evaluate_goal(
+            model="test-model", provider="openai",
+            contract={"objective": "test", "criteria": [{"id": "one", "description": "verify"}]},
+            history=[],
+        )
+    assert len(calls) == 1
+
+
+def test_evaluator_logs_sanitized_retry_failure(monkeypatch, caplog):
+    import logging
+
+    class BadRequestError(Exception):
+        pass
+
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise BadRequestError("response_format is not supported")
+        raise RuntimeError("provider rejected request api_key=secret-token")
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    with caplog.at_level(logging.ERROR, logger="nexus.models"):
+        with pytest.raises(RuntimeError):
+            goals.evaluate_goal(
+                model="test-model", provider="openai",
+                contract={"objective": "test", "criteria": [{"id": "one", "description": "verify"}]},
+                history=[], api_key="secret-token",
+            )
+    assert len(calls) == 2
+    assert "RuntimeError" in caplog.text
+    assert "provider rejected request" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
 def test_worker_continues_after_incomplete_evidence_then_completes(app_client, wait_for_status, monkeypatch):
     _, client = app_client
     completions = []
@@ -295,7 +380,8 @@ def test_agent_mode_subagent_runs_its_own_evidence_gate(tmp_path, monkeypatch):
         loop_calls.append(True)
         return {"status": "completed", "history": kwargs["history"] + [
             {"role": "assistant", "content": f"child pass {len(loop_calls)}"}],
-            "output": f"child pass {len(loop_calls)}", "error": None}
+            "output": f"child pass {len(loop_calls)}", "error": None,
+            "selected_model": "configured-test"}
 
     def evaluate(**kwargs):
         eval_calls.append(True)
@@ -317,7 +403,7 @@ def test_agent_mode_subagent_runs_its_own_evidence_gate(tmp_path, monkeypatch):
     try:
         run_subagent_process(pipe, db_path=path, child_job_id=child["id"], working_path=str(tmp_path),
                              selected_categories=[], mcp_tools=[], mcp_tool_schemas=[], model="test-model",
-                             provider="openai", llm_providers=[{"provider": "openai", "model": "test-model"} ],
+                             provider="openai", llm_providers=[{"id": "configured-test", "provider": "openai", "model": "test-model"} ],
                              context_budget_tokens=1000)
     finally:
         os.chdir(old_cwd)
@@ -479,14 +565,223 @@ def test_evaluator_receives_separate_issue_sections():
     assert any("Apply database migration" in i["issue"] for i in sections["pending_work"])
     assert sections["resolved_issues"][0]["supporting_evidence"]["tool"] == "terminal_exec"
     assert "Deployment succeeded" in sections["resolved_issues"][0]["supporting_evidence"]["result"]
-    # An error without later recovery evidence is not promoted to a current blocker.
+    # An unrecovered error remains a current blocker.
     unrecovered = _extract_issue_sections(contract, task_context, tool_results[:1])
     assert not unrecovered["resolved_issues"]
-    assert not any("connection refused" in i["issue"] for i in unrecovered["active_blockers"])
+    assert any("connection refused" in i["issue"] for i in unrecovered["active_blockers"])
     ambiguous = _extract_issue_sections(contract, task_context, [
         tool_results[0], {"tool": "terminal_exec", "output": "Command output collected"},
     ])
     assert not ambiguous["resolved_issues"]
+
+
+@pytest.mark.parametrize("code", ["tool_timeout", "invalid_argument"])
+def test_unrecovered_structured_tool_errors_are_active_blockers(code):
+    sections = _extract_issue_sections({}, None, [{
+        "tool": "browser", "output": json.dumps({"error": "tool failed", "error_code": code}),
+    }])
+    assert any(code in item["issue"] for item in sections["active_blockers"])
+
+
+def test_structured_tool_error_moves_to_resolved_with_same_tool_recovery():
+    sections = _extract_issue_sections({}, None, [
+        {"tool": "browser", "output": json.dumps({"isError": True, "error_code": "tool_timeout"})},
+        {"tool": "browser", "output": "Request succeeded"},
+    ])
+    assert not sections["active_blockers"]
+    assert "tool_timeout" in sections["resolved_issues"][0]["issue"]
+    assert sections["resolved_issues"][0]["supporting_evidence"] == {
+        "tool": "browser", "result": "Request succeeded",
+    }
+
+
+def test_git_successes_are_execution_evidence_and_not_issues():
+    results = [
+        {"tool": "git_manage", "args": {"action": "status"}, "output": json.dumps({"exit_code": 0, "staged": 1, "unstaged": 2, "untracked": 3})},
+        {"tool": "git_manage", "args": {"action": "add"}, "output": json.dumps({"exit_code": 0, "message": "staged"})},
+        {"tool": "git_manage", "args": {"action": "commit"}, "output": json.dumps({"exit_code": 0, "commit": "abc123"})},
+    ]
+    evidence = goals._extract_execution_evidence(results)
+    sections = _extract_issue_sections({}, None, results)
+    facts = goals._extract_git_facts(results)
+    assert [item["tool"] for item in evidence] == ["git_manage"] * 3
+    assert not sections["active_blockers"]
+    assert not sections["resolved_issues"]
+    assert {item["fact"] for item in facts} == {"commit_succeeded"}
+    assert all("result" in item and "tool" in item for item in facts)
+
+
+def test_failed_stage_then_successful_retry_is_resolved_issue():
+    sections = _extract_issue_sections({}, None, [
+        {"tool": "git_manage", "args": {"action": "add"}, "output": json.dumps({"isError": True, "error": "bad path"})},
+        {"tool": "git_manage", "args": {"action": "add"}, "output": json.dumps({"exit_code": 0, "message": "staged"})},
+    ])
+    assert not sections["active_blockers"]
+    assert len(sections["resolved_issues"]) == 1
+    assert sections["resolved_issues"][0]["supporting_evidence"]["tool"] == "git_manage"
+
+
+def test_failure_recovery_is_scoped_to_matching_git_targets():
+    results = [
+        {"tool": "git_manage", "args": {"action": "add", "file_paths": ["a.py"]}, "output": json.dumps({"isError": True, "error": "stage failed"})},
+        {"tool": "git_manage", "args": {"action": "add", "paths": ["b.py"]}, "output": json.dumps({"isError": True, "error": "stage failed"})},
+        {"tool": "git_manage", "args": {"action": "add", "paths": ["b.py"]}, "output": json.dumps({"exit_code": 0})},
+    ]
+    sections = _extract_issue_sections({}, None, results)
+    assert len(sections["resolved_issues"]) == 1
+    assert "stage failed" in sections["resolved_issues"][0]["issue"]
+    assert len(sections["active_blockers"]) == 1
+    assert "stage failed" in sections["active_blockers"][0]["issue"]
+
+
+def test_commit_criterion_matching_uses_canonical_positive_phrases():
+    assert goals._matches_commit_all_criterion("Stage and commit your work")
+    assert goals._matches_commit_all_criterion("Commit all local changes")
+    assert not goals._matches_commit_all_criterion("Do not commit all local changes")
+    assert not goals._matches_commit_all_criterion("Commit my changes")
+
+
+def test_successful_commit_and_clean_counts_pass_without_model_request(monkeypatch):
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **_kwargs: pytest.fail("model called")))
+    history = []
+    for call_id, action, output in [
+        ("commit", "commit", {"exit_code": 0, "commit": "abc123"}),
+        ("status", "status", {"exit_code": 0, "staged": 0, "unstaged": 0, "untracked": 0}),
+    ]:
+        history.extend([
+            {"role": "assistant", "tool_calls": [{"id": call_id, "function": {
+                "name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": action}})}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(output)},
+        ])
+    result = goals.evaluate_goal(model="test", provider="openai",
+        contract={"objective": "Commit all local changes", "criteria":[{"id":"commit_all", "description":"Commit all local changes"}]},
+        history=history)
+    assert result["complete"] is True
+    assert result["criteria"][0]["status"] == "passed"
+    assert "abc123" in result["criteria"][0]["evidence"]
+
+
+def test_semantic_criterion_and_pending_work_still_use_model_and_keep_goal_open(monkeypatch):
+    captured = []
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: (
+        captured.append(kwargs) or {"choices": [{"message": {"content": json.dumps({
+            "criteria": [{"id": "c", "passed": False, "evidence": ""}],
+            "pending_work": ["Run the requested checks"], "blockers": [],
+        })}}], "usage": {}})))
+    history = []
+    for call_id, action, output in [
+        ("commit", "commit", {"exit_code": 0, "commit": "abc123"}),
+        ("status", "status", {"exit_code": 0, "staged": 0, "unstaged": 0, "untracked": 0}),
+    ]:
+        history.extend([
+            {"role": "assistant", "tool_calls": [{"id": call_id, "function": {
+                "name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": action}})}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(output)},
+        ])
+    result = goals.evaluate_goal(model="test", provider="openai",
+        contract={"objective": "Commit all local changes and verify the behavior",
+                  "criteria": [{"id": "c", "description": "Verify the behavior works correctly"}],
+                  "pending_work": ["Run the requested checks"]}, history=history)
+    assert captured
+    assert result["complete"] is False
+    assert result["criteria"][0]["status"] == "pending"
+    assert "Run the requested checks" in result["pending_work"]
+
+
+def test_successful_file_edit_stales_prior_clean_git_counts(monkeypatch):
+    captured = []
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: (
+        captured.append(kwargs) or {"choices": [{"message": {"content": json.dumps({
+            "criteria": [{"id": "c", "passed": False, "evidence": ""}],
+            "pending_work": [], "blockers": [],
+        })}}], "usage": {}})))
+    history = []
+    calls = [
+        ("commit", "git_manage", {"action": "commit"}, {"exit_code": 0, "commit": "abc123"}),
+        ("status", "git_manage", {"action": "status"}, {"exit_code": 0, "staged": 0, "unstaged": 0, "untracked": 0}),
+        ("edit", "write_file", {"path": "new.py"}, {"success": True}),
+    ]
+    for call_id, tool, args, output in calls:
+        history.extend([
+            {"role": "assistant", "tool_calls": [{"id": call_id, "function": {
+                "name": "invoke_tool", "arguments": json.dumps({"tool_name": tool, "tool_input": args})}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(output)},
+        ])
+    result = goals.evaluate_goal(model="test", provider="openai",
+        contract={"objective": "Commit all local changes", "criteria": [{"id": "c", "description": "Commit all local changes"}]},
+        history=history)
+    assert captured
+    assert result["criteria"][0]["status"] == "pending"
+    payload = json.loads(captured[0]["messages"][1]["content"])
+    assert not any(item["fact"] == "staged_count" for item in payload["structured_git_facts"])
+    stale_status = next(item for item in payload["execution_evidence"] if item["tool"] == "git_manage" and "staged" in item["result"])
+    assert stale_status["stale_git_facts"] == ["staged_count", "unstaged_count", "untracked_count"]
+
+
+@pytest.mark.parametrize("outputs", [
+    [{"exit_code": 0, "commit": "abc123"}],
+    [{"exit_code": 0, "staged": 0, "unstaged": 0, "untracked": 0}],
+])
+def test_missing_commit_or_clean_counts_does_not_pass_deterministically(monkeypatch, outputs):
+    captured = []
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: (
+        captured.append(kwargs) or {"choices": [{"message": {"content": json.dumps({
+            "criteria": [{"id": "c", "passed": False, "evidence": ""}],
+            "pending_work": [], "blockers": [],
+        })}}], "usage": {}})))
+    history = []
+    for index, output in enumerate(outputs):
+        action = "commit" if "commit" in output else "status"
+        cid = str(index)
+        history.extend([
+            {"role": "assistant", "tool_calls": [{"id": cid, "function": {"name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": action}})}}]},
+            {"role": "tool", "tool_call_id": cid, "content": json.dumps(output)},
+        ])
+    result = goals.evaluate_goal(model="test", provider="openai",
+        contract={"objective": "Commit all local changes", "criteria":[{"id":"c", "description":"Commit all local changes"}]}, history=history)
+    assert captured
+    assert result["criteria"][0]["status"] == "pending"
+
+
+def test_nested_mcp_error_flag_is_active_blocker():
+    sections = _extract_issue_sections({}, None, [{
+        "tool": "git_manage",
+        "output": json.dumps({"isError": True, "content": [{"type": "text", "text": "invalid request"}]}),
+    }])
+    assert any("MCP tool error" in item["issue"] for item in sections["active_blockers"])
+
+
+def test_evaluator_objective_uses_latest_user_message_in_scoped_history(monkeypatch):
+    captured = []
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: (
+        captured.append(kwargs) or {"choices": [{"message": {"content": json.dumps({
+            "criteria": [{"id": "c", "passed": True, "evidence": "done"}],
+            "pending_work": [], "blockers": [],
+        })}}], "usage": {}})))
+    full_history = [
+        {"role":"user", "content":"old request"},
+        {"role":"assistant", "tool_calls":[{"id":"old", "function":{"name":"browser", "arguments":"{}"}}]},
+        {"role":"tool", "tool_call_id":"old", "content":json.dumps({"error_code":"tool_timeout"})},
+        {"role":"user", "content":"latest active request"},
+    ]
+    active_task_history = full_history[3:]  # worker's active_task.history_start_index slice
+    goals.evaluate_goal(model="test", provider="openai",
+        contract={"objective": "Contract objective", "criteria":[{"id":"c", "description":"Done"}]},
+        history=active_task_history)
+    payload = json.loads(captured[0]["messages"][1]["content"])
+    assert payload["objective"] == "latest active request"
+    assert not payload["active_blockers"]
+    assert all(result["tool"] != "browser" for result in payload["relevant_tool_results"])
+
+
+def test_evaluator_objective_falls_back_to_contract_when_history_has_no_user(monkeypatch):
+    captured = []
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: (
+        captured.append(kwargs) or {"choices": [{"message": {"content": json.dumps({
+            "criteria": [], "pending_work": [], "blockers": [],
+        })}}], "usage": {}})))
+    goals.evaluate_goal(model="test", provider="openai", contract={"objective":"Contract objective", "criteria":[]}, history=[])
+    assert json.loads(captured[0]["messages"][1]["content"])["objective"] == "Contract objective"
 
 
 def test_evaluator_system_prompt_omits_transcript_evidence_requirement(monkeypatch):
@@ -535,7 +830,7 @@ def test_evaluator_request_has_four_sections_and_preserves_evidence_sources(monk
                 "name": "git_commit", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "c1", "content": "Commit created"},
         ],
-        task_context={"verification": ["commit created"]},
+        task_context={"verification": ["commit created"], "verification_gaps": ["CI not checked"]},
     )
     payload = json.loads(captured[0]["messages"][1]["content"])
     for section in ("resolved_issues", "active_blockers", "pending_work", "verification_evidence"):
@@ -544,6 +839,7 @@ def test_evaluator_request_has_four_sections_and_preserves_evidence_sources(monk
     assert any(item["issue"] == "Check CI" for item in payload["active_blockers"])
     assert any(item["issue"] == "Push the commit" for item in payload["pending_work"])
     assert payload["verification_evidence"] == [{"claim": "commit created", "source": "task_context.verification"}]
+    assert payload["verification_gaps"] == [{"gap": "CI not checked", "source": "task_context"}]
     tool = next(item for item in payload["relevant_tool_results"] if item["tool"] == "git_commit")
     assert tool["output"] == "Commit created"
     assert "git status" not in tool["output"].lower()

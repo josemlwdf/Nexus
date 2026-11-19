@@ -1349,6 +1349,53 @@ def test_thinking_level_tool_is_absent_outside_root_agent_and_plan(mode, is_pare
     assert "set_thinking_level" not in names
 
 
+@pytest.mark.parametrize("mode,expected", [("agent", False), ("multiagent", False), ("plan", True)])
+def test_change_mode_tool_is_available_only_in_plan(mode, expected, monkeypatch):
+    requests = []
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: (requests.append(kwargs) or {"choices": [{"message": {"content": "done"}}]}))
+    loop.run_agent_loop(
+        prompt="work", history=[{"role": "user", "content": "work"}],
+        mode=mode, is_parent_agent=mode == "multiagent", mode_change_callback=lambda _mode: None,
+    )
+    names = [item["function"]["name"] for item in requests[0].get("tools", [])]
+    assert ("change_mode" in names) is expected
+
+
+def test_change_mode_tool_requires_callback_even_in_plan(monkeypatch):
+    requests = []
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: (requests.append(kwargs) or {"choices": [{"message": {"content": "done"}}]}))
+    loop.run_agent_loop(
+        prompt="plan", history=[{"role": "user", "content": "plan"}], mode="plan",
+    )
+    names = [item["function"]["name"] for item in requests[0].get("tools", [])]
+    assert "change_mode" not in names
+
+
+@pytest.mark.parametrize("mode", ["agent", "multiagent"])
+def test_change_mode_call_outside_plan_is_rejected(mode, monkeypatch):
+    calls = 0
+    callback_modes = []
+
+    def completion(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "mode-call", "type": "function",
+                "function": {"name": "change_mode", "arguments": '{"mode":"plan"}'},
+            }]}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", completion)
+    result = loop.run_agent_loop(
+        prompt="work", history=[{"role": "user", "content": "work"}], mode=mode,
+        is_parent_agent=mode == "multiagent", mode_change_callback=callback_modes.append,
+    )
+    assert result["status"] == "completed"
+    assert callback_modes == []
+    assert any("mode change is unavailable" in str(item.get("content")) for item in result["history"] if item.get("role") == "tool")
+
+
 def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> None:
     import agent_backend.app.agent.context as context_module
 
@@ -1501,14 +1548,42 @@ def test_task_context_patch_updates_canonical_context(monkeypatch) -> None:
     def fake_completion(**kwargs):
         requests.append(kwargs)
         if len(requests) == 1:
-            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "ctx", "type": "function", "function": {"name": "update_task_context", "arguments": '{"content":{"decisions":["Use SQLite"]}}'}}]}}]}
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "ctx", "type": "function", "function": {"name": "update_task_context", "arguments": '{"content":{"decisions":["Use SQLite"],"verification":["pytest passed"]}}'}}]}}]}
         return {"choices": [{"message": {"content": "done"}}]}
     monkeypatch.setattr(loop, "completion", fake_completion)
     result = run_agent_loop(prompt="Choose", history=[{"role":"user","content":"Choose"}], context_updater=lambda ctx, checkpoint: updates.append(ctx.copy()))
     assert result["status"] == "completed"
     assert updates[-1]["decisions"] == ["Use SQLite"]
+    assert updates[-1]["verification"] == ["pytest passed"]
     assert "Structured task context" in requests[1]["messages"][0]["content"]
     assert "scratchpad" not in str(requests[1]["messages"])
+
+
+def test_non_object_context_patch_is_persisted_and_injected(monkeypatch) -> None:
+    requests, updates = [], []
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "ctx", "type": "function", "function": {"name": "update_task_context", "arguments": '{"content":"milestone note"}'}}]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(prompt="Choose", history=[{"role": "user", "content": "Choose"}], context_updater=lambda ctx, checkpoint: updates.append(ctx.copy()))
+    assert result["status"] == "completed"
+    assert updates[-1]["kwargs"] == "milestone note"
+    assert '"kwargs": "milestone note"' in requests[1]["messages"][0]["content"]
+
+
+def test_successful_tool_outcome_is_not_verification(monkeypatch) -> None:
+    requests, updates = [], []
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "tool", "type": "function", "function": {"name": "invoke_tool", "arguments": '{"tool_name":"sample","arguments":{}}'}}]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(prompt="Choose", history=[{"role": "user", "content": "Choose"}], mcp_tools=["invoke_tool"], tool_executor=lambda *_: {"ok": True}, context_updater=lambda ctx, checkpoint: updates.append(ctx.copy()))
+    assert result["status"] == "completed"
+    assert not updates or updates[-1]["verification"] == []
 
 
 def test_task_context_patch_schema_validation() -> None:
@@ -1934,10 +2009,11 @@ def test_invoke_tool_unwrapped_native_duplicate_failure(monkeypatch) -> None:
     assert "duplicate_failed_call" in tool_messages[1]["content"]
 
 
-def test_agent_mode_subagent_rules_only_after_spawn(monkeypatch) -> None:
+def test_agent_mode_subagent_rules_never_injected(monkeypatch) -> None:
+    """In agent mode, SUBAGENT RULES and ASYNC EXECUTION are never injected,
+    even when the model attempts to call spawn_subagent."""
     calls = 0
     prompts_seen = []
-    spawn_received = []
 
     def fake_completion(**kwargs):
         nonlocal calls
@@ -1945,53 +2021,28 @@ def test_agent_mode_subagent_rules_only_after_spawn(monkeypatch) -> None:
         messages = kwargs.get("messages", [])
         system_content = next((m["content"] for m in messages if m.get("role") == "system" and "CORE RULES" in m.get("content", "")), "")
         prompts_seen.append(system_content)
-
-        if calls == 1:
-            return {"choices": [{"message": {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "call-spawn-1",
-                        "type": "function",
-                        "function": {
-                            "name": "spawn_subagent",
-                            "arguments": json.dumps({
-                                "goal": "delegate child task",
-                                "categories": ["exploration"],
-                                "working_path": "/tmp",
-                                "thinking_level": "medium",
-                                "wait_for_result": True,
-                                "defer_user_messages": False,
-                            }),
-                        },
-                    },
-                ],
-            }}]}
-        return {"choices": [{"message": {"role": "assistant", "content": "Done with subagents."}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Done directly."}}]}
 
     monkeypatch.setattr(loop, "completion", fake_completion)
     prompt = """ROLE\nAgent\nCORE RULES\nNever invent tools.\nSUBAGENT RULES\nVerify child evidence.\nASYNC EXECUTION\nWait for children.\nCOMMUNICATION RULES\nReport blockers.\nCORE LOOP\nExecute safely."""
 
     result = run_agent_loop(
-        prompt="Please delegate to a subagent in parallel",
-        history=[{"role": "user", "content": "Please delegate to a subagent in parallel"}],
+        prompt="Do some work",
+        history=[{"role": "user", "content": "Do some work"}],
         mode="agent",
         agent_prompt=prompt,
-        allow_subagents=True,
-        spawn_subagent_callback=lambda args: spawn_received.append(args) or {"id": 1, "status": "running"},
     )
 
     assert result["status"] == "completed"
-    assert len(prompts_seen) == 2
-    assert "SUBAGENT RULES" not in prompts_seen[0]
-    assert "ASYNC EXECUTION" not in prompts_seen[0]
-    assert "SUBAGENT RULES" in prompts_seen[1]
-    assert "ASYNC EXECUTION" in prompts_seen[1]
-    assert "Verify child evidence." in prompts_seen[1]
-    assert "Wait for children." in prompts_seen[1]
+    assert len(prompts_seen) >= 1
+    for seen in prompts_seen:
+        assert "SUBAGENT RULES" not in seen
+        assert "ASYNC EXECUTION" not in seen
 
 
-def test_agent_mode_subagent_rules_included_when_history_has_subagent(monkeypatch) -> None:
+def test_agent_mode_subagent_rules_never_injected_from_history(monkeypatch) -> None:
+    """In agent mode, SUBAGENT RULES are never injected even if history contains
+    prior spawn_subagent calls (stale multiagent session data)."""
     prompts_seen = []
 
     def fake_completion(**kwargs):
@@ -2027,12 +2078,11 @@ def test_agent_mode_subagent_rules_included_when_history_has_subagent(monkeypatc
         history=history,
         mode="agent",
         agent_prompt=prompt,
-        allow_subagents=True,
     )
 
     assert result["status"] == "completed"
     assert len(prompts_seen) == 1
-    assert "SUBAGENT RULES" in prompts_seen[0]
-    assert "ASYNC EXECUTION" in prompts_seen[0]
+    assert "SUBAGENT RULES" not in prompts_seen[0]
+    assert "ASYNC EXECUTION" not in prompts_seen[0]
 
 

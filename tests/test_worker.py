@@ -261,6 +261,8 @@ def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> Non
         "pending_work": [], "blockers": [], "complete": True,
     })
     db_path, manager = _make_manager(tmp_path)
+    manager.llm_providers = [{"id": "configured-test", "provider": "openai", "model": "gpt-test"}]
+    manager.selected_model = "configured-test"
     job = create_job(db_path, prompt="normal prompt")
 
     manager._run_job(job["id"])
@@ -586,15 +588,61 @@ def test_run_job_for_resumed_conversation_sends_full_history_to_agent_loop(
     ]
 
 
+def test_classified_new_objective_reaches_next_model_request(tmp_path, monkeypatch) -> None:
+    from agent_backend.app.database import update_task_context, classify_and_maybe_start_task
+
+    db_path, manager = _make_manager(tmp_path)
+    job = create_job(db_path, prompt="first objective")
+    requests = []
+
+    def completion(**kwargs):
+        requests.append(kwargs)
+        return {"choices": [{"message": {"content": "finished"}}]}
+
+    monkeypatch.setattr(loop_module, "completion", completion)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
+    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **_kwargs: {
+        "criteria": [], "pending_work": [], "blockers": [], "complete": True,
+    })
+    manager._run_job(job["id"])
+
+    stored = get_job(db_path, job["id"])
+    context = dict(stored["task_context"])
+    context["decisions"] = ["old episode decision"]
+    update_task_context(db_path, job["id"], context, 7)
+    submit_human_response(db_path, job["id"], "second objective")
+    assert classify_and_maybe_start_task(
+        db_path, job["id"], "second objective", lambda *_args: True,
+        history_start_index=len(get_job(db_path, job["id"])["history"]),
+    )
+    manager._run_job(job["id"])
+
+    request_messages = requests[-1]["messages"]
+    injected_context = request_messages[0]["content"]
+    assert "second objective" in injected_context
+    assert "old episode decision" not in injected_context
+    switched = get_job(db_path, job["id"])
+    assert switched["task_context"]["goal"] == "second objective"
+    assert switched["task_context"]["decisions"] == []
+    assert switched["context_checkpoint"] == 0
+
+
 def test_run_job_restarts_cycle_when_message_arrives_during_final_completion(
     tmp_path, monkeypatch
 ) -> None:
     db_path, manager = _make_manager(tmp_path)
-    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **kwargs: {
-        "criteria": [{**item, "status": "passed", "evidence": "mocked evidence"}
-                     for item in kwargs["contract"].get("criteria", [])],
-        "pending_work": [], "blockers": [], "complete": True,
-    })
+    manager.llm_providers = [{"id": "configured-test", "provider": "openai", "model": "gpt-test",
+                              "api_key": "configured-key", "base_url": "https://llm.example/v1"}]
+    manager.selected_model = "configured-test"
+    evaluation_calls = []
+    def evaluate(**kwargs):
+        evaluation_calls.append(kwargs)
+        return {
+            "criteria": [{**item, "status": "passed", "evidence": "mocked evidence"}
+                         for item in kwargs["contract"].get("criteria", [])],
+            "pending_work": [], "blockers": [], "complete": True,
+        }
+    monkeypatch.setattr(goals_module, "evaluate_goal", evaluate)
     job = create_job(db_path, prompt="first turn")
     seen_histories = []
 
@@ -605,12 +653,14 @@ def test_run_job_restarts_cycle_when_message_arrives_during_final_completion(
             submit_human_response(db_path, job["id"], "steer during completion")
             return {
                 "status": "completed",
+                "selected_model": "configured-test",
                 "history": history + [{"role": "assistant", "content": "first answer"}],
                 "output": "first answer",
                 "error": None,
             }
         return {
             "status": "completed",
+            "selected_model": "configured-test",
             "history": history + [{"role": "assistant", "content": "second answer"}],
             "output": "second answer",
             "error": None,
@@ -630,6 +680,10 @@ def test_run_job_restarts_cycle_when_message_arrives_during_final_completion(
     assert stored is not None
     assert stored["status"] == "completed"
     assert stored["output"] == "second answer"
+    assert evaluation_calls[0]["model"] == "gpt-test"
+    assert evaluation_calls[0]["provider"] == "openai"
+    assert evaluation_calls[0]["api_key"] == "configured-key"
+    assert evaluation_calls[0]["api_base"] == "https://llm.example/v1"
 
 
 def test_first_main_request_allowance_survives_worker_loop_reentry(
@@ -934,4 +988,22 @@ def test_mode_change_rebuilds_prompt_and_tools_at_next_worker_boundary(tmp_path,
     assert stored is not None and stored["status"] == "completed"
     assert stored["mode"] == "multiagent"
     assert observed == [("agent", "Agent prompt"), ("multiagent", "Multiagent prompt")]
+    manager.stop()
+
+
+def test_consume_steering_preserves_task_context_for_followup(tmp_path, monkeypatch) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    job = create_job(db_path, prompt="initial goal")
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
+
+    def fake_run_agent_loop(*, history, steering_message_consumer, **_kwargs):
+        submit_human_response(db_path, job["id"], "commit the new changes")
+        consumed = steering_message_consumer(history)
+        assert len(consumed) == 1
+        stored = get_job(db_path, job["id"])
+        assert stored["task_context"]["goal"] == "initial goal"
+        return {"status": "completed", "history": history + consumed, "output": "done"}
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
+    manager._run_job(job["id"])
     manager.stop()

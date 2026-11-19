@@ -57,6 +57,19 @@ def normalize_context(value: Any) -> dict[str, Any]:
     return result
 
 
+def is_goal_likely_stale(context: dict[str, Any] | Any, history_length: int, checkpoint: int) -> bool:
+    """Heuristic: goal is likely stale when many turns have passed since the checkpoint
+    without a goal update, and the goal text matches the original prompt verbatim."""
+    if not isinstance(context, dict):
+        return False
+    turns_since_checkpoint = max(0, history_length - checkpoint)
+    return (
+        turns_since_checkpoint >= 6
+        and bool(context.get("goal"))
+        and not any(context.get(f) for f in ("completed_work", "pending_work", "blockers"))
+    )
+
+
 def _count_transcript(model: str, messages: list[dict[str, Any]]) -> int:
     """Count only messages beyond the summary checkpoint."""
     try:

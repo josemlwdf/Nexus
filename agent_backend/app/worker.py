@@ -6,6 +6,7 @@ import queue
 import threading
 import logging
 import os
+import re
 import sys
 import multiprocessing
 import time
@@ -35,13 +36,25 @@ from .database import (
     set_parent_coordination_status,
     update_goal_contract,
     update_goal_contract_for_task,
-    classify_and_maybe_start_task,
 )
 from .llm import update_configured_model
 from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
 
 BACKEND_LOG = logging.getLogger("nexus.backend")
 MODEL_LOG = logging.getLogger("nexus.models")
+_ACTION_VERBS = frozenset({
+    "commit", "push", "modify", "change", "update", "refactor",
+    "implement", "fix", "investigate", "check", "run", "test",
+    "revert", "delete", "remove", "add", "create", "move",
+})
+
+
+def _is_actionable_followup(text: str) -> bool:
+    """True when the message looks like a concrete action goal, not a question."""
+    tokens = set(re.findall(r"[a-z]+", text.casefold()))
+    return bool(tokens & _ACTION_VERBS)
+
+
 PLAN_MODE_READ_ONLY_HANDY_TOOLS = frozenset({
     # These operations carry readOnlyHint=True in Handy Coder's registered
     # MCP tool annotations. Unknown names remain denied by default.
@@ -468,24 +481,8 @@ class JobWorkerManager:
         job = get_job(self.db_path, job_id)
         if not job or job["status"] != "queued":
             return
-        if (job.get("output") == "Resumed with user input." and job.get("history")
-                and job["history"][-1].get("role") == "user"):
-            latest_user = next((item.get("content") for item in reversed(job["history"])
-                                if item.get("role") == "user"), None)
-            if isinstance(latest_user, str) and latest_user.strip():
-                try:
-                    from .agent.goals import classify_task_turn
-                    switched = classify_and_maybe_start_task(
-                        self.db_path, job_id, latest_user,
-                        lambda objective, message: classify_task_turn(
-                            model=self.llm_model, provider=self.llm_provider,
-                            objective=objective, message=message),
-                        history_start_index=len(job["history"]) - 1)
-                    if switched:
-                        job = get_job(self.db_path, job_id) or job
-                except Exception:
-                    # Classification errors default to a continuation.
-                    pass
+        # Response ingress classifies every received turn before it is queued.
+        # The worker always starts from the persisted active episode.
         if job.get("goal_contract", {}).get("status") == "blocked":
             resumed_contract = job["goal_contract"]
             resumed_contract.update(status="active", stop_reason=None, blockers=[])
@@ -505,40 +502,30 @@ class JobWorkerManager:
         history = job["history"]
         task_context = job.get("task_context") or {}
         context_checkpoint = job.get("context_checkpoint", 0)
+        active_task_id = (job.get("active_task") or {}).get("id")
         from .agent.context import normalize_context
         task_context = normalize_context(task_context)
         if not task_context["goal"]:
             task_context["goal"] = job.get("prompt", "")
         if not task_context["workspace"]:
             task_context["workspace"] = job.get("workspace_root", "/")
-        update_task_context(self.db_path, job_id, task_context, context_checkpoint)
+        update_task_context(self.db_path, job_id, task_context, context_checkpoint,
+                            expected_task_id=active_task_id)
 
         def persist_context(value: dict[str, Any], checkpoint: int) -> None:
-            nonlocal task_context, context_checkpoint
-            update_task_context(self.db_path, job_id, value, checkpoint)
+            nonlocal task_context, context_checkpoint, active_task_id
+            update_task_context(self.db_path, job_id, value, checkpoint,
+                                expected_task_id=active_task_id)
             task_context, context_checkpoint = value, checkpoint
 
+        def reload_task_context() -> tuple[dict[str, Any], int]:
+            nonlocal active_task_id
+            fresh = get_job(self.db_path, job_id) or {}
+            active_task_id = (fresh.get("active_task") or {}).get("id")
+            return (fresh.get("task_context") or {}, fresh.get("context_checkpoint", 0))
+
         def consume_and_classify(current_history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            nonlocal task_context, context_checkpoint
-            messages = consume_steering_messages(self.db_path, job_id, current_history)
-            if not messages:
-                return messages
-            try:
-                from .agent.goals import classify_task_turn
-                for index, message in enumerate(messages):
-                    switched = classify_and_maybe_start_task(
-                        self.db_path, job_id, str(message.get("content") or ""),
-                        lambda objective, text: classify_task_turn(
-                            model=model, provider=provider, objective=objective, message=text),
-                        history_start_index=max(0, len(current_history) + index))
-                    if switched:
-                        fresh = get_job(self.db_path, job_id) or {}
-                        task_context = fresh.get("task_context") or {}
-                        context_checkpoint = 0
-            except Exception:
-                # Classification failures retain the current episode.
-                pass
-            return messages
+            return consume_steering_messages(self.db_path, job_id, current_history)
 
         coordinator_working_path = os.getcwd()
 
@@ -718,8 +705,7 @@ class JobWorkerManager:
                 tool_executor=(lambda name, args: _plan_mode_tool_executor(conversation_mcp, name, args)) if mode == "plan" else conversation_mcp.call_tool,
                 task_context=task_context,
                 session_context=job.get("session_context") or {},
-                task_context_provider=lambda: ((get_job(self.db_path, job_id) or {}).get("task_context") or {},
-                                               (get_job(self.db_path, job_id) or {}).get("context_checkpoint", 0)),
+                task_context_provider=reload_task_context,
                 context_checkpoint=context_checkpoint,
                 thinking_level=(
                     job.get("thinking_level")
@@ -741,7 +727,7 @@ class JobWorkerManager:
                     self.db_path, job_id, status="running", thinking_level=level,
                     update_thinking_level=True, error=None,
                 )) if job.get("parent_job_id") is None else None,
-                allow_subagents=job.get("parent_job_id") is None and mode == "agent",
+                allow_subagents=False,
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
                 steering_message_consumer=consume_and_classify,
@@ -759,7 +745,7 @@ class JobWorkerManager:
                 ),
                 progress_publisher=lambda event: self.publish_progress(job_id, event),
                 is_parent_agent=job.get("parent_job_id") is None and mode == "multiagent",
-                spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None and mode in {"agent", "multiagent"} else None,
+                spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None and mode == "multiagent" else None,
                 defer_user_messages_pending=lambda: self._has_deferred_subagents(job_id),
                 wait_for_result_pending=lambda: self._has_waiting_subagents(job_id),
                 coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
@@ -768,6 +754,7 @@ class JobWorkerManager:
                 ),
                 execution_registry_conversation_id=job.get("parent_job_id") or job_id,
             )
+            result_task_id = active_task_id
 
             # A coordinator cannot finish before its children. Every child
             # completion is written to parent history, then the main loop runs
@@ -820,20 +807,20 @@ class JobWorkerManager:
                 status = "cancelled"
                 result["output"] = "Stopped by user."
             evaluation_job = get_job(self.db_path, job_id) or {}
+            if (evaluation_job.get("active_task") or {}).get("id") != result_task_id:
+                history = evaluation_job.get("history", history)
+                continue
             contract = evaluation_job.get("goal_contract") or {}
-            evaluation_task_id = (evaluation_job.get("active_task") or {}).get("id")
+            evaluation_task_id = result_task_id
             if status == "completed" and contract and mode == "agent":
-                from .agent.goals import evaluate_goal
-                evaluation_entry = next((
-                    entry for entry in providers
-                    if entry.get("id") == result.get("selected_model")
-                ), providers[0] if providers else {"model": model, "provider": provider})
-                evaluation_api_key = evaluation_entry.get("api_key")
-                if not evaluation_api_key and evaluation_entry.get("api_key_env"):
-                    evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
+                from .agent.goals import evaluate_goal, configured_evaluation_entry
                 try:
-                    evaluation = evaluate_goal(model=evaluation_entry.get("model", model),
-                                               provider=evaluation_entry.get("provider", provider),
+                    evaluation_entry = configured_evaluation_entry(providers, result.get("selected_model"))
+                    evaluation_api_key = evaluation_entry.get("api_key")
+                    if not evaluation_api_key and evaluation_entry.get("api_key_env"):
+                        evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
+                    evaluation = evaluate_goal(model=evaluation_entry["model"],
+                                               provider=evaluation_entry["provider"],
                                                contract=contract,
                                                task_context=evaluation_job.get("task_context"),
                                                history=(result.get("history", history)[(evaluation_job.get("active_task") or {}).get("history_start_index", 0):]),
@@ -918,22 +905,9 @@ class JobWorkerManager:
                 error=result.get("error"),
                 pending_question=result.get("pending_question"),
                 pending_tool_call_id=result.get("pending_tool_call_id"),
+                expected_task_id=result_task_id,
             )
             if should_continue:
-                prior_length = len(result.get("history", history))
-                try:
-                    from .agent.goals import classify_task_turn
-                    for index, message in enumerate(history[prior_length:]):
-                        if message.get("role") != "user":
-                            continue
-                        classify_and_maybe_start_task(
-                            self.db_path, job_id, str(message.get("content") or ""),
-                            lambda objective, text: classify_task_turn(
-                                model=model, provider=provider, objective=objective, message=text),
-                            history_start_index=prior_length + index)
-                except Exception:
-                    # A classifier failure leaves the active episode unchanged.
-                    pass
                 continue
 
             with self._model_lock:
