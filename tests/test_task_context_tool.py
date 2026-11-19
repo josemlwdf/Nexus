@@ -47,16 +47,9 @@ def test_validate_task_context_arguments_json_string_serialization():
     res2 = validate_task_context_arguments(json_arg_with_content)
     assert res2["content"]["decisions"] == ["Postgres"]
 
-    # Stringified JSON nested inside "content"
-    nested_json = {"content": json.dumps({"verification": ["pytest passed"], "workspace": "/app"})}
-    res3 = validate_task_context_arguments(nested_json)
-    assert res3["content"]["verification"] == ["pytest passed"]
-    assert res3["content"]["workspace"] == "/app"
-
-    # Stringified JSON primitive inside "content"
-    primitive_json = {"content": json.dumps("just a string")}
-    res4 = validate_task_context_arguments(primitive_json)
-    assert res4["content"] == {"kwargs": "just a string"}
+    # The content envelope itself must be an object, even when JSON encoded.
+    with pytest.raises(ValueError, match="content must be a JSON object"):
+        validate_task_context_arguments({"content": json.dumps({"verification": ["pytest passed"]})})
 
 
 def test_validate_task_context_arguments_permissive_type_coercion():
@@ -78,25 +71,25 @@ def test_validate_task_context_arguments_permissive_type_coercion():
 
 
 def test_validate_task_context_arguments_kwargs_fallback():
-    # Plain unstructured string in content
-    res_str = validate_task_context_arguments({"content": "Completed phase 1, proceeding to tests"})
-    assert res_str["content"] == {"kwargs": "Completed phase 1, proceeding to tests"}
+    # Plain unstructured string in content is invalid.
+    with pytest.raises(ValueError, match="content must be a JSON object"):
+        validate_task_context_arguments({"content": "Completed phase 1, proceeding to tests"})
 
     # Top-level plain string
     res_top_str = validate_task_context_arguments("Work in progress notes")
     assert res_top_str["content"] == {"kwargs": "Work in progress notes"}
 
     # List in content
-    res_list = validate_task_context_arguments({"content": ["item 1", "item 2"]})
-    assert res_list["content"] == {"kwargs": ["item 1", "item 2"]}
+    with pytest.raises(ValueError, match="content must be a JSON object"):
+        validate_task_context_arguments({"content": ["item 1", "item 2"]})
 
     # Primitive number / bool in content
-    res_num = validate_task_context_arguments({"content": 42})
-    assert res_num["content"] == {"kwargs": 42}
+    with pytest.raises(ValueError, match="content must be a JSON object"):
+        validate_task_context_arguments({"content": 42})
 
     # Sibling keys preserved alongside content
-    res_sibling = validate_task_context_arguments({"content": "plain notes", "author": "agent"})
-    assert res_sibling["content"]["kwargs"] == "plain notes"
+    with pytest.raises(ValueError, match="content must be a JSON object"):
+        validate_task_context_arguments({"content": "plain notes", "author": "agent"})
 
     # Dict content with sibling keys
     res_sibling_dict = validate_task_context_arguments({"content": {"goal": "Build"}, "extra_tag": "prod"})
@@ -171,6 +164,7 @@ def test_agent_loop_update_task_context_string_content_end_to_end(monkeypatch):
     result = run_agent_loop(
         prompt="Update status",
         history=[{"role": "user", "content": "Update status"}],
+        task_context={"goal": "keep canonical goal", "decisions": ["existing"]},
         context_updater=context_updater,
     )
 
@@ -179,15 +173,16 @@ def test_agent_loop_update_task_context_string_content_end_to_end(monkeypatch):
     tool_messages = [m for m in result["history"] if m.get("role") == "tool"]
     assert len(tool_messages) == 1
     tool_payload = json.loads(tool_messages[0]["content"])
-    assert tool_payload["status"] == "updated"
-    assert "kwargs" in tool_payload["fields"]
-    assert "error" not in tool_payload
-    assert "error_count" not in tool_payload
-
-    # Active context received the kwargs
-    assert len(observed_contexts) >= 1
-    last_context = observed_contexts[-1][0]
-    assert last_context.get("kwargs") == "Milestone 1 reached: DB configured"
+    assert "error" in tool_payload
+    assert observed_contexts
+    assert all(context.get("goal") == "keep canonical goal" for context, _ in observed_contexts)
+    assert all(context.get("decisions") == ["existing"] for context, _ in observed_contexts)
+    assert all("kwargs" not in context and "updated_fields" not in context
+               for context, _ in observed_contexts)
+    call_messages = [m for m in result["history"] if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert call_messages[0]["tool_calls"][0]["function"]["arguments"] == json.dumps(
+        {"content": "Milestone 1 reached: DB configured"}
+    )
 
 
 def test_agent_loop_update_task_context_raw_non_json_arguments_end_to_end(monkeypatch):
@@ -239,6 +234,50 @@ def test_agent_loop_update_task_context_raw_non_json_arguments_end_to_end(monkey
     assert tool_payload["status"] == "updated"
     assert "kwargs" in tool_payload["fields"]
     assert "error" not in tool_payload
+    direct_call = next(m for m in result["history"] if m.get("role") == "assistant" and m.get("tool_calls"))
+    direct_args = json.loads(direct_call["tool_calls"][0]["function"]["arguments"])
+    assert direct_args == {"updated_fields": ["kwargs"]}
+    assert direct_args["updated_fields"] == tool_payload["fields"]
+
+
+def test_agent_loop_update_task_context_flat_arguments_end_to_end(monkeypatch):
+    tool_call = {
+        "id": "flat_ctx",
+        "type": "function",
+        "function": {
+            "name": TASK_CONTEXT_TOOL_NAME,
+            "arguments": json.dumps({"goal": "flat goal", "pending_work": ["verify"]}),
+        },
+    }
+    requests = []
+
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [tool_call]}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="Update flat context",
+        history=[{"role": "user", "content": "Update flat context"}],
+        task_context={"goal": "old", "decisions": ["retain"]},
+    )
+
+    assert result["status"] == "completed"
+    context_message = next(message["content"] for message in requests[1]["messages"]
+                           if message.get("role") == "system" and "Structured task context" in message.get("content", ""))
+    assert '"goal": "flat goal"' in context_message
+    assert '"pending_work": ["verify"]' in context_message
+    assert '"decisions": ["retain"]' in context_message
+
+
+def test_redacted_updated_fields_summary_is_metadata_on_replay():
+    initial = {"goal": "keep this", "decisions": ["existing"]}
+    patch = validate_task_context_arguments({"updated_fields": ["goal", "kwargs"]})["content"]
+    assert patch == {}
+    from agent_backend.app.agent.context import normalize_context
+    assert apply_task_context_patch(initial, patch) == normalize_context(initial)
 
 
 def test_agent_loop_invoke_tool_unwrapping_task_context_string_end_to_end(monkeypatch):
@@ -295,3 +334,10 @@ def test_agent_loop_invoke_tool_unwrapping_task_context_string_end_to_end(monkey
     assert tool_payload["status"] == "updated"
     assert "kwargs" in tool_payload["fields"]
     assert "error" not in tool_payload
+    wrapped_call = next(m for m in result["history"] if m.get("role") == "assistant" and m.get("tool_calls"))
+    wrapped_args = json.loads(wrapped_call["tool_calls"][0]["function"]["arguments"])
+    assert wrapped_args == {
+        "tool_name": TASK_CONTEXT_TOOL_NAME,
+        "arguments": {"updated_fields": ["kwargs"]},
+    }
+    assert wrapped_args["arguments"]["updated_fields"] == tool_payload["fields"]

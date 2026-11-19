@@ -581,7 +581,7 @@ def test_evaluator_receives_relevant_tool_results_and_no_transcript():
 
 
 def test_evaluator_receives_separate_issue_sections():
-    """Current blockers/work stay distinct; historical errors need a demonstrated recovery."""
+    """Task-context blockers stay current while historical tool errors are resolved."""
     contract = {
         "objective": "Deploy",
         "criteria": [],
@@ -658,17 +658,82 @@ def test_failed_stage_then_successful_retry_is_resolved_issue():
     assert sections["resolved_issues"][0]["supporting_evidence"]["tool"] == "git_manage"
 
 
-def test_failure_recovery_is_scoped_to_matching_git_targets():
+def test_failure_recovery_matches_tool_and_action_without_target_scope():
     results = [
         {"tool": "git_manage", "args": {"action": "add", "file_paths": ["a.py"]}, "output": json.dumps({"isError": True, "error": "stage failed"})},
         {"tool": "git_manage", "args": {"action": "add", "paths": ["b.py"]}, "output": json.dumps({"isError": True, "error": "stage failed"})},
         {"tool": "git_manage", "args": {"action": "add", "paths": ["b.py"]}, "output": json.dumps({"exit_code": 0})},
     ]
     sections = _extract_issue_sections({}, None, results)
-    assert len(sections["resolved_issues"]) == 1
+    assert len(sections["resolved_issues"]) == 2
     assert "stage failed" in sections["resolved_issues"][0]["issue"]
-    assert len(sections["active_blockers"]) == 1
-    assert "stage failed" in sections["active_blockers"][0]["issue"]
+    assert not sections["active_blockers"]
+
+
+def test_call_status_drives_recovery_and_ignores_path_argument_shape():
+    results = [
+        {"tool": "git_manage", "args": {"action": "add", "file_paths": ["a.py"]},
+         "output": "bad path", "call_status": "ERROR"},
+        {"tool": "git_manage", "args": {"action": "status", "paths": ["a.py"]},
+         "output": "unrelated successful status", "call_status": "SUCCESS"},
+        {"tool": "git_manage", "args": {"action": "add", "paths": ["different.py"]},
+         "output": "first successful retry", "call_status": "SUCCESS"},
+        {"tool": "git_manage", "args": {"action": "add", "path": "a.py"},
+         "output": "later successful retry", "call_status": "SUCCESS"},
+    ]
+    sections = _extract_issue_sections({}, None, results)
+    assert len(sections["resolved_issues"]) == 1
+    assert sections["resolved_issues"][0]["supporting_evidence"]["result"] == "first successful retry"
+
+
+def test_explicit_error_status_resolves_after_later_success():
+    sections = _extract_issue_sections({}, None, [
+        {"tool": "browser", "args": {"action": "fetch", "url": "a"},
+         "output": "looks fine", "call_status": "ERROR"},
+        {"tool": "browser", "args": {"action": "search"},
+         "output": "Search succeeded", "call_status": "SUCCESS"},
+    ])
+    assert not sections["active_blockers"]
+    assert sections["resolved_issues"][0]["supporting_evidence"]["resolution"] == "superseded_by_later_success"
+
+
+def test_relevant_tool_results_include_call_status_by_id():
+    history = [
+        {"role": "assistant", "tool_calls": [{"id": "err", "function": {
+            "name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": "add", "file_paths": ["a"]}})}}]},
+        {"role": "system", "system_type": "tool_usage", "events": [
+            {"tool_call_id": "err", "name": "invoke_tool", "arguments": {}, "status": "ERROR"}]},
+        {"role": "tool", "tool_call_id": "err", "content": "permission denied"},
+        {"role": "assistant", "tool_calls": [{"id": "ok", "function": {
+            "name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": "add", "paths": ["b"]}})}}]},
+        {"role": "system", "system_type": "tool_usage", "events": [
+            {"tool_call_id": "ok", "name": "invoke_tool", "arguments": {}, "status": "SUCCESS"}]},
+        {"role": "tool", "tool_call_id": "ok", "content": "staged"},
+    ]
+    extracted = goals._extract_relevant_tool_results(history)
+    assert [item["call_status"] for item in extracted] == ["ERROR", "SUCCESS"]
+    sections = _extract_issue_sections({}, None, extracted)
+    assert sections["resolved_issues"][0]["supporting_evidence"]["result"] == "staged"
+
+
+def test_extracted_error_event_is_resolved_after_later_success():
+    history = [
+        {"role": "assistant", "tool_calls": [{"id": "err-fetch", "function": {
+            "name": "invoke_tool", "arguments": json.dumps({"tool_name": "browser", "arguments": {"action": "fetch"}})}}]},
+        {"role": "tool", "tool_call_id": "err-fetch", "content": "transient failure"},
+        {"role": "system", "system_type": "tool_usage", "events": [
+            {"tool_call_id": "err-fetch", "name": "invoke_tool", "status": "ERROR"}]},
+        {"role": "assistant", "tool_calls": [{"id": "ok-search", "function": {
+            "name": "invoke_tool", "arguments": json.dumps({"tool_name": "browser", "arguments": {"action": "search"}})}}]},
+        {"role": "tool", "tool_call_id": "ok-search", "content": "Search succeeded"},
+        {"role": "system", "system_type": "tool_usage", "events": [
+            {"tool_call_id": "ok-search", "name": "invoke_tool", "status": "SUCCESS"}]},
+    ]
+    extracted = goals._extract_relevant_tool_results(history)
+    sections = _extract_issue_sections({}, None, extracted)
+    assert not sections["active_blockers"]
+    assert len(sections["resolved_issues"]) == 1
+    assert sections["resolved_issues"][0]["supporting_evidence"]["resolution"] == "superseded_by_later_success"
 
 
 def test_commit_criterion_matching_uses_canonical_positive_phrases():

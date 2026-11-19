@@ -311,7 +311,9 @@ SelectablePanel {
     max-height: 10;
 }
 
+QuestionPanel,
 #question-panel {
+    display: none;
     width: 80;
     max-width: 100%;
     height: auto;

@@ -385,7 +385,7 @@ class NexusHandlersMixin:
         if item.other:
             self._custom_answer_job_id = job_id
             self._show_inline_text_input("Write your answer", "Your answer")
-            self.query_one("#question-panel", QuestionPanel).styles.display = "none"
+            self.query_one("#question-panel", QuestionPanel).display = False
             return
         if item.cancel:
             await self._cancel_pending_question(job_id)

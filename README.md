@@ -94,7 +94,10 @@ Example:
 {
   "llm": [
     { "id": "openai-mini", "provider": "openai", "model": "gpt-4o-mini", "api_key_env": "OPENAI_API_KEY" },
-    { "id": "anthropic-sonnet", "provider": "anthropic", "model": "claude-3-5-sonnet-latest", "api_key_env": "ANTHROPIC_API_KEY" }
+    { "id": "anthropic-sonnet", "provider": "anthropic", "model": "claude-3-5-sonnet-latest", "api_key_env": "ANTHROPIC_API_KEY" },
+    {
+      "provider": "openai", "model": "gemini-3.5-flash-lite", "context_window_tokens": 128000, "api_key": "ANTIGRAVITY_API_KEY", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"
+    }
   ],
   "selected_model": "openai-mini",
   "mcp": [

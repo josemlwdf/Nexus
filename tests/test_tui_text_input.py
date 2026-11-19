@@ -190,3 +190,59 @@ def test_long_question_wraps_and_choices_remain_reachable(monkeypatch) -> None:
             app.client = None
 
     asyncio.run(run_test())
+
+
+def test_question_panel_is_hidden_by_default_on_startup(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            panel = app.query_one("#question-panel")
+            assert not panel.display
+            assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_question_panel_escape_dismisses_when_no_pending_question(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            panel = app.query_one("#question-panel")
+            panel.display = True
+            app._pending_question_job_id = None
+            assert panel.display
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not panel.display
+            assert app.query_one("#command-input").has_focus
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_clear_local_workspace_state_resets_question_panel(monkeypatch) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        job = _question_job(app)
+        app.jobs = {job.id: job}
+        async with app.run_test() as pilot:
+            app._render_question_panel(job)
+            await pilot.pause()
+            panel = app.query_one("#question-panel")
+            assert panel.display
+            assert app._pending_question_job_id == job.id
+
+            app._clear_local_workspace_state()
+            assert not panel.display
+            assert app._pending_question_job_id is None
+            assert len(app.query_one("#question-list").children) == 0
+            app.client = None
+
+    asyncio.run(run_test())

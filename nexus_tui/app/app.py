@@ -415,9 +415,13 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._hide_copy_message_panel()
             return
         question_panel = self._safe_query_one("#question-panel", QuestionPanel)
-        if question_panel is not None and question_panel.display and self._pending_question_job_id:
-            if not self._busy:
-                asyncio.create_task(self._cancel_pending_question(self._pending_question_job_id))
+        if question_panel is not None and question_panel.display:
+            if self._pending_question_job_id:
+                if not self._busy:
+                    asyncio.create_task(self._cancel_pending_question(self._pending_question_job_id))
+            else:
+                question_panel.display = False
+                self._focus_prompt()
             return
         picker = self._safe_query_one("#model-picker", SelectablePanel)
         if picker is not None and picker.styles.display != "none":
@@ -911,6 +915,14 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self.active_job_id = None
         self._last_failed_prompt = None
         self._pending_retry_prompt = None
+        question_panel = self._safe_query_one("#question-panel", QuestionPanel)
+        if question_panel is not None:
+            question_panel.display = False
+        choices = self._safe_query_one("#question-list", ListView)
+        if choices is not None:
+            choices.clear()
+        self._pending_question_job_id = None
+        self._rendered_question_signature = None
         try:
             self._render_job_list()
             self.query_one("#job-list", ListView).index = None

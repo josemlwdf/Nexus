@@ -109,6 +109,7 @@ def _extract_relevant_tool_results(
     """Extract up to max_results recent tool executions from history."""
     # Build a map from tool_call_id -> tool result message
     tool_results_by_id: dict[str, dict[str, Any]] = {}
+    tool_events_by_id: dict[str, dict[str, Any]] = {}
     for message in history:
         if not isinstance(message, dict):
             continue
@@ -116,9 +117,14 @@ def _extract_relevant_tool_results(
             tool_call_id = message.get("tool_call_id") or message.get("id")
             if tool_call_id:
                 tool_results_by_id[str(tool_call_id)] = message
+        elif message.get("system_type") == "tool_usage":
+            for event in message.get("events") or []:
+                if isinstance(event, dict) and event.get("tool_call_id"):
+                    tool_events_by_id[str(event["tool_call_id"])] = event
 
     extracted: list[dict[str, Any]] = []
-    for message in reversed(history):
+    for message_index in range(len(history) - 1, -1, -1):
+        message = history[message_index]
         if len(extracted) >= max_results:
             break
         if not isinstance(message, dict):
@@ -180,7 +186,14 @@ def _extract_relevant_tool_results(
                 else:
                     output = raw_output
 
-            entry: dict[str, Any] = {"tool": tool_name, "args": raw_args}
+            entry: dict[str, Any] = {
+                "tool": tool_name,
+                "args": raw_args,
+                "_call_batch": message_index,
+            }
+            event = tool_events_by_id.get(str(tool_call_id)) if tool_call_id else None
+            if event and event.get("status") in {"ERROR", "SUCCESS"}:
+                entry["call_status"] = event["status"]
             if output is not None:
                 entry["output"] = output
             extracted.append(entry)
@@ -194,20 +207,21 @@ def _extract_issue_sections(
     task_context: dict[str, Any] | None,
     tool_results: list[dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build current issue sections; historical errors need direct later recovery evidence."""
+    """Build current issue sections, keeping superseded tool errors out of blockers."""
     sections: dict[str, list[dict[str, Any]]] = {
         "resolved_issues": [], "active_blockers": [], "pending_work": [],
     }
     seen: dict[str, set[str]] = {key: set() for key in sections}
 
-    def add(section: str, text: Any, source: str, evidence: Any = None) -> None:
+    def add(section: str, text: Any, source: str, evidence: Any = None,
+            *, deduplicate: bool = True) -> None:
         if not isinstance(text, str) or not text.strip():
             return
         item: dict[str, Any] = {"issue": text.strip(), "source": source}
         if evidence is not None:
             item["supporting_evidence"] = evidence
         key = item["issue"].casefold()
-        if key not in seen[section]:
+        if not deduplicate or key not in seen[section]:
             seen[section].add(key)
             sections[section].append(item)
 
@@ -248,6 +262,8 @@ def _extract_issue_sections(
         return find_error(data)
 
     def is_error(result: dict[str, Any]) -> bool:
+        if result.get("call_status") in {"ERROR", "SUCCESS"}:
+            return result["call_status"] == "ERROR"
         output = str(result.get("output") or "")
         if structured_error(result) is not None:
             return True
@@ -268,34 +284,59 @@ def _extract_issue_sections(
     def action_scope(result: dict[str, Any]) -> tuple[str | None, tuple[str, ...]]:
         args = result.get("args") or {}
         action = str(args.get("action") or "").strip().casefold() or None
-        scope_value = next((args[key] for key in ("file_paths", "paths", "files", "path", "file", "target")
-                            if args.get(key) is not None), None)
-        if isinstance(scope_value, (list, tuple, set)):
-            scope = tuple(sorted(str(item).strip().replace("\\", "/") for item in scope_value if str(item).strip()))
-        elif scope_value is None:
-            scope = ()
-        else:
-            scope = (str(scope_value).strip().replace("\\", "/"),)
-        return action, scope
+        return action, ()
 
     for index, result in enumerate(tool_results):
         output = str(result.get("output") or "")
         error_detail = structured_error(result)
         if not is_error(result):
             continue
-        recovery = next((later for later in tool_results[index + 1:]
-                         if later.get("tool") == result.get("tool")
-                         and action_scope(later) == action_scope(result)
-                         and later.get("output")
-                         and not is_error(later)
-                         and (any(word in str(later.get("output")).casefold() for word in success_signals)
-                              or structured_success(later))), None)
+        current_batch = result.get("_call_batch", index)
+        later_calls = [later for later_index, later in enumerate(tool_results[index + 1:], index + 1)
+                       if later.get("_call_batch", later_index) != current_batch]
+        same_action_success = next((later for later in later_calls
+                                    if later.get("tool") == result.get("tool")
+                                    and action_scope(later)[0] == action_scope(result)[0]
+                                    and (later.get("call_status") == "SUCCESS"
+                                         if later.get("call_status") in {"ERROR", "SUCCESS"}
+                                         else not is_error(later))
+                                    and later.get("output")
+                                    and (later.get("call_status") == "SUCCESS"
+                                         or any(word in str(later.get("output")).casefold()
+                                                for word in success_signals)
+                                         or structured_success(later))), None)
+        later_success = next((later for later in later_calls
+                              if (later.get("call_status") == "SUCCESS"
+                                  or (later.get("call_status") not in {"ERROR", "SUCCESS"}
+                                      and not is_error(later)
+                                      and (any(word in str(later.get("output") or "").casefold()
+                                               for word in success_signals)
+                                           or structured_success(later))))), None)
         issue = f"Tool '{result.get('tool', 'unknown_tool')}' error: {(error_detail or output)[:200].strip()}"
-        if recovery:
+        if same_action_success:
             add("resolved_issues", issue,
-                "tool_result", {"tool": recovery.get("tool"), "result": recovery.get("output")})
+                "tool_result", {"tool": same_action_success.get("tool"),
+                                "result": same_action_success.get("output")},
+                deduplicate=False)
+        elif later_success:
+            add("resolved_issues", issue, "tool_result", {
+                "tool": later_success.get("tool"),
+                "result": later_success.get("output", ""),
+                "resolution": "superseded_by_later_success",
+            }, deduplicate=False)
+        elif later_calls:
+            # The agent moved on to another execution attempt. Keep the failure
+            # in the audit trail without presenting it as a current blocker.
+            successor = later_calls[0]
+            evidence = {"tool": successor.get("tool"),
+                        "resolution": "agent_moved_on"}
+            if successor.get("output") is not None:
+                evidence["result"] = successor.get("output")
+            add("resolved_issues", issue, "tool_result", evidence,
+                deduplicate=False)
         else:
-            add("active_blockers", issue, "tool_result", {"tool": result.get("tool"), "result": output})
+            add("active_blockers", issue, "tool_result", {"tool": result.get("tool"), "result": output},
+                deduplicate=False)
     return sections
 
 
@@ -562,6 +603,10 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
                                 for text in [_user_message_text(m.get("content"))] if text), None)
     clean_context = _clean_task_context(task_context)
     issue_sections = _extract_issue_sections(contract, task_context, relevant_tool_results)
+    evaluator_tool_results = [
+        {key: value for key, value in result.items() if key != "_call_batch"}
+        for result in relevant_tool_results
+    ]
     verification_evidence = _extract_verification_evidence(task_context)
     verification_gaps = _extract_verification_gaps(contract, task_context)
     execution_evidence = _extract_execution_evidence(relevant_tool_results)
@@ -590,7 +635,7 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
             "acceptance_criteria": [c.get("description") for c in explicit_criteria if isinstance(c, dict)],
             "execution_evidence": execution_evidence,
             "structured_git_facts": git_facts,
-            "relevant_tool_results": relevant_tool_results,
+            "relevant_tool_results": evaluator_tool_results,
             "task_context": clean_context,
             **issue_sections,
             "verification_evidence": verification_evidence,

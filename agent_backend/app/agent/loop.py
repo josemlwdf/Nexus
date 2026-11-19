@@ -719,6 +719,32 @@ def _interaction_aware_window(
         if checkpoint <= 0 or any(idx >= checkpoint for idx in indices):
             eligible_groups.append((group, indices))
 
+    # The low-level partitioner keeps assistant tool batches separate. For
+    # window selection, bind those batches to the user turn they answer, through
+    # its final assistant text response. This prevents a size cutoff from
+    # retaining just one side of an ordinary user/reply pair.
+    turns: list[tuple[list[dict[str, Any]], list[int]]] = []
+    active_turn: list[dict[str, Any]] = []
+    active_indices: list[int] = []
+    for group, indices in eligible_groups:
+        is_user_group = any(message.get("role") == "user" for message in group)
+        if is_user_group and active_turn:
+            turns.append((active_turn, active_indices))
+            active_turn, active_indices = [], []
+        active_turn.extend(group)
+        active_indices.extend(indices)
+        if (
+            active_turn
+            and group[-1].get("role") == "assistant"
+            and not group[-1].get("tool_calls")
+            and not group[-1].get("function_call")
+        ):
+            turns.append((active_turn, active_indices))
+            active_turn, active_indices = [], []
+    if active_turn:
+        turns.append((active_turn, active_indices))
+    eligible_groups = turns
+
     selected_groups: list[list[dict[str, Any]]] = []
     selected_first_idx: int | None = None
     count = 0
@@ -813,6 +839,78 @@ def _tool_usage_notice(name: str, arguments: dict[str, Any]) -> str:
     from .tool_messages import format_tool_usage_system_message
 
     return format_tool_usage_system_message(name, arguments)
+
+
+def _successful_tool_evidence(messages: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any], str]]:
+    """Return successful tool calls paired with their actual result text."""
+    outcomes = {}
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") == "tool":
+            outcomes[str(item.get("tool_call_id") or "")] = str(item.get("content") or "")
+    evidence = []
+    for item in messages:
+        if not isinstance(item, dict) or item.get("system_type") != "tool_usage":
+            continue
+        for event in item.get("events", []):
+            if not isinstance(event, dict) or event.get("status") != "SUCCESS":
+                continue
+            args = event.get("arguments")
+            args = args if isinstance(args, dict) else {}
+            if event.get("name") == "invoke_tool":
+                name = str(args.get("tool_name") or "")
+                nested = args.get("arguments")
+                if isinstance(nested, str):
+                    try:
+                        nested = json.loads(nested)
+                    except (TypeError, ValueError):
+                        nested = {}
+                args = nested if isinstance(nested, dict) else {}
+            else:
+                name = str(event.get("name") or "")
+            result = outcomes.get(str(event.get("tool_call_id") or ""), "")
+            if name and result:
+                evidence.append((name, args, result))
+    return evidence
+
+
+def _verification_item_supported(item: str, evidence: list[tuple[str, dict[str, Any], str]]) -> bool:
+    """Conservatively tie a verification claim to a successful matching result."""
+    claim = item.casefold()
+    for name, args, result in evidence:
+        tool = name.casefold()
+        try:
+            parsed = json.loads(result)
+        except (TypeError, ValueError):
+            parsed = None
+        action = str(args.get("action", "")).casefold()
+        if "clean" in claim and ("worktree" in claim or "working tree" in claim):
+            if tool.endswith("git_manage") and action == "status":
+                rendered = json.dumps(parsed, ensure_ascii=False).casefold() if parsed is not None else result.casefold()
+                if isinstance(parsed, dict):
+                    explicit_clean = parsed.get("clean") is True or parsed.get("is_clean") is True
+                    no_changes = parsed.get("changes") == [] or parsed.get("modified") == []
+                else:
+                    explicit_clean = False
+                    no_changes = False
+                if explicit_clean or no_changes or any(
+                    marker in rendered
+                    for marker in ("working tree clean", "nothing to commit", "no changes")
+                ):
+                    return True
+            continue
+        if "commit" in claim and tool.endswith("git_manage") and action in {"commit", "create_commit"}:
+            return True
+        if any(word in claim for word in ("test", "pytest", "passed", "pass")):
+            if any(part in tool for part in ("run_tests", "test", "pytest")):
+                rendered = result.casefold()
+                if not _is_tool_result_failure({"content": result}) and any(word in rendered for word in ("passed", "pass", "success", "0 failed")):
+                    return True
+        # Explicit result text can support a factual verification statement.
+        if len(claim) >= 8 and claim in result.casefold():
+            return True
+    return False
 
 def _extract_tool_call_info(
     call: dict[str, Any],
@@ -1055,10 +1153,9 @@ def _prune_superseded_tool_attempts(
                 if str(call.get("id", "")) not in remove_ids
             ]
             if not kept_calls:
-                if message.get("content"):
-                    message = {k: v for k, v in message.items() if k != "tool_calls"}
-                else:
-                    continue
+                # Narration belongs to the tool attempt. Keeping it after all
+                # calls are removed would leave an orphaned assistant turn.
+                continue
             elif len(kept_calls) != len(message["tool_calls"]):
                 message = {**message, "tool_calls": kept_calls}
         if (
@@ -1119,10 +1216,8 @@ def _prune_duplicate_tool_calls(
                 if str(call.get("id", "")) not in remove_ids
             ]
             if not kept_calls:
-                if message.get("content"):
-                    message = {k: v for k, v in message.items() if k != "tool_calls"}
-                else:
-                    continue
+                # Drop the whole tool-call message, including any narration.
+                continue
             elif len(kept_calls) != len(message["tool_calls"]):
                 message = {**message, "tool_calls": kept_calls}
         if (
@@ -1231,6 +1326,7 @@ def run_agent_loop(
     allow_subagents: bool = False,
     mode_provider: Callable[[], str] | None = None,
     thinking_level_updater: Callable[[str | None], Any] | None = None,
+    stale_goal_warning_state_provider: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
     # Legacy direct callers that identify a root coordinator retain that role;
@@ -1240,7 +1336,22 @@ def run_agent_loop(
     from .context import normalize_context
     active_context = normalize_context(task_context)
     active_checkpoint = context_checkpoint
+    stale_goal_warning_cleared = False
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
+    initial_user_text = next((
+        _message_content_to_text(item.get("content"))
+        for item in reversed(messages)
+        if isinstance(item, dict) and item.get("role") == "user"
+    ), "")
+    initial_task_text = "\n".join(filter(None, [
+        active_context.get("goal", ""), initial_user_text,
+        " ".join(active_context.get("pending_work", [])),
+    ]))
+    run_agent_prompt = (select_instruction_modules(
+        agent_prompt, task_text=initial_task_text, mode=mode,
+        task_context=active_context,
+        has_spawned_subagents=(has_spawned_subagents if mode == "multiagent" else False),
+    ) if mode == "agent" else agent_prompt)
     # History persists across coordinator re-entry within the same job, so it
     # also serves as the durable record of failed nested calls.
     failed_nested_calls = _failed_nested_call_keys(messages)
@@ -1439,7 +1550,10 @@ def run_agent_loop(
                 raise RuntimeError("litellm_unavailable")
 
             if steering_message_consumer is not None:
-                messages.extend(steering_message_consumer(messages))
+                incoming_steering = steering_message_consumer(messages)
+                if incoming_steering:
+                    stale_goal_warning_cleared = False
+                messages.extend(incoming_steering)
                 if task_context_provider is not None:
                     task_context, context_checkpoint = task_context_provider()
                     from .context import normalize_context
@@ -1461,7 +1575,7 @@ def run_agent_loop(
                 checkpoint=active_checkpoint,
                 history=messages,
                 budget=context_budget_tokens,
-                thinking_level=("high" if first_main_request_pending else thinking_level),
+                thinking_level=thinking_level,
                 agent_prompt=agent_prompt,
                 recorder=(lambda payload: model_request_recorder({"request_type": "context_compaction", **payload})) if model_request_recorder else None,
             )
@@ -1482,23 +1596,12 @@ def run_agent_loop(
                     completion_kwargs: dict[str, Any] = {
                         "model": litellm_model,
                     }
-                    current_user_text = next((
-                        _message_content_to_text(item.get("content"))
-                        for item in reversed(messages)
-                        if isinstance(item, dict) and item.get("role") == "user"
-                    ), "")
                     task_text = "\n".join(filter(None, [
-                        active_context.get("goal", ""), current_user_text,
+                        active_context.get("goal", ""), initial_user_text,
                         " ".join(active_context.get("pending_work", [])),
                     ]))
                     if mode == "agent":
-                        request_agent_prompt = select_instruction_modules(
-                            agent_prompt,
-                            task_text=task_text,
-                            mode=mode,
-                            task_context=active_context,
-                            has_spawned_subagents=has_spawned_subagents,
-                        )
+                        request_agent_prompt = run_agent_prompt
                         request_tools = select_task_tools(litellm_tools, task_text=task_text)
                     else:
                         request_agent_prompt, request_tools = agent_prompt, litellm_tools
@@ -1527,6 +1630,14 @@ def run_agent_loop(
                                 + json.dumps(active_context, ensure_ascii=False),
                             },
                         )
+                    from .context import is_goal_likely_stale
+                    warning_cleared = (stale_goal_warning_state_provider()
+                                       if stale_goal_warning_state_provider is not None
+                                       else stale_goal_warning_cleared)
+                    if (not warning_cleared
+                            and is_goal_likely_stale(active_context, len(messages), active_checkpoint)):
+                        request_messages.insert(0, {"role": "system", "content":
+                            "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."})
                     context_limit = entry.get("context_window_tokens")
                     if context_limit is not None:
                         request_messages = _messages_within_context_limit(
@@ -1537,9 +1648,16 @@ def run_agent_loop(
                         )
                     validate_conversation_history(request_messages, task_context=active_context)
                     completion_kwargs["messages"] = request_messages
-                    if first_main_request_pending:
-                        completion_kwargs["reasoning_effort"] = "high"
-                    elif thinking_level == "none":
+                    if first_main_request_pending and thinking_level is None:
+                        complexity_text = task_text.casefold()
+                        complexity_signals = (
+                            "implement", "implementation", "debug", "troubleshoot", "refactor",
+                            "migrate", "multi-step", "step by step", "planning", "architecture",
+                            "security", "production", "high impact", "breaking change",
+                        )
+                        if len(complexity_text.split()) >= 8 and any(signal in complexity_text for signal in complexity_signals):
+                            completion_kwargs["reasoning_effort"] = "high"
+                    if thinking_level == "none":
                         completion_kwargs["think"] = False
                     elif thinking_level in {"low", "medium", "high"}:
                         completion_kwargs["reasoning_effort"] = thinking_level
@@ -1790,8 +1908,24 @@ def run_agent_loop(
                             }
                         if raw_name == TASK_CONTEXT_TOOL_NAME:
                             patch = validate_task_context_arguments(args)["content"]
+                            verification_note = None
+                            if "verification" in patch and patch["verification"] is not None:
+                                requested = patch["verification"]
+                                requested = requested if isinstance(requested, list) else [requested]
+                                available = _successful_tool_evidence(messages)
+                                kept = [str(item) for item in requested if _verification_item_supported(str(item), available)]
+                                omitted = [str(item) for item in requested if str(item) not in kept]
+                                patch["verification"] = kept
+                                if omitted:
+                                    verification_note = (
+                                        "Unsupported verification entries were omitted because no successful matching "
+                                        "tool result supports them: " + "; ".join(omitted)
+                                    )
                             from .tools.task_context import apply_task_context_patch
+                            old_goal = active_context.get("goal")
                             active_context = apply_task_context_patch(active_context, patch)
+                            if active_context.get("goal") != old_goal:
+                                stale_goal_warning_cleared = True
                             if active_context.get("subagents"):
                                 has_spawned_subagents = True
                             if context_updater is not None:
@@ -1799,11 +1933,13 @@ def run_agent_loop(
                             if is_unwrapped_invoke_tool:
                                 function["arguments"] = json.dumps({
                                     "tool_name": TASK_CONTEXT_TOOL_NAME,
-                                    "arguments": {"content": "[task context updated]"},
+                                    "arguments": {"updated_fields": list(patch)},
                                 })
                             else:
-                                function["arguments"] = json.dumps({"content": "[task context updated]"})
+                                function["arguments"] = json.dumps({"updated_fields": list(patch)})
                             result = {"status": "updated", "fields": list(patch)}
+                            if verification_note:
+                                result["verification_note"] = verification_note
                             messages.append(
                                 {
                                     "role": "tool",
@@ -2183,7 +2319,10 @@ def run_agent_loop(
                     )
                     if auto_patch:
                         from .tools.task_context import apply_task_context_patch
+                        old_goal = active_context.get("goal")
                         active_context = apply_task_context_patch(active_context, auto_patch)
+                        if active_context.get("goal") != old_goal:
+                            stale_goal_warning_cleared = True
                         if context_updater is not None:
                             context_updater(active_context, active_checkpoint)
                 if wait_for_result_pending and wait_for_result_pending():

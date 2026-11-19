@@ -12,6 +12,7 @@ TASK_CONTEXT_TOOL_DESCRIPTION = (
     "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
     "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
     "Arbitrary custom keys and flexible JSON objects are also supported. "
+    "Verification entries must be supported by successful tool results in conversation history; unsupported entries are omitted with an explanation. "
     "Set a field to null to clear it; lists replace that field. Do not copy raw tool output or repeat the transcript."
 )
 MAX_CONTEXT_PATCH_CHARS = 12_000
@@ -182,7 +183,7 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
 
 
 def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
-    """Validate a partial structured context patch with maximal leniency."""
+    """Validate a partial structured context patch while preserving flat arguments."""
     if arguments is None:
         return {"content": {}}
 
@@ -202,16 +203,9 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
     if "content" in arguments:
         content = arguments["content"]
         if isinstance(content, str):
-            try:
-                parsed_content = json.loads(content)
-                if isinstance(parsed_content, dict):
-                    content = parsed_content
-                else:
-                    content = {"kwargs": parsed_content}
-            except (TypeError, ValueError):
-                content = {"kwargs": content}
+            raise ValueError("content must be a JSON object")
         elif not isinstance(content, (dict, TaskContextContent)):
-            content = {"kwargs": content}
+            raise ValueError("content must be a JSON object")
 
         if isinstance(content, dict):
             sibling_keys = {k: v for k, v in arguments.items() if k != "content"}
@@ -224,6 +218,10 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
         if isinstance(content, TaskContextContent):
             model = content
         else:
+            # This field is used only in redacted model history. Treat it as
+            # metadata so replaying a summary cannot patch canonical context.
+            if isinstance(content, dict):
+                content = {key: value for key, value in content.items() if key != "updated_fields"}
             model = TaskContextContent.model_validate(content)
         return {"content": model.model_dump(exclude_unset=True)}
     except Exception:

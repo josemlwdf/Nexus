@@ -11,6 +11,9 @@ from agent_backend.app.agent.loop import (
     ConversationIntegrityError,
     _interaction_aware_window,
     _partition_interaction_groups,
+    _prune_duplicate_tool_calls,
+    _prune_superseded_tool_attempts,
+    _messages_within_context_limit,
     run_agent_loop,
     validate_conversation_history,
 )
@@ -257,6 +260,98 @@ class TestInteractionAwareWindow:
         assert "p2" in result_ids
         assert "p3" in result_ids
         assert "single" in result_ids
+
+    def test_window_keeps_user_and_assistant_reply_together(self) -> None:
+        messages = [
+            {"role": "user", "content": "Keep this objective"},
+            {"role": "assistant", "content": "Here is the answer"},
+            {"role": "user", "content": "A later question"},
+            {"role": "assistant", "content": "Later answer"},
+        ]
+        window = _interaction_aware_window(messages, target_recent=1)
+        assert window == messages[-2:]
+
+    def test_context_limit_removes_complete_user_reply_groups(self, monkeypatch) -> None:
+        messages = [
+            {"role": "user", "content": "Old objective"},
+            {"role": "assistant", "content": "Old reply"},
+            {"role": "user", "content": "Current objective"},
+            {"role": "assistant", "content": "Current reply"},
+        ]
+        monkeypatch.setattr(loop, "token_counter", lambda **kwargs: len(kwargs["messages"]))
+        trimmed = _messages_within_context_limit(
+            model="test", messages=messages, limit=2
+        )
+        assert trimmed == messages[-2:]
+
+
+class TestToolAttemptPruning:
+    def test_superseded_narrated_call_drops_message_and_result(self) -> None:
+        messages = [
+            {"role": "user", "content": "Retry this"},
+            {"role": "assistant", "content": "Trying the first approach", "tool_calls": [_tool_call("old", "search", {"q": "x"})]},
+            {"role": "tool", "tool_call_id": "old", "content": "error: failed"},
+            {"role": "assistant", "content": "Trying the corrected approach", "tool_calls": [_tool_call("new", "search", {"q": "x"})]},
+            {"role": "tool", "tool_call_id": "new", "content": "ok"},
+        ]
+        pruned = _prune_superseded_tool_attempts(messages)
+        assert all(m.get("tool_call_id") != "old" for m in pruned)
+        assert all("first approach" not in str(m.get("content")) for m in pruned)
+        assert any(m.get("tool_call_id") == "new" for m in pruned)
+
+    def test_duplicate_narrated_call_drops_message_and_result(self) -> None:
+        messages = [
+            {"role": "user", "content": "Do this"},
+            {"role": "assistant", "content": "Earlier narration", "tool_calls": [_tool_call("old", "search", {"q": "x"})]},
+            {"role": "tool", "tool_call_id": "old", "content": "old result"},
+            {"role": "assistant", "content": "Current narration", "tool_calls": [_tool_call("new", "search", {"q": "x"})]},
+            {"role": "tool", "tool_call_id": "new", "content": "new result"},
+        ]
+        pruned = _prune_duplicate_tool_calls(messages)
+        assert all(m.get("tool_call_id") != "old" for m in pruned)
+        assert all("Earlier narration" not in str(m.get("content")) for m in pruned)
+        assert any(m.get("tool_call_id") == "new" for m in pruned)
+
+    def test_mixed_tool_message_keeps_remaining_call_paired(self) -> None:
+        messages = [
+            {"role": "user", "content": "Search twice"},
+            {"role": "assistant", "content": "Narration", "tool_calls": [
+                _tool_call("old", "search", {"q": "x"}),
+                _tool_call("keep", "lookup", {"id": 2}),
+            ]},
+            {"role": "tool", "tool_call_id": "old", "content": "error: failed"},
+            {"role": "tool", "tool_call_id": "keep", "content": "kept result"},
+            {"role": "assistant", "tool_calls": [_tool_call("new", "search", {"q": "x"})]},
+            {"role": "tool", "tool_call_id": "new", "content": "ok"},
+        ]
+        pruned = _prune_superseded_tool_attempts(messages)
+        retained = next(m for m in pruned if m.get("role") == "assistant" and m.get("tool_calls"))
+        assert [call["id"] for call in retained["tool_calls"]] == ["keep"]
+        assert any(m.get("tool_call_id") == "keep" for m in pruned)
+        assert all(m.get("tool_call_id") != "old" for m in pruned)
+
+    def test_pruned_request_snapshot_keeps_objective_without_dangling_history(self) -> None:
+        messages = [
+            {"role": "user", "content": "Find the current value"},
+            {"role": "assistant", "content": "First attempt", "tool_calls": [_tool_call("old", "search", {"q": "value"})]},
+            {"role": "tool", "tool_call_id": "old", "content": "error: failed"},
+            {"role": "assistant", "content": "Retrying", "tool_calls": [_tool_call("new", "search", {"q": "value"})]},
+            {"role": "tool", "tool_call_id": "new", "content": "found"},
+            {"role": "assistant", "content": "The value is 42."},
+        ]
+        snapshot = _prune_duplicate_tool_calls(
+            _prune_superseded_tool_attempts(
+                _interaction_aware_window(messages, target_recent=8)
+            )
+        )
+        validate_conversation_history(snapshot)
+        assert any(m.get("role") == "user" and m.get("content") == "Find the current value" for m in snapshot)
+        assert all("First attempt" not in str(m.get("content")) for m in snapshot)
+        call_ids = {
+            call["id"] for m in snapshot for call in (m.get("tool_calls") or [])
+        }
+        result_ids = {m["tool_call_id"] for m in snapshot if m.get("role") == "tool"}
+        assert result_ids == call_ids == {"new"}
 
 
 class TestEndToEndIntegrity:

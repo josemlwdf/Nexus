@@ -862,3 +862,37 @@ def test_execution_registry_autobinds_orphaned_worker_in_active_session(tmp_path
     assert view["child_job_id"] == orphaned_child_id
     assert view["objective"] == "orphaned child task"
     assert view["status"] == "running"
+
+
+def test_accepted_actionable_turn_seeds_contract_and_archives_passed_criteria(tmp_path):
+    db_path = str(tmp_path / "turn-criteria.db")
+    init_db(db_path)
+    job = create_job(db_path, "initial task")
+    contract = job["goal_contract"]
+    contract["criteria"] = [
+        {"id": "done", "description": "Earlier request", "status": "passed", "evidence": "verified"},
+        {"id": "open", "description": "Still needed", "status": "pending", "evidence": None},
+    ]
+    from agent_backend.app.database import update_goal_contract
+    update_goal_contract(db_path, job["id"], contract)
+    update_job(db_path, job["id"], status="completed")
+
+    submitted = submit_human_response(db_path, job["id"], "also add a regression test")
+    assert [item["id"] for item in submitted["goal_contract"]["criteria"]] == ["open", submitted["goal_contract"]["criteria"][1]["id"]]
+    assert submitted["goal_contract"]["criteria"][1]["status"] == "pending"
+    assert submitted["active_task"]["turn_history"][0]["criteria"][0]["id"] == "done"
+
+
+def test_clarification_turn_resets_warning_state_without_seeding_criterion(tmp_path):
+    db_path = str(tmp_path / "clarification-turn.db")
+    init_db(db_path)
+    job = create_job(db_path, "initial task")
+    update_job(db_path, job["id"], status="completed")
+
+    submitted = submit_human_response(db_path, job["id"], "What does that mean?")
+    assert submitted["goal_contract"]["criteria"] == job["goal_contract"]["criteria"]
+    assert submitted["active_task"]["turn_state"]["stale_goal_warning_cleared"] is False
+
+    changed_context = {**submitted["task_context"], "goal": "A differently worded objective"}
+    update_task_context(db_path, job["id"], changed_context, 0)
+    assert get_job(db_path, job["id"])["active_task"]["turn_state"]["stale_goal_warning_cleared"] is True

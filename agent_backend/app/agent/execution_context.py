@@ -60,10 +60,7 @@ def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
         "implement", "multiple", "verify", "test", "refactor", "build", "create",
     ))
     has_subagents = bool(has_spawned_subagents or context.get("subagents"))
-    if mode == "multiagent":
-        delegation_needed = True
-    else:
-        delegation_needed = False
+    delegation_needed = mode == "multiagent" or has_subagents
     selected = []
     for name, content in sections:
         keep = name is None or name in _CORE_INSTRUCTION_SECTIONS

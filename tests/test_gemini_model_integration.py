@@ -71,7 +71,10 @@ def _openai_chat(
     Retries on 503 (temporary model overload) up to *retries* times.
     Forces HTTP/1.1 to avoid H2 connection stalls observed on this endpoint.
     """
-    url = base_url.rstrip("/") + "/openai/chat/completions"
+    endpoint_base = base_url.rstrip("/")
+    if not endpoint_base.endswith("/openai"):
+        endpoint_base += "/openai"
+    url = endpoint_base + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -92,6 +95,11 @@ def _openai_chat(
                 pytest.skip(
                     f"Gemini model '{model}' returned 503 after {retries} attempts "
                     "(high demand — try again later)"
+                )
+            if resp.status_code == 429:
+                pytest.skip(
+                    f"Gemini model '{model}' quota/rate limit reached: "
+                    f"{resp.text[:500]}"
                 )
             resp.raise_for_status()
             return resp.json()
@@ -159,6 +167,10 @@ def test_gemini_via_nexus_agent_loop() -> None:
         tool_executor=None,
     )
 
+    error = str(result.get("error") or "")
+    if any(marker in error.casefold() for marker in ("429", "quota exceeded", "rate limit")):
+        pytest.skip(f"Gemini quota/rate limit reached: {error[:500]}")
+
     assert result.get("status") == "completed", (
         f"Agent loop did not complete.\n"
         f"status={result.get('status')!r}  error={result.get('error')!r}\n"
@@ -224,11 +236,15 @@ def test_gemini_via_nexus_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                     break
                 time.sleep(0.3)
 
-            assert job.get("status") == "completed", (
-                f"Job did not complete in time.\n"
-                f"status={job.get('status')!r}  error={job.get('error')!r}\n"
-                f"output={job.get('output')!r}"
-            )
+            if job.get("status") != "completed":
+                error = str(job.get("error") or "")
+                if any(marker in error.casefold() for marker in ("429", "quota exceeded", "rate limit")):
+                    pytest.skip(f"Gemini quota/rate limit reached: {error[:500]}")
+                pytest.fail(
+                    f"Job did not complete in time.\n"
+                    f"status={job.get('status')!r}  error={error!r}\n"
+                    f"output={job.get('output')!r}"
+                )
             assert "NEXUS_BACKEND_GEMINI_OK" in str(job.get("output", "")), (
                 f"Expected marker in job output: {job.get('output')!r}"
             )

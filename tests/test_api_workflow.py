@@ -431,7 +431,7 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
         return {"choices": [{"message": {"content": "The decision is SQLite."}}]}
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
     created = client.post("/jobs", json={"prompt": "Choose task-note storage"})
     job_id = created.get_json()["job_id"]
 
@@ -473,7 +473,7 @@ def test_respond_to_running_job_queues_and_processes_steering(
         return {"choices": [{"message": {"content": f"answer-{len(observed_messages)}"}}]}
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
     create_response = client.post("/jobs", json={"prompt": "first turn"})
     assert create_response.status_code == 202
     job_id = create_response.get_json()["job_id"]
@@ -486,21 +486,37 @@ def test_respond_to_running_job_queues_and_processes_steering(
         assert steering_response.status_code == 200
         assert steering_response.get_json()["status"] == "running"
         assert steering_response.get_json()["steering_queued"] is True
-        assert steering_response.get_json()["active_task"]["objective"] == "steer this turn"
+        assert steering_response.get_json()["active_task"]["objective"] == "first turn"
+        # Simulate an in-flight context save restoring fields from the previous turn.
+        from agent_backend.app.database import get_job, update_task_context
+        stale = get_job(app.extensions["agent_backend"]["db_path"], job_id)["task_context"]
+        stale["goal"] = "stale goal"
+        stale["acceptance_criteria"] = ["stale criterion"]
+        update_task_context(app.extensions["agent_backend"]["db_path"], job_id, stale, 9)
     finally:
         release_completion.set()
 
     final_job = wait_for_status(client, job_id, {"completed", "failed"})
 
     assert final_job["status"] == "completed"
-    assert final_job["goal"]["objective"] == "steer this turn"
+    assert final_job["goal"]["objective"] == "first turn"
     assert len(observed_messages) == 2
     assert observed_messages[1][-1] == {
         "role": "user",
         "content": "steer this turn",
     }
-    assert any("steer this turn" in message.get("content", "")
-               for message in observed_messages[1] if message.get("role") == "system")
+    import re
+    task_context_messages = [
+        message["content"] for message in observed_messages[1]
+        if message.get("role") == "system"
+        and message.get("content", "").startswith("Structured task context")
+    ]
+    assert task_context_messages
+    serialized_context = re.search(r"\{.*\}$", task_context_messages[0], re.DOTALL)
+    assert serialized_context
+    model_context = json.loads(serialized_context.group(0))
+    assert model_context["goal"] == "steer this turn"
+    assert model_context["acceptance_criteria"] == ["steer this turn"]
     assert [message["content"] for message in final_job["history"] if message["role"] == "user"] == [
         "first turn",
         "steer this turn",
@@ -556,6 +572,48 @@ def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch)
     assert active["task_context"]["goal"] == "second objective"
     assert active["task_context"]["decisions"] == []
     assert active["task_context"]["files_changed"] == []
+
+
+@pytest.mark.parametrize(("prompt", "criteria"), [
+    ("Can you clarify the last detail?", ["Can you clarify the last detail?"]),
+    ("Please implement this follow-up", ["Please implement this follow-up"]),
+    ("- Add the endpoint\n- Preserve session facts", ["Add the endpoint", "Preserve session facts"]),
+    ("1. Handle plain text\n2) Clear old criteria", ["Handle plain text", "Clear old criteria"]),
+])
+def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
+    app_client, monkeypatch, prompt, criteria
+) -> None:
+    app, client = app_client
+    monkeypatch.setattr(app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_args: None)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
+    created = client.post("/jobs", json={"prompt": "initial objective"})
+    job_id = created.get_json()["job_id"]
+    from agent_backend.app.database import update_job
+    update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
+
+    before = client.get(f"/jobs/{job_id}").get_json()
+    context = dict(before["active_task"]["task_context"])
+    context.update({"goal": "old goal", "acceptance_criteria": ["old criterion"],
+                    "decisions": ["keep decision"], "project_facts": ["keep fact"]})
+    assert client.patch(f"/jobs/{job_id}/context/task", json={"context": context}).status_code == 200
+    session_response = client.patch(
+        f"/jobs/{job_id}/context/session", json={"context": {"project_facts": ["session fact"]}}
+    )
+    assert session_response.status_code == 200
+
+    response = client.post(f"/jobs/{job_id}/respond", json={"response": prompt})
+    assert response.status_code == 200
+    refreshed = response.get_json()["active_task"]["task_context"]
+    assert refreshed["goal"] == prompt
+    assert refreshed["acceptance_criteria"] == criteria
+    assert refreshed["decisions"] == ["keep decision"]
+    from agent_backend.app.database import get_job
+    stored = get_job(app.extensions["agent_backend"]["db_path"], job_id)
+    assert stored["task_context"]["project_facts"] == ["keep fact"]
+    assert refreshed.get("project_facts", []) == []
+    assert client.get(f"/jobs/{job_id}").get_json()["session_context"] == {
+        "project_facts": ["session fact"]
+    }
 
 
 def test_response_ingress_classification_failure_keeps_response_and_episode(app_client, monkeypatch) -> None:

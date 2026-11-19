@@ -992,16 +992,32 @@ def test_mode_change_rebuilds_prompt_and_tools_at_next_worker_boundary(tmp_path,
 
 
 def test_consume_steering_preserves_task_context_for_followup(tmp_path, monkeypatch) -> None:
+    from agent_backend.app.database import update_task_context, update_session_context
+
     db_path, manager = _make_manager(tmp_path)
     job = create_job(db_path, prompt="initial goal")
     monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
+    stored = get_job(db_path, job["id"])
+    stale = dict(stored["task_context"])
+    stale.update({"goal": "initial goal", "acceptance_criteria": ["old criterion"],
+                  "decisions": ["keep this"], "project_facts": ["existing fact"]})
+    update_task_context(db_path, job["id"], stale, 1)
 
-    def fake_run_agent_loop(*, history, steering_message_consumer, **_kwargs):
+    def fake_run_agent_loop(*, history, steering_message_consumer, task_context_provider, **_kwargs):
         submit_human_response(db_path, job["id"], "commit the new changes")
+        # Model an in-flight context write that restores the previous turn's fields.
+        update_task_context(db_path, job["id"], stale, 2)
+        update_session_context(db_path, job["id"], {"project_facts": ["session fact"]})
         consumed = steering_message_consumer(history)
         assert len(consumed) == 1
         stored = get_job(db_path, job["id"])
-        assert stored["task_context"]["goal"] == "initial goal"
+        assert stored["task_context"]["goal"] == "commit the new changes"
+        assert stored["task_context"]["acceptance_criteria"] == ["commit the new changes"]
+        assert stored["task_context"]["decisions"] == ["keep this"]
+        assert stored["session_context"]["project_facts"] == ["session fact"]
+        model_context, _checkpoint = task_context_provider()
+        assert model_context["goal"] == "commit the new changes"
+        assert model_context["acceptance_criteria"] == ["commit the new changes"]
         return {"status": "completed", "history": history + consumed, "output": "done"}
 
     monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)

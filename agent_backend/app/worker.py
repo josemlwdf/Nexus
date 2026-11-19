@@ -36,6 +36,8 @@ from .database import (
     set_parent_coordination_status,
     update_goal_contract,
     update_goal_contract_for_task,
+    record_active_task_result,
+    stale_goal_warning_cleared,
 )
 from .llm import update_configured_model
 from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
@@ -686,6 +688,13 @@ class JobWorkerManager:
             refreshed_job = get_job(self.db_path, job_id)
             if refreshed_job is not None:
                 job = refreshed_job
+                # A steering message may arrive after the prior loop has
+                # returned but before finalize_job_or_continue restarts it.
+                # Reload durable context at this boundary so the next model
+                # request cannot inherit the previous turn's local snapshot.
+                task_context = normalize_context(job.get("task_context") or {})
+                context_checkpoint = job.get("context_checkpoint", context_checkpoint)
+                active_task_id = (job.get("active_task") or {}).get("id")
             mode = job.get("mode", "agent")
             with self._model_lock:
                 model = self.llm_model
@@ -731,6 +740,8 @@ class JobWorkerManager:
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
                 steering_message_consumer=consume_and_classify,
+                stale_goal_warning_state_provider=lambda: stale_goal_warning_cleared(
+                    self.db_path, job_id),
                 model_request_recorder=lambda request: record_model_request(
                     self.db_path, job_id, request["model"],
                     {key: value for key, value in request.items() if key != "request_type"},
@@ -815,6 +826,8 @@ class JobWorkerManager:
             if status == "completed" and contract and mode == "agent":
                 from .agent.goals import evaluate_goal, configured_evaluation_entry
                 try:
+                    record_active_task_result(self.db_path, job_id, evaluation_task_id,
+                                               result.get("output"))
                     evaluation_entry = configured_evaluation_entry(providers, result.get("selected_model"))
                     evaluation_api_key = evaluation_entry.get("api_key")
                     if not evaluation_api_key and evaluation_entry.get("api_key_env"):

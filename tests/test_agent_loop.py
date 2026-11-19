@@ -1242,7 +1242,7 @@ def test_failed_invoke_tool_retry_guard_recovers_from_job_history(monkeypatch) -
     assert any("duplicate_failed_call" in item.get("content", "") for item in second["history"] if item.get("role") == "tool")
 
 
-def test_main_agent_uses_high_effort_once_per_loop(monkeypatch) -> None:
+def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
     sent = []
 
     def fake_completion(**kwargs):
@@ -1262,8 +1262,21 @@ def test_main_agent_uses_high_effort_once_per_loop(monkeypatch) -> None:
     )
 
     assert len(sent) == 2
-    assert sent[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in sent[0]
     assert "reasoning_effort" not in sent[1]
+
+
+def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
+    sent = []
+    monkeypatch.setattr(
+        loop, "completion",
+        lambda **kwargs: (sent.append(kwargs) or {"choices": [{"message": {"content": "Please specify a location."}}]}),
+    )
+    loop.run_agent_loop(
+        prompt="weather", history=[{"role": "user", "content": "weather"}],
+        is_parent_agent=True,
+    )
+    assert "reasoning_effort" not in sent[0]
 
 
 @pytest.mark.parametrize("mode", ["agent", "plan"])
@@ -1291,7 +1304,7 @@ def test_root_thinking_level_tool_updates_subsequent_requests(mode, monkeypatch)
     )
 
     assert result["status"] == "completed"
-    assert sent[0]["reasoning_effort"] == "high"
+    assert sent[0]["reasoning_effort"] == "medium"
     assert sent[1]["reasoning_effort"] == "low"
     assert persisted == ["low"]
     assert any(item["function"]["name"] == "set_thinking_level" for item in sent[0]["tools"])
@@ -1419,7 +1432,7 @@ def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> 
         model_request_recorder=recorded.append,
     )
 
-    assert sent[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in sent[0]
     assert [request["request_type"] for request in recorded] == [
         "context_compaction", "main_agent"
     ]
@@ -1457,8 +1470,72 @@ def test_first_main_agent_effort_is_not_reused_for_provider_fallback(monkeypatch
         is_parent_agent=True,
     )
 
-    assert sent[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in sent[0]
     assert "reasoning_effort" not in sent[1]
+
+
+def test_initial_effort_escalates_for_complex_work_and_verification_requires_matching_evidence() -> None:
+    from agent_backend.app.agent.loop import _verification_item_supported
+    assert _verification_item_supported("Commit created", [("git_manage", {"action": "commit"}, '{"commit":"abc123"}')])
+    commit_only = [("git_manage", {"action": "commit"}, '{"commit":"abc123"}')]
+    assert not _verification_item_supported("Working tree is clean", commit_only)
+    clean_status = [("git_manage", {"action": "status"}, '{"status":"clean","changes":[]}')]
+    assert _verification_item_supported("Working tree is clean", clean_status)
+    assert not _verification_item_supported(
+        "Working tree is clean",
+        [("git_manage", {"action": "status"}, '{"message":"working tree is not clean"}')],
+    )
+
+
+def test_complex_initial_request_escalates_effort(monkeypatch) -> None:
+    sent = []
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: (sent.append(kwargs) or {"choices": [{"message": {"content": "done"}}]}))
+    loop.run_agent_loop(
+        prompt="Implement a multi-step migration, update the API, and debug compatibility issues across the project.",
+        history=[{"role": "user", "content": "Implement a multi-step migration, update the API, and debug compatibility issues across the project."}],
+        is_parent_agent=True,
+    )
+    assert sent[0]["reasoning_effort"] == "high"
+
+
+def test_context_patch_keeps_supported_verification_and_omits_unsupported(monkeypatch) -> None:
+    updates = []
+    first = {"role": "assistant", "tool_calls": [{"id": "commit-call", "type": "function", "function": {"name": "invoke_tool", "arguments": '{"tool_name":"git_manage","arguments":{"action":"commit"}}'}}]}
+    history = [
+        {"role": "user", "content": "Update context"}, first,
+        {"role": "tool", "tool_call_id": "commit-call", "content": '{"commit":"abc123"}'},
+        {"role": "system", "system_type": "tool_usage", "events": [{"tool_call_id": "commit-call", "name": "invoke_tool", "arguments": {"tool_name": "git_manage", "arguments": {"action": "commit"}}, "status": "SUCCESS"}]},
+    ]
+    requests = []
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"tool_calls": [{"id": "ctx", "type": "function", "function": {"name": "update_task_context", "arguments": '{"content":{"verification":["Commit created","Working tree is clean"]}}'}}]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = loop.run_agent_loop(prompt="Update context", history=history, context_updater=lambda ctx, _: updates.append(ctx.copy()))
+    assert result["status"] == "completed"
+    assert updates[-1]["verification"] == ["Commit created"]
+    context_result = next(message for message in result["history"] if message.get("role") == "tool" and message.get("tool_call_id") == "ctx")
+    assert "Working tree is clean" in context_result["content"]
+
+
+def test_context_patch_accepts_clean_status_evidence(monkeypatch) -> None:
+    updates = []
+    history = [
+        {"role": "user", "content": "Update context"},
+        {"role": "assistant", "tool_calls": [{"id": "status-call", "type": "function", "function": {"name": "invoke_tool", "arguments": '{"tool_name":"git_manage","arguments":{"action":"status"}}'}}]},
+        {"role": "tool", "tool_call_id": "status-call", "content": '{"status":"clean","changes":[]}'},
+        {"role": "system", "system_type": "tool_usage", "events": [{"tool_call_id": "status-call", "name": "invoke_tool", "arguments": {"tool_name": "git_manage", "arguments": {"action": "status"}}, "status": "SUCCESS"}]},
+    ]
+    calls = iter([
+        {"choices": [{"message": {"tool_calls": [{"id": "ctx", "type": "function", "function": {"name": "update_task_context", "arguments": '{"content":{"verification":["Working tree is clean"]}}'}}]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: next(calls))
+    result = loop.run_agent_loop(prompt="Update context", history=history, context_updater=lambda ctx, _: updates.append(ctx.copy()))
+    assert result["status"] == "completed"
+    assert updates[-1]["verification"] == ["Working tree is clean"]
 
 
 def test_run_agent_loop_records_exact_non_credential_provider_request(monkeypatch) -> None:
@@ -1554,12 +1631,44 @@ def test_task_context_patch_updates_canonical_context(monkeypatch) -> None:
     result = run_agent_loop(prompt="Choose", history=[{"role":"user","content":"Choose"}], context_updater=lambda ctx, checkpoint: updates.append(ctx.copy()))
     assert result["status"] == "completed"
     assert updates[-1]["decisions"] == ["Use SQLite"]
-    assert updates[-1]["verification"] == ["pytest passed"]
+    assert updates[-1]["verification"] == []
+    context_result = next(message for message in result["history"] if message.get("role") == "tool")
+    assert "omitted" in context_result["content"]
     assert "Structured task context" in requests[1]["messages"][0]["content"]
     assert "scratchpad" not in str(requests[1]["messages"])
 
 
-def test_non_object_context_patch_is_persisted_and_injected(monkeypatch) -> None:
+def test_selected_instruction_prompt_stays_fixed_after_context_patch(monkeypatch) -> None:
+    requests = []
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "ctx", "type": "function", "function": {
+                    "name": "update_task_context",
+                    "arguments": '{"content":{"pending_work":["Implement and verify several changes"]}}',
+                }}]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    agent_prompt = (
+        "ROLE\nAgent\nCORE RULES\nKeep the prompt fixed.\n"
+        "TASK CONTEXT MANAGEMENT\nUpdate context.\nCORE LOOP\nExecute safely."
+    )
+    result = run_agent_loop(
+        prompt="Read one file", history=[{"role": "user", "content": "Read one file"}],
+        agent_prompt=agent_prompt,
+    )
+    assert result["status"] == "completed"
+    prompt_messages = [
+        next(message["content"] for message in request["messages"]
+             if message.get("role") == "system" and "CORE RULES" in message.get("content", ""))
+        for request in requests
+    ]
+    assert len(prompt_messages) == 2
+    assert prompt_messages[0] == prompt_messages[1]
+
+
+def test_non_object_context_patch_is_rejected_without_mutating_context(monkeypatch) -> None:
     requests, updates = [], []
     def fake_completion(**kwargs):
         requests.append(kwargs)
@@ -1569,8 +1678,9 @@ def test_non_object_context_patch_is_persisted_and_injected(monkeypatch) -> None
     monkeypatch.setattr(loop, "completion", fake_completion)
     result = run_agent_loop(prompt="Choose", history=[{"role": "user", "content": "Choose"}], context_updater=lambda ctx, checkpoint: updates.append(ctx.copy()))
     assert result["status"] == "completed"
-    assert updates[-1]["kwargs"] == "milestone note"
-    assert '"kwargs": "milestone note"' in requests[1]["messages"][0]["content"]
+    assert all("kwargs" not in update for update in updates)
+    tool_result = next(message for message in result["history"] if message.get("role") == "tool")
+    assert "content must be a JSON object" in tool_result["content"]
 
 
 def test_successful_tool_outcome_is_not_verification(monkeypatch) -> None:
@@ -1591,8 +1701,11 @@ def test_task_context_patch_schema_validation() -> None:
     assert validate_task_context_arguments({"content": {"decisions": ["x"]}})["content"] == {"decisions": ["x"]}
     # Omitting the outer {"content": ...} envelope
     assert validate_task_context_arguments({"plan": ["step 1"]})["content"] == {"plan": ["step 1"]}
-    # Non-dict content falls back to kwargs gracefully instead of raising ValueError
-    assert validate_task_context_arguments({"content": "replace all"})["content"] == {"kwargs": "replace all"}
+    # Non-object content is rejected, and redaction metadata is ignored on replay.
+    import pytest
+    with pytest.raises(ValueError, match="content must be a JSON object"):
+        validate_task_context_arguments({"content": "replace all"})
+    assert validate_task_context_arguments({"updated_fields": ["goal"]})["content"] == {}
     context = {"goal": "ship dashboard", "project_facts": ["Flask"], "decisions": ["old"], "pending_work": ["finish"]}
     updated = apply_task_context_patch(context, {"decisions": None, "pending_work": ["verify"]})
     assert updated["decisions"] == []
