@@ -125,6 +125,11 @@ def test_apply_task_context_patch_kwargs_merging_and_clearing():
     assert c4["kwargs"] == "unstructured text"
 
 
+def test_apply_task_context_patch_ignores_workspace():
+    updated = apply_task_context_patch({"goal": "initial", "workspace": "/old"}, {"workspace": "/new"})
+    assert "workspace" not in updated
+
+
 def test_agent_loop_update_task_context_string_content_end_to_end(monkeypatch):
     observed_contexts = []
 

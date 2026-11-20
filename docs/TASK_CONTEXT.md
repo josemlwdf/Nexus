@@ -1,7 +1,7 @@
 # Structured task context
 
 Each job stores one canonical structured context. It contains the current goal,
-plan, acceptance criteria, constraints, decisions, workspace, relevant project facts,
+plan, acceptance criteria, constraints, decisions, relevant project facts,
 changed files, interfaces, completed work, verification, pending work, blockers,
 and concise subagent references/results. In addition to these canonical fields,
 arbitrary custom keys and flexible JSON objects are supported.

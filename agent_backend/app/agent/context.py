@@ -6,19 +6,19 @@ from typing import Any
 
 from .loop import _resolve_litellm_model, token_counter
 
-FIELDS = ("goal", "plan", "acceptance_criteria", "constraints", "decisions", "workspace",
+FIELDS = ("goal", "plan", "acceptance_criteria", "constraints", "decisions",
           "project_facts", "files_changed", "interfaces", "completed_work",
           "verification", "pending_work", "blockers", "subagents")
 
 
 def empty_context() -> dict[str, Any]:
-    return {key: ("" if key in {"goal", "workspace"} else []) for key in FIELDS}
+    return {key: ("" if key == "goal" else []) for key in FIELDS}
 
 
 def _valid_context(value: Any) -> bool:
     return (isinstance(value, dict) and set(FIELDS).issubset(set(value))
-            and isinstance(value.get("goal"), str) and isinstance(value.get("workspace"), str)
-            and all(isinstance(value[key], list) for key in FIELDS if key not in {"goal", "workspace"}))
+            and isinstance(value.get("goal"), str)
+            and all(isinstance(value[key], list) for key in FIELDS if key != "goal"))
 
 
 def normalize_context(value: Any) -> dict[str, Any]:
@@ -34,9 +34,9 @@ def normalize_context(value: Any) -> dict[str, Any]:
     }
     for key, item in value.items():
         target = mapping.get(key, key)
-        if key == "summaries":
+        if key in {"summaries", "workspace"}:
             continue
-        if target in {"goal", "workspace"}:
+        if target == "goal":
             if isinstance(item, str):
                 result[target] = item
             elif item is not None:
@@ -132,7 +132,7 @@ def compact_if_needed(*, model_entry: dict[str, Any], providers: list[dict[str, 
         "Update this existing structured task context using only new evidence since its checkpoint. "
         "Preserve useful prior facts and decisions; incorporate new user requests, decisions, verified tool results, "
         "constraints and blockers. Do not reconstruct state from an older transcript. Return only valid JSON with exactly "
-        "these keys: " + ", ".join(FIELDS) + ". Each key except goal and workspace is an array of concise strings; goal and workspace are strings.\n"
+        "these keys: " + ", ".join(FIELDS) + ". The goal is a string; all other standard fields are arrays of concise strings.\n"
         "EXISTING CONTEXT:\n" + json.dumps(base, ensure_ascii=False)
         + ("\nLEGACY SUMMARIES:\n" + json.dumps(legacy_summaries, ensure_ascii=False) if legacy_summaries else "")
         + "\nNEW EVIDENCE SINCE CHECKPOINT:\n" + json.dumps(transcript, ensure_ascii=False)

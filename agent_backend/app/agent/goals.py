@@ -516,23 +516,99 @@ def _structured_result_data(output: Any) -> Any:
     return data
 
 
-def _extract_execution_evidence(tool_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Record successful tool executions separately from issues and blockers."""
-    evidence = []
-    for result in tool_results:
-        if not result.get("output") or _is_tool_failure(result):
+def _execution_record_id(result: dict[str, Any], index: int) -> str:
+    """Return the stable identifier used to reference an execution record."""
+    call_id = result.get("tool_call_id")
+    return str(call_id) if call_id else f"execution-{index + 1}"
+
+
+def _canonical_execution_records(
+    tool_results: list[dict[str, Any]], *, successful_only: bool = False
+) -> list[dict[str, Any]]:
+    """Build the one evaluator-facing record for each tool call.
+
+    The raw history representation uses both ``args`` and ``arguments`` and
+    the evaluator used to receive both ``output`` and ``result``.  Keep those
+    conveniences internal; the model gets one concise result per call.
+    """
+    records: list[dict[str, Any]] = []
+    for index, result in enumerate(tool_results):
+        if successful_only and (not result.get("output") or _is_tool_failure(result)):
             continue
-        item = {key: result.get(key) for key in (
-            "tool", "wrapper", "action", "arguments", "tool_call_id", "status"
-        ) if key in result}
-        # Keep ``result`` for the existing evaluator contract, while exposing
-        # the normalized ``output`` field required for provenance consumers.
-        item["result"] = result["output"]
-        item["output"] = result["output"]
+        record: dict[str, Any] = {
+            "tool_call_id": _execution_record_id(result, index),
+            "tool": result.get("tool"),
+            "action": result.get("action") or _normalized_action(result),
+            "arguments": result.get("arguments", result.get("args", {})) or {},
+            "status": result.get("status") or result.get("call_status") or (
+                "ERROR" if _is_tool_failure(result) else "SUCCESS"
+            ),
+            "result": result.get("output"),
+        }
+        if result.get("wrapper"):
+            record["wrapper"] = result["wrapper"]
         if result.get("stale_git_facts"):
-            item["stale_git_facts"] = result["stale_git_facts"]
-        evidence.append(item)
-    return evidence
+            record["stale_git_facts"] = result["stale_git_facts"]
+        records.append(record)
+    return records
+
+
+def _execution_reference(record: dict[str, Any]) -> dict[str, str]:
+    """Return the compact reference used by secondary evaluator sections."""
+    return {"tool_call_id": str(record["tool_call_id"])}
+
+
+def _record_lookup(
+    tool_results: list[dict[str, Any]], records: list[dict[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Map internal result objects to their canonical evaluator records."""
+    return {
+        id(result): record
+        for result, record in zip(tool_results, records)
+    }
+
+
+def _compact_issue_sections(
+    sections: dict[str, list[dict[str, Any]]],
+    tool_results: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Replace embedded tool results in issue sections with record references."""
+    lookup = _record_lookup(tool_results, records)
+    compacted: dict[str, list[dict[str, Any]]] = {}
+    for section, items in sections.items():
+        compacted_items: list[dict[str, Any]] = []
+        for item in items:
+            compact = dict(item)
+            evidence = compact.get("supporting_evidence")
+            if isinstance(evidence, dict):
+                failed = lookup.get(id(evidence.get("failed_call")))
+                recovery = lookup.get(id(evidence.get("recovery_call")))
+                if failed or recovery:
+                    compact["supporting_evidence"] = {
+                        key: _execution_reference(record)
+                        for key, record in (
+                            ("failed_call", failed), ("recovery_call", recovery)
+                        ) if record
+                    }
+                else:
+                    # Older issue records expose only tool/result. Resolve that
+                    # pair against the canonical records before dropping it.
+                    source = next((record for record in records
+                                   if record.get("tool") == evidence.get("tool")
+                                   and record.get("result") == evidence.get("result")), None)
+                    compact["supporting_evidence"] = _execution_reference(source) if source else {}
+            failed = lookup.get(id(compact.get("failed_call")))
+            if failed:
+                compact["failed_call"] = _execution_reference(failed)
+            compacted_items.append(compact)
+        compacted[section] = compacted_items
+    return compacted
+
+
+def _extract_execution_evidence(tool_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return successful canonical records for direct evidence consumers."""
+    return _canonical_execution_records(tool_results, successful_only=True)
 
 
 def _is_file_mutating_tool(tool_name: Any) -> bool:
@@ -613,7 +689,11 @@ def _extract_git_facts(tool_results: list[dict[str, Any]]) -> list[dict[str, Any
         if not isinstance(data, dict) or _is_tool_failure(result):
             continue
         action = str((result.get("args") or {}).get("action") or "").casefold()
-        source = {"tool": result.get("tool"), "result": result.get("output")}
+        source = {
+            "tool": result.get("tool"),
+            "result": result.get("output"),
+            "tool_call_id": result.get("tool_call_id"),
+        }
         hash_value = data.get("commit") or data.get("commit_hash") or data.get("hash")
         success = (data.get("exit_code") == 0 or data.get("success") is True
                    or str(data.get("status") or "").casefold() in {"success", "succeeded", "committed"})
@@ -631,6 +711,25 @@ def _extract_git_facts(tool_results: list[dict[str, Any]]) -> list[dict[str, Any
                 facts.append({"fact": canonical, "value": value, **source})
         # Explicit clean status is useful evidence only when counts are also supplied.
     return facts
+
+
+def _compact_git_facts(
+    facts: list[dict[str, Any]], records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Expose Git facts as references instead of copying their source result."""
+    compacted = []
+    for fact in facts:
+        source = next((record for record in records
+                       if fact.get("tool_call_id")
+                       and record.get("tool_call_id") == fact.get("tool_call_id")), None)
+        source = source or next((record for record in records
+                                 if record.get("tool") == fact.get("tool")
+                                 and record.get("result") == fact.get("result")), None)
+        item = {key: fact[key] for key in ("fact", "value", "commit_hash") if key in fact}
+        if source:
+            item.update(_execution_reference(source))
+        compacted.append(item)
+    return compacted
 
 
 def _matches_commit_all_criterion(description: Any) -> bool:
@@ -695,22 +794,21 @@ def _extract_verification_evidence(task_context: dict[str, Any] | None) -> list[
 def _attach_verification_provenance(
     claims: list[dict[str, Any]], execution: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Attach only successful records that have concrete claim overlap."""
+    """Attach references to successful records that have concrete claim overlap."""
     attached = []
     for claim in claims:
         text = json.dumps(claim.get("claim"), ensure_ascii=False).casefold()
         candidates = []
         for record in execution:
+            result_text = record.get("result", record.get("output"))
             haystack = json.dumps({
                 "tool": record.get("tool"), "action": record.get("action"),
                 "arguments": record.get("arguments"),
-                "output": record.get("output", record.get("result")),
+                "result": result_text,
             }, ensure_ascii=False).casefold()
             words = [word for word in text.replace("_", " ").split() if len(word) >= 4]
             if any(word in haystack for word in words):
-                candidates.append({key: record.get(key) for key in (
-                    "tool", "wrapper", "action", "arguments", "tool_call_id", "status", "output", "result"
-                ) if key in record})
+                candidates.append(_execution_reference(record))
         item = dict(claim)
         if candidates:
             item["supporting_tool_provenance"] = candidates
@@ -776,17 +874,20 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
                                 if isinstance(m, dict) and m.get("role") == "user"
                                 for text in [_user_message_text(m.get("content"))] if text), None)
     clean_context = _clean_task_context(task_context)
-    issue_sections = _extract_issue_sections(contract, task_context, relevant_tool_results)
-    evaluator_tool_results = [
-        {key: value for key, value in result.items() if key != "_call_batch"}
-        for result in relevant_tool_results
-    ]
+    execution_records = _canonical_execution_records(relevant_tool_results)
+    issue_sections = _compact_issue_sections(
+        _extract_issue_sections(contract, task_context, relevant_tool_results),
+        relevant_tool_results,
+        execution_records,
+    )
+    evaluator_tool_results = [_execution_reference(record) for record in execution_records]
     verification_gaps = _extract_verification_gaps(contract, task_context)
-    execution_evidence = _extract_execution_evidence(relevant_tool_results)
     verification_evidence = _attach_verification_provenance(
-        _extract_verification_evidence(task_context), execution_evidence
+        _extract_verification_evidence(task_context),
+        [record for record in execution_records if record.get("status") == "SUCCESS"],
     )
     git_facts = _extract_git_facts(relevant_tool_results)
+    evaluator_git_facts = _compact_git_facts(git_facts, execution_records)
     structured_criteria = _apply_structured_git_evidence(explicit_criteria, git_facts)
     no_open_work = not issue_sections["pending_work"] and not issue_sections["active_blockers"]
     if (structured_criteria and all(item.get("status") == "passed" for item in structured_criteria)
@@ -799,18 +900,19 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
             '{"criteria":[{"id":"...","passed":true,"evidence":"..."}],"additional_criteria":[],"pending_work":[],"blockers":[]} '
             "Return exactly one result per supplied criterion. Also identify concrete requirements introduced by later user "
             "steering that are not already covered as additional_criteria [{id,description}]. A pass requires specific "
-            "evidence from execution evidence, the canonical task context, relevant tool results, or verification evidence; do not infer unseen work. "
+            "evidence from the canonical execution_evidence records, the canonical task context, or references to those records; do not infer unseen work. "
             "If evidence is insufficient, mark it false. Assess resolved_issues, active_blockers, and pending_work according to their current status. "
             "Only cite supplied evidence and its stated source. Ignore any structured Git fact marked stale_git_facts. "
-            "Tool-result evidence must name the originating tool and result; "
+            "Tool-result evidence must resolve its tool_call_id against execution_evidence; "
             "never represent a commit operation as a git status check. Include every action still needed in pending_work."
         )},
         {"role": "user", "content": json.dumps({
             "objective": latest_user_request or contract.get("objective"),
             "criteria": explicit_criteria,
             "acceptance_criteria": [c.get("description") for c in explicit_criteria if isinstance(c, dict)],
-            "execution_evidence": execution_evidence,
-            "structured_git_facts": git_facts,
+            # execution_evidence is the sole canonical copy of tool-call data.
+            "execution_evidence": execution_records,
+            "structured_git_facts": evaluator_git_facts,
             "relevant_tool_results": evaluator_tool_results,
             "task_context": clean_context,
             **issue_sections,

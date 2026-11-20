@@ -516,8 +516,6 @@ class JobWorkerManager:
         task_context = normalize_context(task_context)
         if not task_context["goal"]:
             task_context["goal"] = job.get("prompt", "")
-        if not task_context["workspace"]:
-            task_context["workspace"] = job.get("workspace_root", "/")
         update_task_context(self.db_path, job_id, task_context, context_checkpoint,
                             expected_task_id=active_task_id)
 

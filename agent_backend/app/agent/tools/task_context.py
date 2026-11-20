@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 TASK_CONTEXT_TOOL_NAME = "update_task_context"
 TASK_CONTEXT_TOOL_DESCRIPTION = (
-    "Patch canonical task context at meaningful milestones. Standard fields: goal (str), plan (list or str), workspace (str), "
+    "Patch canonical task context at meaningful milestones. Standard fields: goal (str), plan (list or str), "
     "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
     "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
     "Arbitrary custom keys and flexible JSON objects are also supported. "
@@ -25,7 +25,6 @@ class TaskContextContent(BaseModel):
 
     goal: str | None = Field(default=None, description="Current primary objective or user goal")
     plan: list[str] | str | None = Field(default=None, description="Planned steps or approach to achieve the goal")
-    workspace: str | None = Field(default=None, description="Workspace path or active working directory")
     acceptance_criteria: list[str] | str | None = Field(default=None, description="Specific conditions required for completion")
     constraints: list[str] | str | None = Field(default=None, description="Technical, operational, or design boundaries")
     decisions: list[str] | str | None = Field(default=None, description="Key architectural or implementation decisions")
@@ -39,7 +38,7 @@ class TaskContextContent(BaseModel):
     subagents: list[str] | str | None = Field(default=None, description="Subagent references, assignments, and summary results")
     kwargs: Any = Field(default=None, description="Arbitrary additional context, unstructured notes, or fallback payload")
 
-    @field_validator("goal", "workspace", mode="before")
+    @field_validator("goal", mode="before")
     @classmethod
     def _coerce_str_fields(cls, v: Any) -> Any:
         if v is None:
@@ -92,11 +91,6 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
                     "type": "string",
                     "default": None,
                     "description": "Current primary objective or user goal",
-                },
-                "workspace": {
-                    "type": "string",
-                    "default": None,
-                    "description": "Workspace path or active working directory",
                 },
                 "plan": {
                     "type": "array",
@@ -234,14 +228,16 @@ def apply_task_context_patch(context: dict[str, Any], patch: dict[str, Any]) -> 
 
     updated = normalize_context(context)
     for key, value in patch.items():
+        if key == "workspace":
+            continue
         if value is None:
-            if key in {"goal", "workspace"}:
+            if key == "goal":
                 updated[key] = ""
             elif key in FIELDS:
                 updated[key] = []
             else:
                 updated.pop(key, None)
-        elif key in {"goal", "workspace"}:
+        elif key == "goal":
             updated[key] = value if isinstance(value, str) else str(value)
         elif key in FIELDS:
             if isinstance(value, list):

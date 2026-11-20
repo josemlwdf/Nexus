@@ -447,6 +447,8 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
     assert "task_context" not in fetched
     assert "task_context" not in listed
     assert isinstance(fetched["session_context"], dict)
+    assert "workspace" not in fetched["active_task"]["task_context"]
+    assert fetched["session_context"]["workspace"] == fetched["working_directory"]
     assert isinstance(fetched["task_history"], list)
     assert "scratchpad" not in fetched
     assert listed["active_task"] == final_job["active_task"]

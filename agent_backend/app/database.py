@@ -231,6 +231,7 @@ def init_db(db_path: str) -> None:
                         for index, item in enumerate(ctx["acceptance_criteria"], 1)
                     ]
             task_ctx = dict(ctx)
+            task_ctx.pop("workspace", None)
             task_ctx["project_facts"] = []
             episode = {"id": str(uuid.uuid4()), "objective": objective,
                        "goal_contract": contract, "task_context": task_ctx}
@@ -355,7 +356,6 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
                 previous_context = {}
             if isinstance(previous_context, dict):
                 session_context = dict(previous_context)
-                task_context["workspace"] = workspace_root
             else:
                 session_context = {"workspace": workspace_root, "project_facts": []}
         else:
@@ -1257,7 +1257,7 @@ def update_job(
 def empty_task_context() -> dict[str, Any]:
     return {
         "goal": "", "acceptance_criteria": [], "constraints": [], "decisions": [],
-        "workspace": "", "project_facts": [], "files_changed": [], "interfaces": [],
+        "project_facts": [], "files_changed": [], "interfaces": [],
         "completed_work": [], "verification": [], "pending_work": [], "blockers": [],
         "subagents": [],
     }
@@ -1334,7 +1334,6 @@ def start_task_episode(db_path: str, job_id: str, objective: str, history_start_
         contract = _initial_goal_contract(objective)
         context = empty_task_context()
         context["goal"] = objective
-        context["workspace"] = row["workspace_root"] or "/"
         active = {"id": str(uuid.uuid4()), "objective": objective,
                   "goal_contract": contract, "task_context": context,
                   "turn_history": [], "turn_state": {"stale_goal_warning_cleared": False},

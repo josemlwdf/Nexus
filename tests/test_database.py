@@ -35,6 +35,8 @@ def test_create_and_get_job_roundtrip(tmp_path) -> None:
     assert fetched["history"][0]["content"] == "p1"
     assert fetched["context_checkpoint"] == 0
     assert fetched["task_context"]["project_facts"] == []
+    assert "workspace" not in fetched["task_context"]
+    assert fetched["session_context"]["workspace"] == "/"
 
 
 def test_new_task_episode_sets_goal_and_followup_keeps_episode(tmp_path) -> None:

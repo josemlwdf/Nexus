@@ -510,8 +510,8 @@ def test_evaluator_receives_explicit_acceptance_criteria_from_task_context():
     assert not generic, f"Generic placeholder leaked into criteria: {generic}"
 
 
-def test_evaluator_receives_relevant_tool_results_and_no_transcript():
-    """Payload contains relevant_tool_results, not a transcript; invoke_tool is unwrapped."""
+def test_evaluator_receives_canonical_execution_records_and_no_transcript():
+    """Tool data is canonicalized once; secondary sections contain references."""
     invoke_tool_call = {
         "id": "call_abc",
         "function": {
@@ -566,18 +566,21 @@ def test_evaluator_receives_relevant_tool_results_and_no_transcript():
     payload = json.loads(recorded_requests[0]["messages"][1]["content"])
     # Must NOT contain transcript
     assert "transcript" not in payload, "payload must not include transcript"
-    # Must contain relevant_tool_results
+    # Must contain references to canonical execution records, not copied results.
     assert "relevant_tool_results" in payload
-    tool_results = payload["relevant_tool_results"]
-    assert len(tool_results) >= 1
+    tool_results = payload["execution_evidence"]
+    assert len(tool_results) == 1
+    assert payload["relevant_tool_results"] == [{"tool_call_id": "call_abc"}]
     # The invoke_tool wrapper is unwrapped to the actual tool name
     result_tools = [r["tool"] for r in tool_results]
     assert "terminal_exec" in result_tools, f"Expected terminal_exec, got: {result_tools}"
     # The command argument is surfaced
     terminal_result = next(r for r in tool_results if r["tool"] == "terminal_exec")
-    assert "command" in terminal_result.get("args", {}), "command arg not surfaced"
-    # Output is included
-    assert terminal_result.get("output") == "5 passed, 0 failed"
+    assert "command" in terminal_result.get("arguments", {}), "command arg not surfaced"
+    # The result is represented exactly once.
+    assert terminal_result.get("result") == "5 passed, 0 failed"
+    assert "output" not in terminal_result
+    assert "result" not in payload["relevant_tool_results"][0]
 
 
 def test_evaluator_receives_separate_issue_sections():
@@ -808,6 +811,13 @@ def test_evaluator_payload_moves_recovered_error_to_resolved_issues(monkeypatch)
     payload = json.loads(captured[0]["messages"][1]["content"])
     assert not payload["active_blockers"]
     assert "tool_timeout" in payload["resolved_issues"][0]["issue"]
+    assert payload["relevant_tool_results"] == [
+        {"tool_call_id": "bad"}, {"tool_call_id": "good"}
+    ]
+    assert payload["resolved_issues"][0]["supporting_evidence"] == {
+        "failed_call": {"tool_call_id": "bad"},
+        "recovery_call": {"tool_call_id": "good"},
+    }
 
 
 def test_commit_criterion_matching_uses_canonical_positive_phrases():
@@ -1016,12 +1026,14 @@ def test_evaluator_request_has_four_sections_and_preserves_evidence_sources(monk
     assert any(item["issue"] == "Push the commit" for item in payload["pending_work"])
     assert payload["verification_evidence"][0]["claim"] == "commit created"
     assert payload["verification_evidence"][0]["source"] == "task_context.verification"
+    assert payload["verification_evidence"][0]["supporting_tool_provenance"] == [{"tool_call_id": "c1"}]
     assert payload["verification_gaps"] == [{"gap": "CI not checked", "source": "task_context"}]
-    tool = next(item for item in payload["relevant_tool_results"] if item["tool"] == "git_commit")
-    assert tool["output"] == "Commit created"
-    assert "git status" not in tool["output"].lower()
+    tool = next(item for item in payload["execution_evidence"] if item["tool"] == "git_commit")
+    assert tool["result"] == "Commit created"
+    assert "git status" not in tool["result"].lower()
+    assert payload["relevant_tool_results"] == [{"tool_call_id": "c1"}]
     system_prompt = captured[0]["messages"][0]["content"].lower()
-    assert "originating tool and result" in system_prompt
+    assert "resolve its tool_call_id against execution_evidence" in system_prompt
     assert "never represent a commit operation as a git status check" in system_prompt
 
 

@@ -168,6 +168,7 @@ def test_empty_context_contains_plan():
     ctx = task_context.empty_context()
     assert "plan" in ctx
     assert ctx["plan"] == []
+    assert "workspace" not in ctx
 
 
 def test_normalize_context_preserves_custom_keys_and_coerces_single_strings():
@@ -184,6 +185,11 @@ def test_normalize_context_preserves_custom_keys_and_coerces_single_strings():
     assert normalized["decisions"] == ["use sqlite"]
     assert normalized["notes"] == "arbitrary note"
     assert normalized["custom_state"] == {"nested": True, "count": 1}
+
+
+def test_normalize_context_drops_legacy_workspace():
+    normalized = task_context.normalize_context({"goal": "ship feature", "workspace": "/tmp/project"})
+    assert "workspace" not in normalized
 
 
 def test_valid_context_accepts_custom_keys_alongside_canonical_fields():
