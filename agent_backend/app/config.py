@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,7 +65,10 @@ def _validate_mcp_servers(value: Any) -> dict[str, dict[str, Any]]:
         name = server.get("name")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("config.mcp entry name must be a non-empty string")
-        name = name.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]+", name, flags=re.ASCII) is None:
+            raise ValueError(
+                f"config.mcp entry name '{name}' may contain only ASCII letters, digits, underscores, and hyphens"
+            )
         if name in normalized:
             raise ValueError(f"config.mcp contains duplicate server name '{name}'")
         if not isinstance(server, dict):

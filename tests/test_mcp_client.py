@@ -401,6 +401,20 @@ def test_tool_schemas_keep_same_named_tools_from_different_servers(
     assert manager.list_tools() == ["alpha", "shared", "zeta"]
 
 
+@pytest.mark.parametrize("name", ["Srv9", "srv_name", "srv-name"])
+def test_manager_accepts_supported_server_names(name):
+    manager = MCPClientManager()
+    manager.load({name: {"command": "unused", "args": [], "tools": ["tool"]}})
+    assert manager.list_servers() == [name]
+
+
+@pytest.mark.parametrize("name", ["bad*name", "bad.name", "bad name", "é"])
+def test_manager_rejects_unsupported_server_names(name):
+    manager = MCPClientManager()
+    with pytest.raises(ValueError, match="only ASCII letters"):
+        manager.load({name: {"command": "unused", "args": []}})
+
+
 def test_live_discovery_does_not_keep_unused_fallback_tools(
     fake_sdk: _FakeSDK,
 ) -> None:

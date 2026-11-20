@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import AsyncExitStack
 from typing import Any, Literal
@@ -71,6 +72,10 @@ class MCPClientManager:
         validated: dict[str, dict[str, Any]] = {}
         tool_index: dict[str, tuple[str, str, dict[str, Any]]] = {}
         for name, config in servers.items():
+            if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]+", name, flags=re.ASCII) is None:
+                raise ValueError(
+                    f"MCP server name '{name}' may contain only ASCII letters, digits, underscores, and hyphens"
+                )
             if not isinstance(config, dict):
                 raise ValueError(f"MCP server '{name}' must be an object")
 

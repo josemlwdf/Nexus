@@ -87,8 +87,8 @@ def test_plan_mode_exposes_plan_writer_without_handy_or_subagent(monkeypatch):
     names = [item["function"]["name"] for item in requests[0]["tools"]]
     assert "generate_plan" in names
     assert "search_repository" in names
-    assert "invoke_tool" in names
-    assert "other_run_shell" not in names
+    assert "mcp_handy_coder_invoke_tool" in names
+    assert "mcp_other_run_shell" not in names
     assert "spawn_subagent" not in names
 
 
@@ -104,7 +104,7 @@ def test_agent_mode_exposes_direct_handy_tools_and_optional_delegation(monkeypat
         ],
     )
     names = [item["function"]["name"] for item in requests[0]["tools"]]
-    assert "invoke_tool" in names
+    assert "mcp_handy_coder_invoke_tool" in names
     assert "spawn_subagent" in names
     assert "manage_execution_registry" not in names
 

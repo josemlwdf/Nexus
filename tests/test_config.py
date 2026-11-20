@@ -125,6 +125,23 @@ def test_duplicate_model_ids_are_rejected(tmp_path) -> None:
         load_runtime_config(str(config_path))
 
 
+@pytest.mark.parametrize("name", ["Alpha9", "alpha_beta", "alpha-beta", "A_9-x"])
+def test_mcp_server_names_allow_ascii_letters_digits_underscore_hyphen(tmp_path, name):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"llm": [{"provider": "openai", "model": "x"}],
+        "mcp": [{"name": name, "command": "server"}]}), encoding="utf-8")
+    assert list(load_runtime_config(str(config_path)).mcp_servers) == [name]
+
+
+@pytest.mark.parametrize("name", ["bad*name", "bad.name", "with space", " padded ", "ümlaut", "slash/name"])
+def test_mcp_server_names_reject_unsupported_characters(tmp_path, name):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"llm": [{"provider": "openai", "model": "x"}],
+        "mcp": [{"name": name, "command": "server"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="only ASCII letters"):
+        load_runtime_config(str(config_path))
+
+
 def test_invalid_selected_model_is_replaced_and_persisted(tmp_path) -> None:
     """A stale selected ID should be normalized to a configured model on load."""
     config_path = tmp_path / "config.json"

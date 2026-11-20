@@ -106,7 +106,7 @@ Example:
 }
 ```
 
-Each LLM entry may also set `api_key` or `base_url`. Each MCP entry may include `tools` metadata. Legacy object forms are rejected.
+Each LLM entry may also set `api_key` or `base_url`. Each MCP entry may include `tools` metadata. MCP server names may contain only ASCII letters, digits, underscores, and hyphens; legacy object forms are rejected.
 
 ## Exact curl commands for the 3 endpoints
 

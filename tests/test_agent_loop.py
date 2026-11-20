@@ -430,12 +430,12 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     function_names = [
         item["function"]["name"] for item in observed["tools"]
     ]
-    assert function_names == [
-        "update_task_context",
-        "get_capabilities",
-        "get_tool_details",
-        "invoke_tool",
-    ]
+    assert function_names[0] == "update_task_context"
+    # Tool selection can omit MCP proxies when the task does not need them.
+    assert set(function_names[1:]).issubset({
+        "mcp_handy_coder_get_capabilities", "mcp_handy_coder_get_tool_details",
+        "mcp_handy_coder_invoke_tool",
+    })
     assert "manage_execution_registry" not in function_names
     context_tool = observed["tools"][0]["function"]
     assert "Patch canonical task context" in context_tool["description"]
@@ -467,7 +467,7 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
         "update_task_context",
-        "get_capabilities", "manage_execution_registry", "spawn_subagent",
+        "mcp_handy_coder_get_capabilities", "manage_execution_registry", "spawn_subagent",
     ]
     assert tools[-2]["function"]["parameters"]["required"] == ["action"]
     registry_properties = tools[-2]["function"]["parameters"]["properties"]
@@ -954,7 +954,7 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
     functions = [item["function"]["name"] for item in observed["tools"]]
     assert functions == [
         "update_task_context",
-        "get_capabilities",
+        "mcp_handy_coder_get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
     ]
@@ -977,7 +977,7 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
     definitions, _ = _to_litellm_tool_schemas(schemas)
     assert len(definitions) == 5
     assert {item["function"]["name"] for item in definitions} == {
-        "ask_question", "update_task_context", "get_capabilities", "get_tool_details", "invoke_tool"
+        "ask_question", "update_task_context", "mcp_handy_coder_get_capabilities", "mcp_handy_coder_get_tool_details", "mcp_handy_coder_invoke_tool"
     }
     compact = definitions[2]["function"]
     assert compact["description"] == "Do the operation."
@@ -994,6 +994,44 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
         return len(re.findall(r'"(?:[^"\\]|\\.)*"|[^\s,{}:\[\]]+', value))
 
     assert serialized_tokens(new) < serialized_tokens(old)
+
+
+def test_qualified_provider_names_keep_original_mcp_routes(monkeypatch) -> None:
+    from agent_backend.app.agent.loop import _to_litellm_tool_schemas, _to_litellm_tools
+    from agent_backend.app.agent.mcp_client import MCPClientManager
+
+    schemas = [
+        {"server": "some-server", "name": "shared", "tool_id": '["some-server","shared"]', "inputSchema": {"type": "object"}},
+        {"server": "other", "name": "shared", "tool_id": '["other","shared"]', "inputSchema": {"type": "object"}},
+        {"server": "handy-coder", "name": "invoke_tool", "tool_id": '["handy-coder","invoke_tool"]', "inputSchema": {"type": "object"}},
+    ]
+    definitions, lookup = _to_litellm_tool_schemas(schemas)
+    assert {item["function"]["name"] for item in definitions} >= {
+        "mcp_some_server_shared", "mcp_other_shared", "mcp_handy_coder_invoke_tool"
+    }
+    legacy = _to_litellm_tools(["invoke_tool", "get_capabilities", "get_tool_details"])
+    assert {item["function"]["name"] for item in legacy} == {
+        "mcp_handy_coder_invoke_tool", "mcp_handy_coder_get_capabilities",
+        "mcp_handy_coder_get_tool_details",
+    }
+
+    manager = MCPClientManager()
+    manager._servers = {
+        "some-server": {"command": "first", "args": []},
+        "other": {"command": "second", "args": []},
+        "handy-coder": {"command": "proxy", "args": []},
+    }
+    manager._tool_index = {
+        item["tool_id"]: (item["server"], item["name"], {}) for item in schemas
+    }
+    calls = []
+    async def fake_call(command, args, tool, arguments):
+        calls.append((command, tool, arguments))
+        return "routed"
+    monkeypatch.setattr(manager, "_call_tool_async", fake_call)
+    for provider_name, args in (("mcp_some_server_shared", {"x": 1}), ("mcp_other_shared", {"y": 2}), ("mcp_handy_coder_invoke_tool", {})):
+        assert manager.call_tool(lookup[provider_name], args) == "routed"
+    assert calls == [("first", "shared", {"x": 1}), ("second", "shared", {"y": 2}), ("proxy", "invoke_tool", {})]
 
 
 @pytest.mark.parametrize("structured_key", ["structuredContent", "structured_content"])

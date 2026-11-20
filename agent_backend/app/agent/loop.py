@@ -276,7 +276,7 @@ def _to_litellm_tools(mcp_tools: list[str]) -> list[dict[str, Any]]:
         if not cleaned_raw_name:
             continue
 
-        normalized = re.sub(r"[^a-zA-Z0-9_-]", "_", cleaned_raw_name)
+        normalized = re.sub(r"[^a-zA-Z0-9_-]", "_", f"mcp_handy_coder_{cleaned_raw_name}")
         normalized = re.sub(r"_+", "_", normalized).strip("_")
 
         if not normalized:
@@ -380,11 +380,8 @@ def _to_litellm_tool_schemas(
         if tool_id in published_tool_ids:
             continue
         published_tool_ids.add(tool_id)
-        # Keep the Handy Coder proxy names stable. Qualify other server tools
-        # so same-named tools from different MCP servers remain distinct.
-        function_name_source = (
-            raw_name if server_name == "handy-coder" else f"{server_name}_{raw_name}"
-        )
+        # Qualify every MCP tool, including Handy Coder's proxy entry points.
+        function_name_source = f"mcp_{server_name.replace('-', '_')}_{raw_name}"
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", function_name_source)
         name = re.sub(r"_+", "_", name).strip("_") or "mcp_tool"
         if not name[0].isalpha():
