@@ -190,15 +190,25 @@ def main(argv: list[str] | None = None) -> int:
             "was installed are available)"
         ),
     )
+    parser.add_argument(
+        "--full",
+        metavar="OUTPUT_DIR",
+        help=(
+            "Export the newest conversation as separate model-input and "
+            "conversation JSON files in OUTPUT_DIR"
+        ),
+    )
     parser.add_argument("--output", help="Write the export to a file instead of stdout")
     args = parser.parse_args(argv)
 
-    if args.list == bool(args.job_id):
+    if args.full is None and args.list == bool(args.job_id):
         parser.error("provide a conversation ID, or use --list")
-    if args.list and (args.output or args.format or args.model_input):
+    if args.list and (args.output or args.format or args.model_input or args.full is not None):
         parser.error("--format, --model-input, and --output require a conversation ID")
     if args.model_input and args.format:
         parser.error("--format cannot be combined with --model-input")
+    if args.full is not None and (args.job_id or args.output or args.format or args.model_input):
+        parser.error("--full cannot be combined with a conversation ID or other export options")
 
     try:
         db_path = resolve_db_path(args.db)
@@ -214,6 +224,39 @@ def main(argv: list[str] | None = None) -> int:
                     f"{row['id']:36}  {row['status']:16}  "
                     f"{row['created_at']:25}  {prompt}"
                 )
+            return 0
+
+        if args.full is not None:
+            rows = list_conversations(db_path)
+            if not rows:
+                print("No conversations found.", file=sys.stderr)
+                return 1
+            job_id = rows[0]["id"]
+            conversation = get_conversation(db_path, job_id)
+            if conversation is None:
+                print(f"Conversation not found: {job_id}", file=sys.stderr)
+                return 1
+            requests = get_model_requests(db_path, job_id)
+            if not requests:
+                print(
+                    f"No model request snapshots found for conversation {job_id}.",
+                    file=sys.stderr,
+                )
+                return 1
+            output_dir = Path(args.full).expanduser()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            model_path = output_dir / f"model-input-{job_id}.json"
+            conversation_path = output_dir / f"conversation-{job_id}.json"
+            model_path.write_text(
+                json.dumps({"requests": requests}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            conversation_path.write_text(
+                json.dumps(conversation, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(f"Model input: {model_path}")
+            print(f"Conversation: {conversation_path}")
             return 0
 
         if args.model_input:

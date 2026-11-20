@@ -155,9 +155,10 @@ python extract_conversation.py --list
 python extract_conversation.py <conversation-id>
 python extract_conversation.py <conversation-id> --format json --output conversation.json
 python extract_conversation.py <conversation-id> --model-input --output model-requests.json
+python extract_conversation.py --full ./exports
 ```
 
-`--model-input` exports the message/tool payloads passed to LiteLLM immediately before each model request, including requests made during tool rounds or model fallback. It does not record API credentials. Request snapshots are available for model calls made after the backend has been updated and restarted; older conversations do not have them. By default, the script reads `app.db_path` from `config.json` (or `NEXUS_CONFIG_PATH`). `AGENT_DB_PATH` overrides that path, and `--db` takes precedence over both. Exports are read-only; the default text format goes to stdout.
+`--full <output-dir>` selects the newest conversation (the first result from `--list`) and writes `model-input-<id>.json` and `conversation-<id>.json` in that directory, creating it if needed. `--model-input` exports the message/tool payloads passed to LiteLLM immediately before each model request, including requests made during tool rounds or model fallback. It does not record API credentials. Request snapshots are available for model calls made after the backend has been updated and restarted; older conversations do not have them. By default, the script reads `app.db_path` from `config.json` (or `NEXUS_CONFIG_PATH`). `AGENT_DB_PATH` overrides that path, and `--db` takes precedence over both. Exports are read-only; the default text format goes to stdout.
 
 ### 4) Read configured MCP servers/tools — `GET /mcp`
 

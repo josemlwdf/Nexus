@@ -15,6 +15,7 @@ from copy import deepcopy
 from typing import Any
 
 from .agent.mcp_client import MCPClientManager
+from .agent.tool_names import normalize_handy_coder_tool_name
 from .database import (
     consume_steering_messages,
     finalize_job_or_continue,
@@ -92,7 +93,7 @@ def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) 
         return _deny_plan_mode_tool(name, arguments)
     operation = proxy
     nested_arguments = arguments
-    if proxy == "invoke_tool":
+    if normalize_handy_coder_tool_name(proxy) == "invoke_tool":
         operation = arguments.get("tool_name")
         nested_arguments = arguments.get("arguments")
         if isinstance(nested_arguments, str):
@@ -961,7 +962,7 @@ class JobWorkerManager:
                 try:
                     tool_name = message.get("name")
                     arguments = message.get("arguments", {})
-                    if tool_name == "invoke_tool" and isinstance(arguments, dict) and arguments.get("tool_name") == "manage_execution_registry":
+                    if normalize_handy_coder_tool_name(tool_name) == "invoke_tool" and isinstance(arguments, dict) and arguments.get("tool_name") == "manage_execution_registry":
                         tool_name = "manage_execution_registry"
                         nested_args = arguments.get("arguments")
                         if isinstance(nested_args, dict):

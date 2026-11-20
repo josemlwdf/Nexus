@@ -158,3 +158,51 @@ def test_parent_agent_restriction_applies_to_normalized_direct_action(monkeypatc
     )
     assert executed == []
     assert any("Only subagents" in str(item.get("content", "")) for item in result["history"] if item.get("role") == "tool")
+
+
+def test_published_invoke_alias_is_restricted_for_parent_agent(monkeypatch) -> None:
+    executed = []
+    requests = 0
+
+    def fake_completion(**kwargs):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "alias-parent", "type": "function",
+                "function": {"name": "mcp_handy_coder_invoke_tool", "arguments": "{}"},
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = loop.run_agent_loop(
+        prompt="coordinate", history=[{"role": "user", "content": "coordinate"}],
+        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
+        is_parent_agent=True,
+        tool_executor=lambda name, args: executed.append((name, args)),
+    )
+
+    assert executed == []
+    assert any(
+        "Only subagents" in str(item.get("content", ""))
+        for item in result["history"] if item.get("role") == "tool"
+    )
+
+
+def test_published_invoke_alias_is_recognized_in_persisted_failures() -> None:
+    call_id = "old-alias-failure"
+    history = [
+        {"role": "assistant", "tool_calls": [{
+            "id": call_id, "type": "function",
+            "function": {
+                "name": "mcp_handy_coder_invoke_tool",
+                "arguments": json.dumps({"tool_name": "read_files", "arguments": {"path": "x"}}),
+            },
+        }]},
+        {"role": "tool", "tool_call_id": call_id,
+         "content": '{"error_code":"operational_failure","error":"failed"}'},
+    ]
+
+    assert loop._failed_nested_call_keys(history) == {
+        ("read_files", '{"path":"x"}'): 2
+    }

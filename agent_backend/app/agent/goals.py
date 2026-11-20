@@ -6,6 +6,8 @@ import json
 import logging
 from typing import Any
 
+from .tool_names import normalize_handy_coder_tool_name
+
 _GENERIC_CRITERIA_PHRASES = frozenset({
     "satisfy the user's request",
     "satisfy the users request",
@@ -16,6 +18,7 @@ _GENERIC_CRITERIA_PHRASES = frozenset({
 _INTERNAL_META_TOOLS = frozenset({"update_task_context"})
 
 _MAX_TOOL_OUTPUT_CHARS = 1_000
+_LEGACY_PENDING_PLACEHOLDER = "complete the request and verify each success criterion"
 MODEL_LOG = logging.getLogger("nexus.models")
 
 
@@ -149,10 +152,12 @@ def _extract_relevant_tool_results(
                 except (TypeError, ValueError):
                     raw_args = {"raw": args_str}
 
-            # Unwrap invoke_tool calls to their actual target
-            if tool_name == "invoke_tool":
+            wrapper_name = tool_name
+            # Unwrap invoke_tool calls (including provider aliases) to their
+            # actual target while retaining the wrapper provenance below.
+            if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
                 tool_name = raw_args.get("tool_name") or raw_args.get("name") or tool_name
-                inner_args = raw_args.get("tool_input") or raw_args.get("arguments") or {}
+                inner_args = raw_args.get("arguments") or raw_args.get("tool_input") or {}
                 if isinstance(inner_args, str):
                     try:
                         inner_args = json.loads(inner_args)
@@ -186,16 +191,36 @@ def _extract_relevant_tool_results(
                 else:
                     output = raw_output
 
+            event = tool_events_by_id.get(str(tool_call_id)) if tool_call_id else None
+            event_tool = str(event.get("name") or "") if event else ""
+            # Older persisted events recorded only the proxy name.  In that
+            # case the assistant envelope remains the authoritative source of
+            # the underlying target.
+            effective_tool = (
+                str(tool_name) if normalize_handy_coder_tool_name(event_tool) == "invoke_tool"
+                else event_tool or str(tool_name)
+            )
+            effective_args = event.get("arguments") if event and isinstance(event.get("arguments"), dict) else raw_args
             entry: dict[str, Any] = {
-                "tool": tool_name,
-                "args": raw_args,
+                "tool": effective_tool,
+                "wrapper": (event.get("wrapper_name") if event else None) or
+                           (wrapper_name if normalize_handy_coder_tool_name(wrapper_name) == "invoke_tool" else None),
+                "action": str((effective_args or {}).get("action") or "") or None,
+                "arguments": effective_args or {},
+                "args": effective_args or {},
+                "tool_call_id": str(tool_call_id) if tool_call_id else None,
                 "_call_batch": message_index,
             }
-            event = tool_events_by_id.get(str(tool_call_id)) if tool_call_id else None
-            if event and event.get("status") in {"ERROR", "SUCCESS"}:
-                entry["call_status"] = event["status"]
-            if output is not None:
-                entry["output"] = output
+            if entry["wrapper"] is None:
+                entry.pop("wrapper")
+            event_status = event.get("status") if event else None
+            status = event_status if event_status in {"ERROR", "SUCCESS"} else (
+                "UNKNOWN" if output is None else
+                ("ERROR" if _is_tool_failure({"content": output}) else "SUCCESS")
+            )
+            entry["status"] = status
+            entry["call_status"] = status
+            entry["output"] = output
             extracted.append(entry)
 
     extracted.reverse()
@@ -230,6 +255,8 @@ def _extract_issue_sections(
         for item in state.get("blockers") or []:
             add("active_blockers", item, source)
         for item in state.get("pending_work") or []:
+            if isinstance(item, str) and item.strip().casefold() == _LEGACY_PENDING_PLACEHOLDER:
+                continue
             add("pending_work", item, source)
 
     errors = ("error:", "failed", "exception", "traceback", "not found", "exit code 1")
@@ -281,11 +308,6 @@ def _extract_issue_sections(
             return False
         return any(word in output.casefold() for word in errors)
 
-    def action_scope(result: dict[str, Any]) -> tuple[str | None, tuple[str, ...]]:
-        args = result.get("args") or {}
-        action = str(args.get("action") or "").strip().casefold() or None
-        return action, ()
-
     for index, result in enumerate(tool_results):
         output = str(result.get("output") or "")
         error_detail = structured_error(result)
@@ -296,7 +318,8 @@ def _extract_issue_sections(
                        if later.get("_call_batch", later_index) != current_batch]
         same_action_success = next((later for later in later_calls
                                     if later.get("tool") == result.get("tool")
-                                    and action_scope(later)[0] == action_scope(result)[0]
+                                    and (later.get("arguments", later.get("args", {}))
+                                         == result.get("arguments", result.get("args", {})))
                                     and (later.get("call_status") == "SUCCESS"
                                          if later.get("call_status") in {"ERROR", "SUCCESS"}
                                          else not is_error(later))
@@ -305,37 +328,16 @@ def _extract_issue_sections(
                                          or any(word in str(later.get("output")).casefold()
                                                 for word in success_signals)
                                          or structured_success(later))), None)
-        later_success = next((later for later in later_calls
-                              if (later.get("call_status") == "SUCCESS"
-                                  or (later.get("call_status") not in {"ERROR", "SUCCESS"}
-                                      and not is_error(later)
-                                      and (any(word in str(later.get("output") or "").casefold()
-                                               for word in success_signals)
-                                           or structured_success(later))))), None)
         issue = f"Tool '{result.get('tool', 'unknown_tool')}' error: {(error_detail or output)[:200].strip()}"
         if same_action_success:
             add("resolved_issues", issue,
                 "tool_result", {"tool": same_action_success.get("tool"),
-                                "result": same_action_success.get("output")},
-                deduplicate=False)
-        elif later_success:
-            add("resolved_issues", issue, "tool_result", {
-                "tool": later_success.get("tool"),
-                "result": later_success.get("output", ""),
-                "resolution": "superseded_by_later_success",
-            }, deduplicate=False)
-        elif later_calls:
-            # The agent moved on to another execution attempt. Keep the failure
-            # in the audit trail without presenting it as a current blocker.
-            successor = later_calls[0]
-            evidence = {"tool": successor.get("tool"),
-                        "resolution": "agent_moved_on"}
-            if successor.get("output") is not None:
-                evidence["result"] = successor.get("output")
-            add("resolved_issues", issue, "tool_result", evidence,
+                                "result": same_action_success.get("output"),
+                                "failed_call": result,
+                                "recovery_call": same_action_success},
                 deduplicate=False)
         else:
-            add("active_blockers", issue, "tool_result", {"tool": result.get("tool"), "result": output},
+            add("active_blockers", issue, "tool_result", {"failed_call": result},
                 deduplicate=False)
     return sections
 
@@ -380,7 +382,13 @@ def _extract_execution_evidence(tool_results: list[dict[str, Any]]) -> list[dict
     for result in tool_results:
         if not result.get("output") or _is_tool_failure(result):
             continue
-        item = {"tool": result.get("tool"), "result": result["output"]}
+        item = {key: result.get(key) for key in (
+            "tool", "wrapper", "action", "arguments", "tool_call_id", "status"
+        ) if key in result}
+        # Keep ``result`` for the existing evaluator contract, while exposing
+        # the normalized ``output`` field required for provenance consumers.
+        item["result"] = result["output"]
+        item["output"] = result["output"]
         if result.get("stale_git_facts"):
             item["stale_git_facts"] = result["stale_git_facts"]
         evidence.append(item)
@@ -537,11 +545,37 @@ def _user_message_text(content: Any) -> str | None:
 
 
 def _extract_verification_evidence(task_context: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Keep verification claims separate and identify their recorded source."""
+    """Keep claims separate and attach matching successful tool provenance."""
     verification = (task_context or {}).get("verification") or []
     if isinstance(verification, (str, dict)):
         verification = [verification]
     return [{"claim": item, "source": "task_context.verification"} for item in verification]
+
+
+def _attach_verification_provenance(
+    claims: list[dict[str, Any]], execution: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Attach only successful records that have concrete claim overlap."""
+    attached = []
+    for claim in claims:
+        text = json.dumps(claim.get("claim"), ensure_ascii=False).casefold()
+        candidates = []
+        for record in execution:
+            haystack = json.dumps({
+                "tool": record.get("tool"), "action": record.get("action"),
+                "arguments": record.get("arguments"),
+                "output": record.get("output", record.get("result")),
+            }, ensure_ascii=False).casefold()
+            words = [word for word in text.replace("_", " ").split() if len(word) >= 4]
+            if any(word in haystack for word in words):
+                candidates.append({key: record.get(key) for key in (
+                    "tool", "wrapper", "action", "arguments", "tool_call_id", "status", "output", "result"
+                ) if key in record})
+        item = dict(claim)
+        if candidates:
+            item["supporting_tool_provenance"] = candidates
+        attached.append(item)
+    return attached
 
 
 def _extract_verification_gaps(contract: dict[str, Any], task_context: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -607,9 +641,11 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
         {key: value for key, value in result.items() if key != "_call_batch"}
         for result in relevant_tool_results
     ]
-    verification_evidence = _extract_verification_evidence(task_context)
     verification_gaps = _extract_verification_gaps(contract, task_context)
     execution_evidence = _extract_execution_evidence(relevant_tool_results)
+    verification_evidence = _attach_verification_provenance(
+        _extract_verification_evidence(task_context), execution_evidence
+    )
     git_facts = _extract_git_facts(relevant_tool_results)
     structured_criteria = _apply_structured_git_evidence(explicit_criteria, git_facts)
     no_open_work = not issue_sections["pending_work"] and not issue_sections["active_blockers"]

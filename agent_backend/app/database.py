@@ -124,8 +124,7 @@ def _initial_goal_contract(prompt: str) -> dict[str, Any]:
     constraints = [text for text in bullets if re.search(
         r"\b(?:must not|do not|don't|without|unchanged|preserve|keep .* unchanged)\b", text, re.I)]
     return {"objective": prompt.strip(), "criteria": criteria, "constraints": constraints,
-            "pending_work": ["Complete the request and verify each success criterion"],
-            "stop_reason": None, "status": "active"}
+            "pending_work": [], "stop_reason": None, "status": "active"}
 
 
 def init_db(db_path: str) -> None:

@@ -16,6 +16,8 @@ _CORE_TOOLS = {
     "ask_question", "update_task_context", "get_capabilities", "get_tool_details",
     "invoke_tool", "change_mode", "set_thinking_level",
     "manage_execution_registry",
+    "mcp_handy_coder_get_capabilities", "mcp_handy_coder_get_tool_details",
+    "mcp_handy_coder_invoke_tool",
 }
 _STOP_WORDS = {
     "about", "after", "again", "also", "and", "any", "are", "because", "been",

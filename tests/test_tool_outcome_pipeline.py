@@ -90,3 +90,97 @@ def test_five_tool_pipeline_persists_distinct_outcomes_and_keeps_results_for_mod
         item[0] for item in tool_calls
     ]
     assert all("PRIVATE" in item["content"] for item in next_messages if item.get("role") == "tool")
+
+
+def test_discovery_reconciles_only_explicit_git_blocker_before_next_request(monkeypatch) -> None:
+    requests: list[dict] = []
+
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "caps", "type": "function", "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "get_capabilities", "arguments": {}}),
+                },
+            }]}}]}
+        if len(requests) == 2:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "revise-work", "type": "function", "function": {
+                    "name": "update_task_context",
+                    "arguments": json.dumps({"content": {
+                        "pending_work": ["Use git_manage for Git operations"],
+                    }}),
+                },
+            }]}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Ready."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    run_agent_loop(
+        prompt="Inspect available tools",
+        history=[{"role": "user", "content": "Inspect available tools"}],
+        mcp_tools=["invoke_tool"],
+        tool_executor=lambda *_: {"capabilities": ["git_management"]},
+        task_context={
+            "blockers": [
+                "git_management unavailable",
+                "git_manage unavailable",
+                "directory listing unavailable",
+            ],
+            "pending_work": ["Use shell to commit changes"],
+        },
+    )
+
+    first_followup_context = next(
+        item["content"] for item in requests[1]["messages"]
+        if item.get("role") == "system" and item.get("content", "").startswith("Structured task context")
+    )
+    discovered_context = json.loads(first_followup_context.split(": ", 1)[1])
+    assert discovered_context["blockers"] == ["directory listing unavailable"]
+    assert discovered_context["pending_work"] == ["Use shell to commit changes"]
+
+    revised_context_message = next(
+        item["content"] for item in requests[2]["messages"]
+        if item.get("role") == "system" and item.get("content", "").startswith("Structured task context")
+    )
+    revised_context = json.loads(revised_context_message.split(": ", 1)[1])
+    assert revised_context["blockers"] == ["directory listing unavailable"]
+    assert revised_context["pending_work"] == ["Use git_manage for Git operations"]
+
+
+def test_successful_invocation_clears_invocation_blocker_and_persists_revised_work(monkeypatch) -> None:
+    requests: list[dict] = []
+    calls = [
+        ("git_manage", {"operation": "status"}),
+    ]
+
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "git", "type": "function", "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": name, "arguments": args}),
+                },
+            } for name, args in calls]}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Ready."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    run_agent_loop(
+        prompt="Check Git status",
+        history=[{"role": "user", "content": "Check Git status"}],
+        mcp_tools=["invoke_tool"],
+        tool_executor=lambda *_: {"status": "clean"},
+        task_context={
+            "blockers": ["invoke_tool unavailable", "directory listing unavailable"],
+            "pending_work": ["Use git_manage for Git operations"],
+        },
+    )
+
+    task_context_message = next(
+        item["content"] for item in requests[1]["messages"]
+        if item.get("role") == "system" and item.get("content", "").startswith("Structured task context")
+    )
+    context = json.loads(task_context_message.split(": ", 1)[1])
+    assert context["blockers"] == ["directory listing unavailable"]
+    assert context["pending_work"] == ["Use git_manage for Git operations"]

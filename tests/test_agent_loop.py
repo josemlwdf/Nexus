@@ -444,6 +444,100 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     assert context_tool["parameters"]["properties"]["content"]["type"] == "object"
 
 
+def test_agent_keeps_handy_coder_proxies_on_initial_and_followup_requests(monkeypatch) -> None:
+    requests = []
+
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "capabilities", "type": "function", "function": {
+                    "name": "mcp_handy_coder_get_capabilities", "arguments": "{}",
+                },
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="Summarize a short poem.",
+        history=[{"role": "user", "content": "Summarize a short poem."}],
+        mcp_tools=["invoke_tool", "get_tool_details", "get_capabilities"],
+        tool_executor=lambda *_args: {"capabilities": []},
+    )
+
+    expected = {
+        "mcp_handy_coder_get_capabilities",
+        "mcp_handy_coder_get_tool_details",
+        "mcp_handy_coder_invoke_tool",
+    }
+    assert result["status"] == "completed"
+    assert len(requests) == 2
+    for request in requests:
+        sent = {item["function"]["name"] for item in request["tools"]}
+        assert expected <= sent
+
+
+def test_agent_preserves_discovered_handy_coder_schemas_through_filtering(monkeypatch) -> None:
+    observed = {}
+
+    def fake_completion(**kwargs):
+        observed.update(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    invoke_schema = {
+        "type": "object",
+        "properties": {
+            "tool_name": {"type": "string"},
+            "arguments": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+        "required": ["tool_name", "arguments"],
+    }
+    schemas = [
+        {"server": "handy-coder", "name": name, "tool_id": name,
+         "inputSchema": invoke_schema if name == "invoke_tool" else {"type": "object", "properties": {}}}
+        for name in ("get_capabilities", "get_tool_details", "invoke_tool")
+    ]
+    result = run_agent_loop(
+        prompt="Summarize a short poem.",
+        history=[{"role": "user", "content": "Summarize a short poem."}],
+        mcp_tool_schemas=schemas,
+    )
+
+    assert result["status"] == "completed"
+    functions = {item["function"]["name"]: item["function"] for item in observed["tools"]}
+    assert {
+        "mcp_handy_coder_get_capabilities", "mcp_handy_coder_get_tool_details",
+        "mcp_handy_coder_invoke_tool",
+    } <= functions.keys()
+    assert functions["mcp_handy_coder_invoke_tool"]["parameters"] == invoke_schema
+
+
+def test_plan_mode_handy_coder_exposure_is_unchanged(monkeypatch) -> None:
+    observed = {}
+    monkeypatch.setattr(
+        loop, "completion",
+        lambda **kwargs: (observed.update(kwargs) or {"choices": [{"message": {"content": "planned"}}]}),
+    )
+    schemas = [
+        {"server": "handy-coder", "name": name, "tool_id": name,
+         "inputSchema": {"type": "object", "properties": {}}}
+        for name in ("get_capabilities", "get_tool_details", "invoke_tool")
+    ]
+
+    result = run_agent_loop(
+        prompt="make a plan", history=[{"role": "user", "content": "make a plan"}],
+        mode="plan", mcp_tool_schemas=schemas,
+    )
+
+    assert result["status"] == "completed"
+    names = {item["function"]["name"] for item in observed["tools"]}
+    assert {
+        "mcp_handy_coder_get_capabilities", "mcp_handy_coder_get_tool_details",
+        "mcp_handy_coder_invoke_tool", "search_repository", "generate_plan",
+    } <= names
+
+
 def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     observed: dict[str, object] = {}
 
@@ -1212,6 +1306,91 @@ def test_invoke_tool_validates_envelope_and_enriches_schema_failures(monkeypatch
     assert "operational_failure" in tool_results[5]
 
 
+def test_invalid_invoke_envelope_does_not_poison_corrected_empty_arguments(monkeypatch) -> None:
+    calls = []
+    requests = 0
+
+    def fake_completion(**kwargs):
+        nonlocal requests
+        del kwargs
+        requests += 1
+        if requests == 1:
+            return {"choices": [{"message": {"tool_calls": [
+                {"id": "bad-envelope", "type": "function", "function": {
+                    "name": "invoke_tool",
+                    "arguments": '{"tool_name":"inspect","arguments":"{}"}',
+                }},
+                {"id": "correct-envelope", "type": "function", "function": {
+                    "name": "invoke_tool",
+                    "arguments": '{"tool_name":"inspect","arguments":{}}',
+                }},
+            ]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="inspect", history=[{"role": "user", "content": "inspect"}],
+        mcp_tools=["invoke_tool"],
+        tool_executor=lambda name, args: calls.append((name, args)) or {"ok": True},
+    )
+
+    assert result["status"] == "completed"
+    assert calls == [("invoke_tool", {"tool_name": "inspect", "arguments": {}})]
+    tool_results = [item["content"] for item in result["history"] if item.get("role") == "tool"]
+    assert "invalid_invoke_tool_envelope" in tool_results[0]
+    assert '"ok": true' in tool_results[1]
+
+
+def test_published_handy_coder_invoke_alias_uses_proxy_envelope(monkeypatch) -> None:
+    observed = {}
+    calls = []
+    requests = 0
+    published_names = set()
+
+    def fake_completion(**kwargs):
+        nonlocal requests
+        requests += 1
+        observed.update(kwargs)
+        if requests == 1:
+            published_names.update(
+                tool["function"]["name"] for tool in kwargs.get("tools", [])
+            )
+            return {"choices": [{"message": {"tool_calls": [
+                {
+                    "id": "alias-invalid", "type": "function",
+                    "function": {"name": "mcp_handy_coder_invoke_tool", "arguments": "{}"},
+                },
+                {
+                    "id": "alias-call", "type": "function",
+                    "function": {
+                        "name": "mcp_handy_coder_invoke_tool",
+                        "arguments": json.dumps({"tool_name": "read_files", "arguments": {"path": "x"}}),
+                    },
+                },
+            ]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="use invoke_tool to read files from x", history=[{"role": "user", "content": "use invoke_tool to read files from x"}],
+        mcp_tool_schemas=[{
+            "server": "handy-coder", "name": "invoke_tool",
+            "tool_id": '["handy-coder","invoke_tool"]',
+            "inputSchema": {"type": "object"},
+        }],
+        tool_executor=lambda name, args: calls.append((name, args)) or {"ok": True},
+        is_parent_agent=False,
+    )
+
+    assert "mcp_handy_coder_invoke_tool" in published_names
+    assert calls == [(
+        '["handy-coder","invoke_tool"]',
+        {"tool_name": "read_files", "arguments": {"path": "x"}},
+    )]
+    tool_results = [item["content"] for item in result["history"] if item.get("role") == "tool"]
+    assert any("invalid_invoke_tool_envelope" in content for content in tool_results)
+
+
 def test_invoke_tool_keeps_validation_error_when_details_lookup_fails(monkeypatch) -> None:
     calls = []
 
@@ -1278,6 +1457,73 @@ def test_failed_invoke_tool_retry_guard_recovers_from_job_history(monkeypatch) -
     assert second["status"] == "completed"
     assert len(dispatches) == 1
     assert any("duplicate_failed_call" in item.get("content", "") for item in second["history"] if item.get("role") == "tool")
+
+
+def test_timeout_allows_one_identical_retry_across_history_reentry(monkeypatch) -> None:
+    dispatches = []
+    requests = 0
+
+    def fake_completion(**kwargs):
+        nonlocal requests
+        del kwargs
+        requests += 1
+        if requests not in {1, 3, 5}:
+            return {"choices": [{"message": {"content": "done"}}]}
+        return {"choices": [{"message": {"tool_calls": [{
+            "id": f"call-{requests}", "type": "function", "function": {
+                "name": "invoke_tool",
+                "arguments": '{"tool_name":"read_files","arguments":{"path":"x"}}',
+            },
+        }]}}]}
+
+    def execute(name, args):
+        dispatches.append((name, args))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    history = [{"role": "user", "content": "read"}]
+    first = run_agent_loop(prompt="read", history=history, mcp_tools=["invoke_tool"], tool_executor=execute)
+    second = run_agent_loop(prompt="read", history=first["history"], mcp_tools=["invoke_tool"], tool_executor=execute)
+    third = run_agent_loop(prompt="read", history=second["history"], mcp_tools=["invoke_tool"], tool_executor=execute)
+
+    assert len(dispatches) == 2
+    assert any("duplicate_failed_call" in item.get("content", "") for item in third["history"] if item.get("role") == "tool")
+
+
+def test_unknown_invoke_target_is_blocked_after_unavailable_result(monkeypatch) -> None:
+    dispatches = []
+    requests = 0
+
+    def fake_completion(**kwargs):
+        nonlocal requests
+        del kwargs
+        requests += 1
+        if requests not in {1, 3}:
+            return {"choices": [{"message": {"content": "done"}}]}
+        argument_value = 1 if requests == 1 else 2
+        return {"choices": [{"message": {"tool_calls": [
+            {"id": f"unknown-{requests}", "type": "function", "function": {
+                "name": "invoke_tool",
+                "arguments": json.dumps({"tool_name": "missing_action", "arguments": {"x": argument_value}}),
+            }},
+        ]}}]}
+
+    def execute(name, args):
+        dispatches.append((name, args))
+        return {"error": "Unknown tool", "error_code": "unknown_tool"}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    first = run_agent_loop(
+        prompt="use missing action", history=[{"role": "user", "content": "use missing action"}],
+        mcp_tools=["invoke_tool"], tool_executor=execute,
+    )
+    result = run_agent_loop(
+        prompt="use missing action", history=first["history"],
+        mcp_tools=["invoke_tool"], tool_executor=execute,
+    )
+
+    assert len(dispatches) == 1
+    assert any("duplicate_failed_call" in item.get("content", "") for item in result["history"] if item.get("role") == "tool")
 
 
 def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
@@ -1517,12 +1763,60 @@ def test_initial_effort_escalates_for_complex_work_and_verification_requires_mat
     assert _verification_item_supported("Commit created", [("git_manage", {"action": "commit"}, '{"commit":"abc123"}')])
     commit_only = [("git_manage", {"action": "commit"}, '{"commit":"abc123"}')]
     assert not _verification_item_supported("Working tree is clean", commit_only)
+    commit_with_clean_state = [(
+        "git_manage",
+        {"action": "commit"},
+        '{"exit_code": 0, "commit": "79b17c6", '
+        '"uncommitted_changes": {"staged": [], "unstaged": [], "untracked_files": []}}',
+    )]
+    assert _verification_item_supported("Working tree is clean", commit_with_clean_state)
+    commit_partial = [(
+        "git_manage",
+        {"action": "commit"},
+        '{"exit_code": 0, "uncommitted_changes": {"staged": [], "unstaged": []}}',
+    )]
+    assert not _verification_item_supported("Working tree is clean", commit_partial)
+    commit_nonzero = [(
+        "git_manage",
+        {"action": "commit"},
+        '{"exit_code": 1, "uncommitted_changes": {"staged": [], "unstaged": [], "untracked_files": []}}',
+    )]
+    assert not _verification_item_supported("Working tree is clean", commit_nonzero)
+    commit_dirty = [(
+        "git_manage",
+        {"action": "commit"},
+        '{"exit_code": 0, "commit": "79b17c6", '
+        '"uncommitted_changes": {"staged": ["foo.py"], "unstaged": [], "untracked_files": []}}',
+    )]
+    assert not _verification_item_supported("Working tree is clean", commit_dirty)
     clean_status = [("git_manage", {"action": "status"}, '{"status":"clean","changes":[]}')]
     assert _verification_item_supported("Working tree is clean", clean_status)
     assert not _verification_item_supported(
         "Working tree is clean",
         [("git_manage", {"action": "status"}, '{"message":"working tree is not clean"}')],
     )
+
+
+@pytest.mark.parametrize("result,expected", [
+    (
+        {"exit_code": 0, "uncommitted_changes": {"staged": [], "unstaged": [], "untracked_files": []}},
+        "clean",
+    ),
+    (
+        {"exit_code": 0, "uncommitted_changes": {"staged": ["foo.py"], "unstaged": [], "untracked_files": []}},
+        "dirty",
+    ),
+    ({"exit_code": 0, "commit": "abc123"}, "unknown"),
+    ({"exit_code": 0, "uncommitted_changes": None}, "unknown"),
+    ({"exit_code": 0, "uncommitted_changes": {"staged": [], "unstaged": []}}, "unknown"),
+    ({"exit_code": 1, "uncommitted_changes": {"staged": [], "unstaged": [], "untracked_files": []}}, "unknown"),
+    ("raw string result", "unknown"),
+    (None, "unknown"),
+])
+def test_evaluate_commit_cleanliness(result, expected) -> None:
+    from agent_backend.app.agent.loop import evaluate_commit_cleanliness
+
+    assert evaluate_commit_cleanliness(result) == expected
 
 
 def test_complex_initial_request_escalates_effort(monkeypatch) -> None:
