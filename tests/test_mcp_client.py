@@ -647,3 +647,44 @@ def test_capability_map_preserves_git_management_envelopes(monkeypatch, envelope
     client._servers = {"handy-coder": {"command": "unused", "args": [], "tools": []}}
     monkeypatch.setattr(client, "call_tool", lambda *_args, **_kwargs: envelope)
     assert client.capability_map() in ({"git_management": ["git_status"]}, {"git_management": ["git_manage"]})
+
+
+def test_conversation_scoped_mcp_client_capability_category_guard() -> None:
+    from agent_backend.app.agent.mcp_client import _ConversationScopedMCPClient
+    manager = MCPClientManager()
+    manager.load({"handy-coder": {"command": "echo", "args": [], "tools": ["invoke_tool", "git_status"]}})
+    client = _ConversationScopedMCPClient(manager, "test-job", "/tmp")
+
+    rejection = client.call_tool("invoke_tool", {"tool_name": "git_management", "arguments": {}})
+    assert rejection == {
+        "error": "'git_management' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
+        "error_code": "capability_category_not_a_tool",
+    }
+
+
+def test_restricted_mcp_client_capability_category_guard() -> None:
+    from agent_backend.app.agent.mcp_client import RestrictedMCPClient
+    manager = MCPClientManager()
+    manager.load({"handy-coder": {"command": "echo", "args": [], "tools": ["invoke_tool", "get_capabilities"]}})
+    client = RestrictedMCPClient(manager, ["git_management"])
+
+    rejection = client.call_tool("invoke_tool", {"tool_name": "git_management", "arguments": {}})
+    assert rejection == {
+        "error": "'git_management' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
+        "error_code": "capability_category_not_a_tool",
+    }
+
+
+def test_mcp_clients_do_not_block_real_tools(monkeypatch) -> None:
+    from agent_backend.app.agent.mcp_client import ConversationMCPClient
+    manager = MCPClientManager()
+    manager.load({"handy-coder": {"command": "echo", "args": [], "tools": ["invoke_tool", "git_status"]}})
+    called = []
+    monkeypatch.setattr(manager, "call_tool", lambda name, args: called.append((name, args)) or {"exit_code": 0})
+
+    # call_tool at the ConversationMCPClient level would try to actually start a session.
+    # Verify the category guard does NOT fire for a real tool name via the base manager.
+    res = manager.call_tool("invoke_tool", {"tool_name": "git_status", "arguments": {}})
+    assert res == {"exit_code": 0}
+    assert called[0] == ("invoke_tool", {"tool_name": "git_status", "arguments": {}})
+

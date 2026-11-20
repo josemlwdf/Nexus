@@ -35,7 +35,11 @@ from .native_tool_registry import (
 from .tools.question import validate_question_arguments
 from .tools.task_context import validate_task_context_arguments
 from .execution_context import select_instruction_modules, select_task_tools
-from .tool_names import normalize_handy_coder_tool_name as _normalize_handy_coder_tool_name
+from .tool_names import (
+    category_tool_rejection,
+    is_capability_category,
+    normalize_handy_coder_tool_name as _normalize_handy_coder_tool_name,
+)
 
 HANDY_CODER_PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
@@ -1118,7 +1122,7 @@ def _failed_nested_call_keys(messages: list[dict[str, Any]]) -> dict[tuple[str, 
                 continue
             stage = parsed_result.get("failure_stage")
             code = str(parsed_result.get("error_code", ""))
-            if stage == "wrapper_validation" or code == "invalid_invoke_tool_envelope":
+            if stage == "wrapper_validation" or code in {"invalid_invoke_tool_envelope", "capability_category_not_a_tool"}:
                 continue
             if _is_tool_result_failure(results[str(call["id"])]):
                 key = (target, _canonical_arguments(arguments))
@@ -1316,6 +1320,14 @@ def _maybe_auto_record_context(
         result = {"result": result}
     patch: dict[str, Any] = {}
     if failed:
+        if (
+            isinstance(result, dict)
+            and (
+                result.get("error_code") == "capability_category_not_a_tool"
+                or "is a capability category, not a runtime tool" in str(result.get("error") or "")
+            )
+        ):
+            return None
         error_msg = str(result.get("error") or result.get("message") or "")
         if error_msg:
             blocker = f"{tool_name}: {error_msg[:200]}"
@@ -2291,6 +2303,8 @@ def run_agent_loop(
                                         "error": "invoke_tool requires a non-empty string tool_name and object arguments",
                                         "error_code": "invalid_invoke_tool_envelope",
                                     }
+                                elif is_capability_category(target.strip()):
+                                    result = category_tool_rejection(target.strip())
                                 else:
                                     target = target.strip()
                                     retry_key = (target, _canonical_arguments(nested_args))
@@ -2389,7 +2403,11 @@ def run_agent_loop(
                         result: dict = {"error": str(exc).strip() or type(exc).__name__}
                     effective_tool_name, nested_arguments, proxy_name = _extract_tool_call_info(call)
                     failed = _is_tool_result_failure({"content": result})
-                    if failed and isinstance(result, dict):
+                    _is_category_rejection = (
+                        isinstance(result, dict)
+                        and result.get("error_code") == "capability_category_not_a_tool"
+                    )
+                    if failed and isinstance(result, dict) and not _is_category_rejection:
                         result = dict(result)
                         result.setdefault("failure_stage", failure_stage)
                         error_text = str(result.get("error", "")).casefold()
@@ -2398,6 +2416,7 @@ def run_agent_loop(
                     if (
                         failed and failure_stage == "dispatch"
                         and proxy_name == "invoke_tool" and effective_tool_name
+                        and not _is_category_rejection
                         and not (
                             isinstance(result, dict)
                             and result.get("error_code") == "schema_feedback_required"
@@ -2414,7 +2433,7 @@ def run_agent_loop(
                             or "unknown tool" in str(result.get("error", "")).casefold()
                         ):
                             failed_nested_calls[(effective_tool_name, "*")] = 2
-                    if isinstance(result, dict) and (
+                    if isinstance(result, dict) and not _is_category_rejection and (
                         bool(result.get("error"))
                         or str(result.get("status", "")).lower() in {"error", "failed"}
                     ):

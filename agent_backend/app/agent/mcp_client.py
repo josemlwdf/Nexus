@@ -11,6 +11,12 @@ import threading
 from contextlib import AsyncExitStack
 from typing import Any, Literal
 
+from .tool_names import (
+    category_tool_rejection,
+    is_capability_category,
+    normalize_handy_coder_tool_name,
+)
+
 try:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -524,6 +530,10 @@ class ConversationMCPClient:
         handy_name = self._handy_name()
         tool_name = parsed[1] if isinstance(parsed, list) and len(parsed) == 2 else name
         server_name = parsed[0] if isinstance(parsed, list) and len(parsed) == 2 else None
+        if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
+            target = arguments.get("tool_name") if isinstance(arguments, dict) else None
+            if is_capability_category(target):
+                return category_tool_rejection(str(target).strip())
         if handy_name and (server_name == handy_name or (server_name is None and tool_name in self._configured_handy_tools())):
             self.start()
             if self._session is None:
@@ -541,6 +551,9 @@ class ConversationMCPClient:
                     item["tools"] = sorted(discovered)
                     item["discovery"] = "live"
         return configs
+
+
+_ConversationScopedMCPClient = ConversationMCPClient
 
 
 class RestrictedMCPClient:
@@ -683,6 +696,10 @@ class RestrictedMCPClient:
         if server_name and str(server_name).casefold() == "handy-coder":
             if tool_name not in self.PROXY_TOOLS:
                 raise PermissionError("Handy Coder tool is not exposed to child agents")
+            if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
+                target = self._target_tool(arguments) if isinstance(arguments, dict) else None
+                if is_capability_category(target):
+                    return category_tool_rejection(str(target).strip())
             if tool_name == "get_capabilities":
                 requested = arguments.get("categories")
                 if requested is None:

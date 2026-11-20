@@ -200,12 +200,25 @@ def _extract_relevant_tool_results(
                 str(tool_name) if normalize_handy_coder_tool_name(event_tool) == "invoke_tool"
                 else event_tool or str(tool_name)
             )
-            effective_args = event.get("arguments") if event and isinstance(event.get("arguments"), dict) else raw_args
+            # Persisted tool events can predate the assistant envelope, and
+            # therefore contain no arguments or only a partial copy.  Keep
+            # the assistant call as the base and let non-empty persisted
+            # values supplement it.
+            effective_args = dict(raw_args)
+            event_args = event.get("arguments") if event else None
+            if isinstance(event_args, dict):
+                if isinstance(event_args.get("tool_input"), dict):
+                    event_args = event_args["tool_input"]
+                elif isinstance(event_args.get("arguments"), dict):
+                    event_args = event_args["arguments"]
+                for key, value in event_args.items():
+                    if value not in (None, "", {}, []):
+                        effective_args[key] = value
             entry: dict[str, Any] = {
                 "tool": effective_tool,
                 "wrapper": (event.get("wrapper_name") if event else None) or
                            (wrapper_name if normalize_handy_coder_tool_name(wrapper_name) == "invoke_tool" else None),
-                "action": str((effective_args or {}).get("action") or "") or None,
+                "action": _normalized_action(effective_args),
                 "arguments": effective_args or {},
                 "args": effective_args or {},
                 "tool_call_id": str(tool_call_id) if tool_call_id else None,
@@ -216,7 +229,7 @@ def _extract_relevant_tool_results(
             event_status = event.get("status") if event else None
             status = event_status if event_status in {"ERROR", "SUCCESS"} else (
                 "UNKNOWN" if output is None else
-                ("ERROR" if _is_tool_failure({"content": output}) else "SUCCESS")
+                ("ERROR" if _is_tool_failure({"output": output}) else "SUCCESS")
             )
             entry["status"] = status
             entry["call_status"] = status
@@ -251,8 +264,29 @@ def _extract_issue_sections(
             sections[section].append(item)
 
     tc = task_context or {}
+    def is_category_lookup_rejection(item: Any) -> bool:
+        if isinstance(item, str):
+            text = item
+            code = ""
+            try:
+                parsed = json.loads(item)
+                if isinstance(parsed, dict):
+                    code = str(parsed.get("error_code") or "")
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(item, dict):
+            code = str(item.get("error_code") or _structured_error_code(item) or "")
+            text = " ".join(str(item.get(k) or "") for k in ("output", "error", "message", "result", "issue"))
+        else:
+            return False
+        if code.strip().casefold() == "capability_category_not_a_tool":
+            return True
+        return "is a capability category, not a runtime tool" in text.casefold()
+
     for source, state in (("contract", contract), ("task_context", tc)):
         for item in state.get("blockers") or []:
+            if is_category_lookup_rejection(item):
+                continue
             add("active_blockers", item, source)
         for item in state.get("pending_work") or []:
             if isinstance(item, str) and item.strip().casefold() == _LEGACY_PENDING_PLACEHOLDER:
@@ -308,7 +342,45 @@ def _extract_issue_sections(
             return False
         return any(word in output.casefold() for word in errors)
 
+    def successful(result: dict[str, Any]) -> bool:
+        if result.get("call_status") in {"ERROR", "SUCCESS"}:
+            return result["call_status"] == "SUCCESS"
+        return not is_error(result) and bool(result.get("output")) and (
+            structured_success(result)
+            or any(word in str(result.get("output")).casefold() for word in success_signals)
+        )
+
+    def effective_tool(result: dict[str, Any]) -> str:
+        return str(normalize_handy_coder_tool_name(result.get("tool") or "")).strip().casefold()
+
+    def same_tool_and_action(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        return (effective_tool(left) == effective_tool(right)
+                and _normalized_action(left) == _normalized_action(right))
+
+    def capability_recovery(result: dict[str, Any], later_calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if _structured_error_code(result) != "unknown_tool":
+            return None
+        category = effective_tool(result)
+        for discovery_index, discovery in enumerate(later_calls):
+            if effective_tool(discovery) not in {"get_capabilities", "capabilities"} or not successful(discovery):
+                continue
+            memberships = _capability_memberships(discovery)
+            tools = memberships.get(category, set())
+            if not tools:
+                continue
+            discovery_batch = discovery.get("_call_batch")
+            for runtime in later_calls[discovery_index + 1:]:
+                if discovery_batch is not None and runtime.get("_call_batch") == discovery_batch:
+                    continue
+                if effective_tool(runtime) in {"get_capabilities", "capabilities"}:
+                    continue
+                if effective_tool(runtime) in tools and successful(runtime):
+                    return runtime
+        return None
+
     for index, result in enumerate(tool_results):
+        if is_category_lookup_rejection(result):
+            continue
         output = str(result.get("output") or "")
         error_detail = structured_error(result)
         if not is_error(result):
@@ -317,17 +389,9 @@ def _extract_issue_sections(
         later_calls = [later for later_index, later in enumerate(tool_results[index + 1:], index + 1)
                        if later.get("_call_batch", later_index) != current_batch]
         same_action_success = next((later for later in later_calls
-                                    if later.get("tool") == result.get("tool")
-                                    and (later.get("arguments", later.get("args", {}))
-                                         == result.get("arguments", result.get("args", {})))
-                                    and (later.get("call_status") == "SUCCESS"
-                                         if later.get("call_status") in {"ERROR", "SUCCESS"}
-                                         else not is_error(later))
-                                    and later.get("output")
-                                    and (later.get("call_status") == "SUCCESS"
-                                         or any(word in str(later.get("output")).casefold()
-                                                for word in success_signals)
-                                         or structured_success(later))), None)
+                                    if same_tool_and_action(result, later) and successful(later)), None)
+        if same_action_success is None:
+            same_action_success = capability_recovery(result, later_calls)
         issue = f"Tool '{result.get('tool', 'unknown_tool')}' error: {(error_detail or output)[:200].strip()}"
         if same_action_success:
             add("resolved_issues", issue,
@@ -340,6 +404,74 @@ def _extract_issue_sections(
             add("active_blockers", issue, "tool_result", {"failed_call": result},
                 deduplicate=False)
     return sections
+
+
+def _normalized_action(result: dict[str, Any] | Any) -> str | None:
+    """Return the action used for recovery matching, ignoring target scope."""
+    if not isinstance(result, dict):
+        return None
+    value = result.get("action")
+    if value is None:
+        args = result.get("arguments", result.get("args", {}))
+        value = args.get("action") if isinstance(args, dict) else None
+    if not isinstance(value, str):
+        return None
+    value = value.strip().casefold()
+    return value or None
+
+
+def _structured_error_code(result: dict[str, Any]) -> str | None:
+    data = _structured_result_data(str(result.get("output") or ""))
+
+    def find(value: Any) -> str | None:
+        if isinstance(value, dict):
+            code = value.get("error_code")
+            if isinstance(code, str) and code.strip():
+                return code.strip().casefold()
+            return next((found for child in value.values() if (found := find(child))), None)
+        if isinstance(value, list):
+            return next((found for child in value if (found := find(child))), None)
+        return None
+
+    return find(data)
+
+
+def _capability_memberships(result: dict[str, Any]) -> dict[str, set[str]]:
+    """Read category membership only from a successful get_capabilities result."""
+    payload = _structured_result_data(str(result.get("output") or ""))
+    if not isinstance(payload, dict):
+        return {}
+    categories = payload.get("tools", payload.get("categories", payload))
+    if isinstance(categories, list):
+        categories = {
+            item.get("name", item.get("category", item.get("id"))):
+            item.get("tools", item.get("operations", item.get("capabilities", {
+                "always_enabled": item.get("always_enabled", {}),
+                "runtime": item.get("runtime", {}),
+            })))
+            for item in categories if isinstance(item, dict)
+        }
+    if not isinstance(categories, dict):
+        return {}
+    memberships: dict[str, set[str]] = {}
+    for category, group in categories.items():
+        if not isinstance(category, str):
+            continue
+        if isinstance(group, dict) and any(key in group for key in ("runtime", "always_enabled")):
+            groups = [group.get("always_enabled"), group.get("runtime")]
+        else:
+            groups = [group]
+        names: set[str] = set()
+        for tools in groups:
+            if isinstance(tools, dict):
+                candidates = tools.keys()
+            elif isinstance(tools, list):
+                candidates = (item.get("name") if isinstance(item, dict) else item for item in tools)
+            else:
+                candidates = ()
+            names.update(str(name).strip().casefold() for name in candidates if isinstance(name, str) and name.strip())
+        memberships[category.strip().casefold()] = names
+    return memberships
 
 
 def structured_success(result: dict[str, Any]) -> bool:
@@ -360,19 +492,27 @@ def structured_success(result: dict[str, Any]) -> bool:
 
 def _structured_result_data(output: Any) -> Any:
     """Decode structured JSON results, including common MCP text envelopes."""
-    if not isinstance(output, str):
+    if isinstance(output, str):
+        try:
+            data = json.loads(output)
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(output, (dict, list)):
+        data = output
+    else:
         return None
-    try:
-        data = json.loads(output)
-    except (TypeError, ValueError):
-        return None
-    if isinstance(data, dict) and isinstance(data.get("content"), list):
-        for block in data["content"]:
-            if isinstance(block, dict) and isinstance(block.get("text"), str):
-                try:
-                    return json.loads(block["text"])
-                except (TypeError, ValueError):
-                    continue
+    if isinstance(data, dict):
+        if isinstance(data.get("content"), list):
+            for block in data["content"]:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    nested = _structured_result_data(block["text"])
+                    if nested is not None:
+                        return nested
+        for key in ("structuredContent", "structured_content", "result"):
+            if key in data:
+                nested = _structured_result_data(data[key])
+                if nested is not None:
+                    return nested
     return data
 
 

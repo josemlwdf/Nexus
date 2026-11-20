@@ -2531,3 +2531,123 @@ def test_agent_mode_subagent_rules_never_injected_from_history(monkeypatch) -> N
     assert "ASYNC EXECUTION" not in prompts_seen[0]
 
 
+@pytest.mark.parametrize("category", [
+    "git_management", "system", "file_management", "code_analysis", "build_test"
+])
+def test_invoke_tool_capability_category_guard(monkeypatch, category) -> None:
+    calls = 0
+    executed_tools = []
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "mcp_handy_coder_invoke_tool",
+                        "arguments": json.dumps({"tool_name": category, "arguments": {}}),
+                    },
+                }],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+
+    def fake_executor(name, args):
+        executed_tools.append((name, args))
+        return {"status": "ok"}
+
+    result = run_agent_loop(
+        prompt="Inspect repo",
+        history=[{"role": "user", "content": "Inspect repo"}],
+        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
+        tool_executor=fake_executor,
+    )
+
+    assert result["status"] == "completed"
+    assert len(executed_tools) == 0
+    tool_results = [
+        json.loads(item["content"])
+        for item in result["history"]
+        if item.get("role") == "tool" and item.get("tool_call_id") == "c1"
+    ]
+    assert len(tool_results) == 1
+    assert tool_results[0] == {
+        "error": f"'{category}' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
+        "error_code": "capability_category_not_a_tool",
+    }
+
+
+def test_parallel_get_capabilities_and_speculative_category_invoke(monkeypatch) -> None:
+    calls = 0
+    executed_tools = []
+    recorded_context = {}
+
+    def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "c-cap",
+                        "type": "function",
+                        "function": {
+                            "name": "mcp_handy_coder_get_capabilities",
+                            "arguments": json.dumps({"categories": ["git_management"]}),
+                        },
+                    },
+                    {
+                        "id": "c-inv",
+                        "type": "function",
+                        "function": {
+                            "name": "mcp_handy_coder_invoke_tool",
+                            "arguments": json.dumps({"tool_name": "git_management", "arguments": {}}),
+                        },
+                    },
+                ],
+            }}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Processed discovery."}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+
+    def fake_executor(name, args):
+        executed_tools.append((name, args))
+        if "get_capabilities" in name:
+            return {"capabilities": {"git_management": ["git_status"]}}
+        return {"status": "unexpected"}
+
+    def fake_context_updater(patch, checkpoint):
+        recorded_context.update(patch)
+
+    result = run_agent_loop(
+        prompt="Check status",
+        history=[{"role": "user", "content": "Check status"}],
+        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
+        tool_executor=fake_executor,
+        context_updater=fake_context_updater,
+        task_context={"blockers": []},
+    )
+
+    assert result["status"] == "completed"
+    assert len(executed_tools) == 1
+    assert "get_capabilities" in executed_tools[0][0]
+
+    tool_messages = {
+        item["tool_call_id"]: json.loads(item["content"])
+        for item in result["history"]
+        if item.get("role") == "tool"
+    }
+    assert tool_messages["c-inv"]["error_code"] == "capability_category_not_a_tool"
+    assert "is a capability category, not a runtime tool" in tool_messages["c-inv"]["error"]
+
+    assert not recorded_context.get("blockers")
+    assert not result.get("task_context", {}).get("blockers")
+
+
+

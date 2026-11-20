@@ -13,6 +13,7 @@ from .config import RuntimeConfig
 from .provider_logging import sanitize_provider_error
 from .worker import BACKEND_LOG
 from .database import (
+    classify_and_maybe_start_task,
     create_job,
     cancel_pending_question,
     delete_all_jobs,
@@ -267,15 +268,51 @@ def create_blueprint(
         if not response_text or not isinstance(response_text, str):
             return jsonify({"error": "'response' (string) is required."}), 400
 
-        # Persist a fresh prompt-scoped goal and contract synchronously before
-        # queueing the turn. Do not wait for a model classifier to decide
-        # whether old task state should be abandoned.
-        try:
-            updated_job = submit_human_response(db_path, job_id, response_text)
-        except ValueError as exc:
-            if str(exc) == "job_not_resumable":
-                return jsonify({"error": "job_not_resumable"}), 409
-            return jsonify({"error": "invalid_job_state"}), 409
+        # Classify at ingress so a running worker sees the new episode before
+        # it builds its next model request. Ambiguous or failed classification
+        # preserves the active task and the response is still queued below.
+        from .agent.goals import classify_task_turn
+
+        while True:
+            current = get_job(db_path, job_id)
+            if not current:
+                return jsonify({"error": "job_not_found"}), 404
+            classified_task_id = (current.get("active_task") or {}).get("id")
+            history_start = len(current.get("history") or [])
+            switched = False
+            try:
+                switched = classify_and_maybe_start_task(
+                    db_path, job_id, response_text,
+                    lambda objective, message: classify_task_turn(
+                        model=worker_manager.llm_model,
+                        provider=worker_manager.llm_provider,
+                        objective=objective, message=message),
+                    history_start_index=history_start,
+                )
+            except Exception:
+                # Failed classification must not consume or lose the user response.
+                pass
+            current = get_job(db_path, job_id)
+            if not current:
+                return jsonify({"error": "job_not_found"}), 404
+            task_id = (current.get("active_task") or {}).get("id")
+            if task_id != classified_task_id and not switched:
+                continue
+            if switched and (current.get("active_task") or {}).get("objective") != response_text:
+                continue
+            try:
+                updated_job = submit_human_response(
+                    db_path, job_id, response_text, expected_task_id=task_id
+                )
+                break
+            except ValueError as exc:
+                if str(exc) == "active_task_changed":
+                    # A competing response switched the task after classification.
+                    # Reclassify this response against that now active task.
+                    continue
+                if str(exc) == "job_not_resumable":
+                    return jsonify({"error": "job_not_resumable"}), 409
+                return jsonify({"error": "invalid_job_state"}), 409
 
         if not updated_job:
             return jsonify({"error": "job_not_found"}), 404

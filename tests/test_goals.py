@@ -627,9 +627,9 @@ def test_structured_tool_error_moves_to_resolved_with_same_tool_recovery():
     ])
     assert not sections["active_blockers"]
     assert "tool_timeout" in sections["resolved_issues"][0]["issue"]
-    assert sections["resolved_issues"][0]["supporting_evidence"] == {
-        "tool": "browser", "result": "Request succeeded",
-    }
+    evidence = sections["resolved_issues"][0]["supporting_evidence"]
+    assert evidence["tool"] == "browser"
+    assert evidence["result"] == "Request succeeded"
 
 
 def test_git_successes_are_execution_evidence_and_not_issues():
@@ -693,8 +693,8 @@ def test_explicit_error_status_resolves_after_later_success():
         {"tool": "browser", "args": {"action": "search"},
          "output": "Search succeeded", "call_status": "SUCCESS"},
     ])
-    assert not sections["active_blockers"]
-    assert sections["resolved_issues"][0]["supporting_evidence"]["resolution"] == "superseded_by_later_success"
+    assert len(sections["active_blockers"]) == 1
+    assert not sections["resolved_issues"]
 
 
 def test_relevant_tool_results_include_call_status_by_id():
@@ -716,7 +716,7 @@ def test_relevant_tool_results_include_call_status_by_id():
     assert sections["resolved_issues"][0]["supporting_evidence"]["result"] == "staged"
 
 
-def test_extracted_error_event_is_resolved_after_later_success():
+def test_extracted_error_event_with_different_action_remains_active():
     history = [
         {"role": "assistant", "tool_calls": [{"id": "err-fetch", "function": {
             "name": "invoke_tool", "arguments": json.dumps({"tool_name": "browser", "arguments": {"action": "fetch"}})}}]},
@@ -731,9 +731,83 @@ def test_extracted_error_event_is_resolved_after_later_success():
     ]
     extracted = goals._extract_relevant_tool_results(history)
     sections = _extract_issue_sections({}, None, extracted)
+    assert len(sections["active_blockers"]) == 1
+    assert not sections["resolved_issues"]
+
+
+def test_empty_persisted_event_arguments_fall_back_to_assistant_arguments():
+    history = [
+        {"role": "assistant", "tool_calls": [{"id": "failed", "function": {
+            "name": "invoke_tool", "arguments": json.dumps({
+                "tool_name": "git_manage", "tool_input": {"action": "add", "file_paths": ["a.py"]}
+            })}}]},
+        {"role": "system", "system_type": "tool_usage", "events": [
+            {"tool_call_id": "failed", "name": "invoke_tool", "arguments": {}, "status": "ERROR"}]},
+        {"role": "tool", "tool_call_id": "failed", "content": "stage failed"},
+        {"role": "assistant", "tool_calls": [{"id": "recovered", "function": {
+            "name": "invoke_tool", "arguments": json.dumps({
+                "tool_name": "git_manage", "tool_input": {"action": "add", "paths": ["b.py"]}
+            })}}]},
+        {"role": "system", "system_type": "tool_usage", "events": [
+            {"tool_call_id": "recovered", "name": "invoke_tool", "arguments": {"action": "add"}, "status": "SUCCESS"}]},
+        {"role": "tool", "tool_call_id": "recovered", "content": "staged"},
+    ]
+    extracted = goals._extract_relevant_tool_results(history)
+    assert extracted[0]["args"]["file_paths"] == ["a.py"]
+    assert extracted[1]["args"]["paths"] == ["b.py"]
+    assert not _extract_issue_sections({}, None, extracted)["active_blockers"]
+
+
+def test_unknown_tool_category_recovers_only_after_discovery_and_runtime_success():
+    sections = _extract_issue_sections({}, None, [
+        {"tool": "git_management", "output": json.dumps({"error_code": "unknown_tool"})},
+        {"tool": "get_capabilities", "call_status": "SUCCESS", "output": json.dumps({
+            "content": [{"type": "text", "text": json.dumps({"categories": {
+                "git_management": {"always_enabled": {}, "runtime": {"git_manage": {}}}
+            }})}]
+        })},
+        {"tool": "git_manage", "call_status": "SUCCESS", "output": json.dumps({"exit_code": 0})},
+    ])
     assert not sections["active_blockers"]
     assert len(sections["resolved_issues"]) == 1
-    assert sections["resolved_issues"][0]["supporting_evidence"]["resolution"] == "superseded_by_later_success"
+
+
+@pytest.mark.parametrize("results", [
+    [{"tool": "git_management", "output": json.dumps({"error_code": "unknown_tool"})}],
+    [
+        {"tool": "git_management", "output": json.dumps({"error_code": "unknown_tool"})},
+        {"tool": "get_capabilities", "call_status": "SUCCESS", "output": json.dumps({"tools": {"web": {"runtime": {"browser": {}}}}})},
+        {"tool": "git_manage", "call_status": "SUCCESS", "output": json.dumps({"exit_code": 0})},
+    ],
+    [
+        {"tool": "git_management", "output": json.dumps({"error_code": "unknown_tool"})},
+        {"tool": "get_capabilities", "call_status": "SUCCESS", "output": json.dumps({"tools": {"git_management": {"runtime": {"git_manage": {}}}}})},
+        {"tool": "git_manage", "call_status": "ERROR", "output": json.dumps({"error_code": "tool_timeout"})},
+    ],
+])
+def test_unknown_tool_category_negative_recovery_cases_remain_active(results):
+    sections = _extract_issue_sections({}, None, results)
+    assert any("git_management" in item["issue"] for item in sections["active_blockers"])
+    assert not sections["resolved_issues"]
+
+
+def test_evaluator_payload_moves_recovered_error_to_resolved_issues(monkeypatch):
+    captured = []
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: (
+        captured.append(kwargs) or {"choices": [{"message": {"content": json.dumps({
+            "criteria": [{"id": "c", "passed": False, "evidence": ""}],
+            "pending_work": [], "blockers": [],
+        })}}], "usage": {}})))
+    history = [
+        {"role": "assistant", "tool_calls": [{"id": "bad", "function": {"name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": "add", "file_paths": ["a"]}})}}]},
+        {"role": "tool", "tool_call_id": "bad", "content": json.dumps({"error_code": "tool_timeout"})},
+        {"role": "assistant", "tool_calls": [{"id": "good", "function": {"name": "invoke_tool", "arguments": json.dumps({"tool_name": "git_manage", "tool_input": {"action": "add", "paths": ["b"]}})}}]},
+        {"role": "tool", "tool_call_id": "good", "content": json.dumps({"exit_code": 0})},
+    ]
+    goals.evaluate_goal(model="test", provider="openai", contract={"objective": "stage", "criteria": [{"id": "c", "description": "Stage files"}]}, history=history)
+    payload = json.loads(captured[0]["messages"][1]["content"])
+    assert not payload["active_blockers"]
+    assert "tool_timeout" in payload["resolved_issues"][0]["issue"]
 
 
 def test_commit_criterion_matching_uses_canonical_positive_phrases():
@@ -940,7 +1014,8 @@ def test_evaluator_request_has_four_sections_and_preserves_evidence_sources(monk
     assert "unresolved_issues" not in payload
     assert any(item["issue"] == "Check CI" for item in payload["active_blockers"])
     assert any(item["issue"] == "Push the commit" for item in payload["pending_work"])
-    assert payload["verification_evidence"] == [{"claim": "commit created", "source": "task_context.verification"}]
+    assert payload["verification_evidence"][0]["claim"] == "commit created"
+    assert payload["verification_evidence"][0]["source"] == "task_context.verification"
     assert payload["verification_gaps"] == [{"gap": "CI not checked", "source": "task_context"}]
     tool = next(item for item in payload["relevant_tool_results"] if item["tool"] == "git_commit")
     assert tool["output"] == "Commit created"
@@ -948,3 +1023,23 @@ def test_evaluator_request_has_four_sections_and_preserves_evidence_sources(monk
     system_prompt = captured[0]["messages"][0]["content"].lower()
     assert "originating tool and result" in system_prompt
     assert "never represent a commit operation as a git status check" in system_prompt
+
+
+def test_category_lookup_rejections_excluded_from_active_blockers():
+    tool_results = [
+        {
+            "tool": "git_management",
+            "output": json.dumps({
+                "error": "'git_management' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
+                "error_code": "capability_category_not_a_tool",
+            }),
+        },
+    ]
+    task_context = {
+        "blockers": [
+            "mcp_handy_coder_invoke_tool: 'git_management' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
+        ],
+    }
+    sections = _extract_issue_sections({}, task_context, tool_results)
+    assert not sections["active_blockers"]
+

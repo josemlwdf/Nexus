@@ -15,7 +15,11 @@ from copy import deepcopy
 from typing import Any
 
 from .agent.mcp_client import MCPClientManager
-from .agent.tool_names import normalize_handy_coder_tool_name
+from .agent.tool_names import (
+    category_tool_rejection,
+    is_capability_category,
+    normalize_handy_coder_tool_name,
+)
 from .database import (
     consume_steering_messages,
     finalize_job_or_continue,
@@ -103,6 +107,8 @@ def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) 
                 nested_arguments = None
         if not isinstance(nested_arguments, dict):
             return {"error": "Handy Coder arguments must be an object", "error_code": "plan_mode_read_only"}
+    if is_capability_category(operation):
+        return category_tool_rejection(str(operation).strip())
     if operation not in PLAN_MODE_READ_ONLY_HANDY_TOOLS:
         return _deny_plan_mode_tool(name, arguments)
     return client.call_tool(name, arguments)
