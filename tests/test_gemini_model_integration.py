@@ -227,7 +227,7 @@ def test_gemini_via_nexus_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             )
             job_id = post.get_json()["job_id"]
 
-            deadline = time.monotonic() + 120
+            deadline = time.monotonic() + 240
             job: dict = {}
             while time.monotonic() < deadline:
                 resp = client.get(f"/jobs/{job_id}")

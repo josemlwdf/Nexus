@@ -1278,10 +1278,12 @@ def _criteria_from_prompt(prompt: str) -> list[str]:
 
 
 def _task_context_for_prompt(context: dict[str, Any], prompt: str) -> dict[str, Any]:
+    """Start prompt-scoped progress fields from the newly received user turn."""
     goal = str(prompt or "").strip()
     refreshed = dict(context or empty_task_context())
     refreshed["goal"] = goal
     refreshed["acceptance_criteria"] = _criteria_from_prompt(goal)
+    refreshed["completed_work"] = []
     return refreshed
 
 
@@ -1476,25 +1478,20 @@ def submit_human_response(
         context = _task_context_for_prompt(
             json.loads(job.get("task_context") or "{}"), response_text
         )
+        previous_contract = json.loads(job.get("goal_contract") or "{}")
+        previous_criteria = previous_contract.get("criteria") or []
+        if previous_criteria:
+            active.setdefault("turn_history", []).append({
+                "criteria": previous_criteria,
+                "archived_at": _utc_now_iso(),
+            })
+        contract = _initial_goal_contract(response_text)
+        active["objective"] = response_text.strip()
         active["task_context"] = {
             key: value for key, value in context.items() if key != "project_facts"
         }
-        contract = json.loads(job.get("goal_contract") or "{}")
+        active["goal_contract"] = contract
         active["turn_state"] = {"stale_goal_warning_cleared": False}
-        import re
-        actionable_verbs = {"commit", "push", "modify", "change", "update", "refactor", "implement",
-                            "fix", "investigate", "check", "run", "test", "revert", "delete",
-                            "remove", "add", "create", "move"}
-        if set(re.findall(r"[a-z]+", response_text.casefold())) & actionable_verbs:
-            criteria = list(contract.get("criteria") or [])
-            passed = [item for item in criteria if isinstance(item, dict) and item.get("status") == "passed"]
-            if passed:
-                active.setdefault("turn_history", []).append({"criteria": passed, "archived_at": _utc_now_iso()})
-            unresolved = [item for item in criteria if not isinstance(item, dict) or item.get("status") != "passed"]
-            unresolved.append({"id": f"turn_{uuid.uuid4().hex[:12]}", "description": response_text.strip(),
-                               "status": "pending", "evidence": None})
-            contract["criteria"] = unresolved
-            active["goal_contract"] = contract
         conn.execute("UPDATE jobs SET task_context=?,active_task=?,goal_contract=? WHERE id=?",
                      (json.dumps(context, ensure_ascii=False), json.dumps(active, ensure_ascii=False),
                       json.dumps(contract, ensure_ascii=False), job_id))
@@ -1628,17 +1625,22 @@ def consume_steering_messages(
         ).fetchone()["task_context"] or "{}")
         context = _task_context_for_prompt(context, rows[-1]["content"])
         active_row = conn.execute(
-            "SELECT active_task FROM jobs WHERE id=?", (job_id,)
+            "SELECT active_task,goal_contract FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
         active = json.loads(active_row["active_task"] or "{}")
+        contract = _initial_goal_contract(rows[-1]["content"])
+        active["objective"] = str(rows[-1]["content"] or "").strip()
+        active["goal_contract"] = contract
+        active["turn_state"] = {"stale_goal_warning_cleared": False}
         active["task_context"] = {
             key: value for key, value in context.items() if key != "project_facts"
         }
         updated_history = _history_without_internal_control(history) + messages
         conn.execute(
-            "UPDATE jobs SET history = ?, task_context = ?, active_task = ?, updated_at = ? WHERE id = ?",
+            "UPDATE jobs SET history = ?, task_context = ?, active_task = ?, goal_contract = ?, updated_at = ? WHERE id = ?",
             (json.dumps(updated_history), json.dumps(context, ensure_ascii=False),
-             json.dumps(active, ensure_ascii=False), _utc_now_iso(), job_id),
+             json.dumps(active, ensure_ascii=False), json.dumps(contract, ensure_ascii=False),
+             _utc_now_iso(), job_id),
         )
         conn.executemany(
             "DELETE FROM steering_messages WHERE id = ?",

@@ -535,14 +535,26 @@ def _provider_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     keys, so only standard message fields are sent.
     """
     provider_messages: list[dict[str, Any]] = []
+    seen_conversation = False
     for message in messages:
         if not isinstance(message, dict) or message.get("system_type") == "tool_usage":
             continue
+        role = message.get("role")
+        if role != "system":
+            seen_conversation = True
         provider_message: dict = {
             key: value
             for key, value in message.items()
             if key in _PROVIDER_MESSAGE_FIELDS
         }
+        # Non-leading system messages (events/feedback inserted after conversation has begun)
+        # break strict user/assistant alternating providers like Gemini and Anthropic.
+        # Normalize them to user messages with a [System] prefix so they are valid turns.
+        if role == "system" and seen_conversation:
+            provider_message["role"] = "user"
+            content = provider_message.get("content")
+            if isinstance(content, str) and not content.startswith("[System"):
+                provider_message["content"] = f"[System] {content}"
         # LiteLLM's legacy field is often serialized as null alongside modern
         # tool_calls. Omitting null protocol fields keeps requests lean and
         # avoids sending meaningless compatibility data back to providers.
@@ -1646,6 +1658,7 @@ def run_agent_loop(
                             limit=context_limit,
                             tools=request_tools or None,
                         )
+                    request_messages = _provider_messages(request_messages)
                     validate_conversation_history(request_messages, task_context=active_context)
                     completion_kwargs["messages"] = request_messages
                     if first_main_request_pending and thinking_level is None:
