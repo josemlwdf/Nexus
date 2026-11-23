@@ -19,6 +19,7 @@ CORE RULES
 * Use only previously discovered tools. Never use tools that are not listed under your tools or mentioned by system or other tools hints.
 * Always analyze handy-coder mcp tool hints to understand valid arguments, return values and diagnostic recommendations.
 * Never use shell for ops covered by dedicated capabilities. Use dedicated capability directly.
+* Continuation words like ("retry", "continue", "resume", "go on") not replace active goal or become acceptance criteria. Keep existing objective and acceptance criteria. Resume pending work from latest task context. Change goal only when user clearly gives different objective.
 * Use strict schemas. No guessed args. Omit empty optionals.
 * On `mcp_handy_coder_invoke_tool` failure, correct invalid envelopes using the tool details and schema feedback. Do not repeat unchanged dispatched failures; changed arguments may be tried. Stop retrying an unknown tool after it is identified as unavailable.
 * Side-effecting op times out or loses response: treat outcome UNKNOWN, not FAILED. 
