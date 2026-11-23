@@ -93,6 +93,149 @@ def _history_without_internal_control(history: list[dict[str, Any]]) -> list[dic
     ]
 
 
+def _event_type_for_message(message: Any) -> str:
+    if isinstance(message, dict):
+        if message.get("system_type") == "subagent_result":
+            return "subagent_result"
+        role = message.get("role")
+        if role == "user":
+            return "user_message"
+        if role == "assistant" and message.get("tool_calls"):
+            return "tool_call"
+        if role == "assistant":
+            return "assistant_message"
+        if role == "tool":
+            return "tool_result"
+    return "system_event"
+
+
+def _append_execution_event_conn(
+    conn: sqlite3.Connection,
+    job_id: str,
+    event_type: str,
+    payload: Any,
+    source: str,
+    *,
+    event_key: str | None = None,
+) -> int:
+    """Append an event while the caller owns the transaction."""
+    value = payload if isinstance(payload, dict) else {"value": payload}
+    if event_key:
+        value = {**value, "_event_key": event_key}
+        for row in conn.execute(
+            "SELECT id,payload FROM execution_events WHERE job_id=? ORDER BY sequence",
+            (job_id,),
+        ):
+            try:
+                existing = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(existing, dict) and existing.get("_event_key") == event_key:
+                return int(row["id"])
+    next_sequence = conn.execute(
+        "SELECT COALESCE(MAX(sequence), -1) + 1 FROM execution_events WHERE job_id=?",
+        (job_id,),
+    ).fetchone()[0]
+    cursor = conn.execute(
+        "INSERT INTO execution_events(job_id,sequence,event_type,payload,source,created_at) VALUES(?,?,?,?,?,?)",
+        (job_id, int(next_sequence), event_type, json.dumps(value, ensure_ascii=False), source, _utc_now_iso()),
+    )
+    return int(cursor.lastrowid)
+
+
+def append_execution_event(
+    db_path: str, job_id: str, event_type: str, payload: Any,
+    source: str = "runtime", *, event_key: str | None = None,
+) -> int | None:
+    """Append one ordered, optionally idempotent execution event."""
+    with _DB_LOCK, db_connection(db_path) as conn:
+        if not conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone():
+            return None
+        return _append_execution_event_conn(
+            conn, job_id, event_type, payload, source, event_key=event_key
+        )
+
+
+def load_execution_events(db_path: str, job_id: str) -> list[dict[str, Any]]:
+    """Load a job's append-only event stream in sequence order."""
+    with db_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id,job_id,sequence,event_type,payload,source,created_at "
+            "FROM execution_events WHERE job_id=? ORDER BY sequence",
+            (job_id,),
+        ).fetchall()
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["payload"] = json.loads(item["payload"])
+        except (TypeError, ValueError):
+            item["payload"] = {"raw": item["payload"]}
+        events.append(item)
+    return events
+
+
+def history_from_execution_events(events: list[dict[str, Any]]) -> list[Any]:
+    """Reconstruct the legacy message list from message-bearing events."""
+    history: list[Any] = []
+    for event in events:
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if not isinstance(payload, dict) or "message" not in payload:
+            continue
+        history.append(payload["message"])
+    return history
+
+
+def _event_histories_equivalent(left: Any, right: Any) -> bool:
+    if left == right:
+        return True
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    if left.get("role") != right.get("role"):
+        return False
+    if left.get("role") == "tool":
+        return left.get("tool_call_id") == right.get("tool_call_id")
+    if left.get("role") == "assistant" and left.get("tool_calls"):
+        return left.get("tool_calls") == right.get("tool_calls")
+    return False
+
+
+def _sync_history_events_conn(
+    conn: sqlite3.Connection, job_id: str, history: list[Any], source: str = "runtime"
+) -> list[int]:
+    """Append only new history messages, preserving tool-call/result groups."""
+    existing_rows = conn.execute(
+        "SELECT event_type,payload FROM execution_events WHERE job_id=? ORDER BY sequence",
+        (job_id,),
+    ).fetchall()
+    existing = history_from_execution_events([
+        {"event_type": row["event_type"], "payload": json.loads(row["payload"])}
+        for row in existing_rows
+        if _json_object_or_none(row["payload"]) is not None
+    ])
+    common = 0
+    while common < len(existing) and common < len(history) and _event_histories_equivalent(existing[common], history[common]):
+        common += 1
+    # A non-prefix rewrite is not expected from the agent loop. Preserve the
+    # append-only stream and only add a suffix that is genuinely new.
+    if common < len(existing):
+        common = len(history) if existing == history else len(existing)
+    ids: list[int] = []
+    for index, message in enumerate(history[common:], common):
+        ids.append(_append_execution_event_conn(
+            conn, job_id, _event_type_for_message(message), {"message": message}, source,
+            event_key=f"history:{index}:{json.dumps(message, sort_keys=True, ensure_ascii=False)}",
+        ))
+    return ids
+
+
+def _json_object_or_none(raw: Any) -> Any:
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 @contextmanager
 def db_connection(db_path: str) -> None:
     """Db connection function."""
@@ -333,6 +476,44 @@ def init_db(db_path: str) -> None:
         conn.execute("""UPDATE model_requests SET total_tokens=
             COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
             WHERE total_tokens IS NULL AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)""")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS execution_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(job_id, sequence)
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_execution_events_job_sequence "
+            "ON execution_events(job_id, sequence)"
+        )
+        # Idempotent best-effort legacy history backfill
+        jobs_to_backfill = conn.execute(
+            "SELECT id, history, created_at FROM jobs "
+            "WHERE id NOT IN (SELECT DISTINCT job_id FROM execution_events)"
+        ).fetchall()
+        for b_row in jobs_to_backfill:
+            b_job_id = b_row["id"]
+            raw_history = b_row["history"]
+            if not raw_history:
+                continue
+            try:
+                messages = json.loads(raw_history)
+                if isinstance(messages, list):
+                    for seq, msg in enumerate(messages):
+                        e_type = _event_type_for_message(msg)
+                        conn.execute(
+                            "INSERT OR IGNORE INTO execution_events(job_id, sequence, event_type, payload, source, created_at) "
+                            "VALUES (?, ?, ?, ?, 'legacy_history', ?)",
+                            (b_job_id, seq, e_type, json.dumps({"message": msg}, ensure_ascii=False), b_row["created_at"] or _utc_now_iso())
+                        )
+            except Exception:
+                continue
 
 
 def create_job(db_path: str, prompt: str, thinking_level: str | None = None, workspace_root: str = "/", mode: str = "agent") -> dict[str, Any]:
@@ -372,6 +553,10 @@ def create_job(db_path: str, prompt: str, thinking_level: str | None = None, wor
             """,
             (job_id, "queued", prompt, json.dumps(history), None, None, json.dumps(task_context), initial_thinking_level, mode, workspace_root, json.dumps(goal_contract), json.dumps(session_context), json.dumps(active_task), now, now),
         )
+        _append_execution_event_conn(
+            conn, job_id, "user_message", {"message": history[0]}, "runtime",
+            event_key="history:0",
+        )
 
     return {
         "id": job_id,
@@ -406,9 +591,13 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     """Get job function."""
     with db_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-
-    if not row:
-        return None
+        if not row:
+            return None
+        events_rows = conn.execute(
+            "SELECT id,job_id,sequence,event_type,payload,source,created_at "
+            "FROM execution_events WHERE job_id=? ORDER BY sequence",
+            (job_id,),
+        ).fetchall()
 
     job = dict(row)
     job["history"] = json.loads(job["history"] or "[]")
@@ -683,6 +872,7 @@ def append_subagent_summary(
             "UPDATE jobs SET history=?,task_context=?,status=?,updated_at=? WHERE id=?",
             (json.dumps(history), json.dumps(task_context, ensure_ascii=False), next_status, _utc_now_iso(), parent_job_id),
         )
+        _sync_history_events_conn(conn, parent_job_id, history, source="subagent")
         return True
 
 
@@ -697,6 +887,7 @@ def delete_job(db_path: str, job_id: str) -> bool:
         conn.execute("DELETE FROM execution_registry_sequences WHERE conversation_id = ?", (job_id,))
         conn.execute("DELETE FROM steering_messages WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM model_requests WHERE job_id = ?", (job_id,))
+        conn.execute("DELETE FROM execution_events WHERE job_id = ?", (job_id,))
         cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
     return cursor.rowcount > 0
 
@@ -1127,6 +1318,7 @@ def delete_all_jobs(db_path: str) -> int:
         conn.execute("DELETE FROM execution_registry_history")
         conn.execute("DELETE FROM execution_registry")
         conn.execute("DELETE FROM execution_registry_sequences")
+        conn.execute("DELETE FROM execution_events")
         conn.execute("DELETE FROM steering_messages")
         conn.execute("DELETE FROM model_requests")
         cursor = conn.execute("DELETE FROM jobs")
@@ -1235,6 +1427,8 @@ def update_job(
     question_json = json.dumps(pending_question) if pending_question is not None else None
 
     with _DB_LOCK, db_connection(db_path) as conn:
+        current_row = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        old_status = current_row["status"] if current_row else None
         conn.execute(
             """
             UPDATE jobs
@@ -1252,6 +1446,14 @@ def update_job(
             (status, history_json, output, error, question_json, pending_tool_call_id, int(update_thinking_level), thinking_level, int(update_thinking_level), now, job_id),
         )
         conn.execute("UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?", (now, now, status, error, job_id, job_id))
+        if history is not None:
+            _sync_history_events_conn(conn, job_id, _history_without_internal_control(history), source="runtime")
+        if old_status is not None and old_status != status:
+            _append_execution_event_conn(
+                conn, job_id, "status_change",
+                {"old_status": old_status, "new_status": status, "output": output, "error": error},
+                source="runtime",
+            )
 
 
 def empty_task_context() -> dict[str, Any]:
@@ -1307,6 +1509,11 @@ def update_task_context(db_path: str, job_id: str, context: dict[str, Any], chec
             session["project_facts"] = list(context.get("project_facts") or [])
             conn.execute("UPDATE jobs SET session_context=? WHERE id=?",
                          (json.dumps(session, ensure_ascii=False), job_id))
+        _append_execution_event_conn(
+            conn, job_id, "context_update",
+            {"context": context, "checkpoint": checkpoint},
+            source="runtime",
+        )
 
 
 def update_session_context(db_path: str, job_id: str, context: dict[str, Any]) -> None:
@@ -1476,23 +1683,26 @@ def submit_human_response(
         context = _task_context_for_prompt(
             json.loads(job.get("task_context") or "{}"), response_text
         )
-        previous_contract = json.loads(job.get("goal_contract") or "{}")
-        previous_criteria = previous_contract.get("criteria") or []
-        if previous_criteria:
-            active.setdefault("turn_history", []).append({
-                "criteria": previous_criteria,
-                "archived_at": _utc_now_iso(),
-            })
-        contract = _initial_goal_contract(response_text)
-        active["objective"] = response_text.strip()
         active["task_context"] = {
             key: value for key, value in context.items() if key != "project_facts"
         }
-        active["goal_contract"] = contract
+        contract = json.loads(job.get("goal_contract") or "{}")
         active["turn_state"] = {"stale_goal_warning_cleared": False}
-        conn.execute("UPDATE jobs SET task_context=?,active_task=?,goal_contract=? WHERE id=?",
-                     (json.dumps(context, ensure_ascii=False), json.dumps(active, ensure_ascii=False),
-                      json.dumps(contract, ensure_ascii=False), job_id))
+        import re
+        actionable_verbs = {"commit", "push", "modify", "change", "update", "refactor", "implement",
+                            "fix", "investigate", "check", "run", "test", "revert", "delete",
+                            "remove", "add", "create", "move"}
+        if set(re.findall(r"[a-z]+", response_text.casefold())) & actionable_verbs:
+            criteria = list(contract.get("criteria") or [])
+            passed = [item for item in criteria if isinstance(item, dict) and item.get("status") == "passed"]
+            if passed:
+                active.setdefault("turn_history", []).append({"criteria": passed, "archived_at": _utc_now_iso()})
+            unresolved = [item for item in criteria if not isinstance(item, dict) or item.get("status") != "passed"]
+            unresolved.append({"id": f"turn_{uuid.uuid4().hex[:12]}", "description": response_text.strip(),
+                               "status": "pending", "evidence": None})
+            contract["criteria"] = unresolved
+            active["goal_contract"] = contract
+
         if job["status"] == "running":
             now = _utc_now_iso()
             conn.execute(
@@ -1500,8 +1710,16 @@ def submit_human_response(
                 (job_id, response_text, now),
             )
             conn.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
+            _append_execution_event_conn(
+                conn, job_id, "steering",
+                {"content": response_text},
+                source="steering",
+            )
             steering_queued = True
         else:
+            conn.execute("UPDATE jobs SET task_context=?,active_task=?,goal_contract=? WHERE id=?",
+                         (json.dumps(context, ensure_ascii=False), json.dumps(active, ensure_ascii=False),
+                          json.dumps(contract, ensure_ascii=False), job_id))
             if job.get("pending_tool_call_id"):
                 history.append({
                     "role": "tool",
@@ -1550,6 +1768,7 @@ def submit_human_response(
                 """,
                 (json.dumps(_history_without_internal_control(history)), _utc_now_iso(), job_id),
             )
+            _sync_history_events_conn(conn, job_id, history, source="runtime")
 
     updated_job = get_job(db_path, job_id)
     if updated_job and steering_queued:
@@ -1595,6 +1814,7 @@ def cancel_pending_question(db_path: str, job_id: str) -> dict[str, Any] | None:
                WHERE id = ?""",
             (json.dumps(history), _utc_now_iso(), job_id),
         )
+        _sync_history_events_conn(conn, job_id, history, source="runtime")
     return get_job(db_path, job_id)
 
 
@@ -1640,6 +1860,7 @@ def consume_steering_messages(
              json.dumps(active, ensure_ascii=False), json.dumps(contract, ensure_ascii=False),
              _utc_now_iso(), job_id),
         )
+        _sync_history_events_conn(conn, job_id, updated_history, source="steering")
         conn.executemany(
             "DELETE FROM steering_messages WHERE id = ?",
             [(row["id"],) for row in rows],
@@ -1750,6 +1971,7 @@ def finalize_job_or_continue(
                 "DELETE FROM steering_messages WHERE id = ?",
                 [(row["id"],) for row in rows],
             )
+            _sync_history_events_conn(conn, job_id, _history_without_internal_control(continued_history), source="steering")
             return True, continued_history
 
         question_json = json.dumps(pending_question) if pending_question is not None else None
@@ -1778,4 +2000,5 @@ def finalize_job_or_continue(
                 job_id,
             ),
         )
+        _sync_history_events_conn(conn, job_id, _history_without_internal_control(history), source="runtime")
         return False, history

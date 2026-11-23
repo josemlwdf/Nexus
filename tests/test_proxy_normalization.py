@@ -59,11 +59,16 @@ def test_proxy_results_are_normalized_for_following_request(
     def fake_completion(**kwargs):
         requests.append(kwargs["messages"])
         if len(requests) == 1:
+            call_args = (
+                json.dumps({"tool_name": "target_action", "arguments": {}})
+                if proxy == "invoke_tool"
+                else "{}"
+            )
             return {
                 "choices": [{"message": {"tool_calls": [{
                     "id": "proxy-call",
                     "type": "function",
-                    "function": {"name": proxy, "arguments": "{}"},
+                    "function": {"name": proxy, "arguments": call_args},
                 }]}}]
             }
         return {"choices": [{"message": {"content": "complete"}}]}

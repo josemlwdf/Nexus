@@ -125,6 +125,11 @@ def create_app() -> Flask:
         selected_model=runtime_config.selected_model,
         config_path=config_path,
         context_budget_tokens=runtime_config.context_budget_tokens,
+        model_request_budget_tokens=runtime_config.model_request_budget_tokens,
+        compaction_request_budget_tokens=runtime_config.compaction_request_budget_tokens,
+        task_context_budget_tokens=runtime_config.task_context_budget_tokens,
+        session_context_budget_tokens=runtime_config.session_context_budget_tokens,
+        tool_result_preview_chars=runtime_config.tool_result_preview_chars,
         agent_prompts=agent_prompts,
     )
     worker_manager.start()

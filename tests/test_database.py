@@ -898,3 +898,224 @@ def test_clarification_turn_resets_warning_state_without_seeding_criterion(tmp_p
     changed_context = {**submitted["task_context"], "goal": "A differently worded objective"}
     update_task_context(db_path, job["id"], changed_context, 0)
     assert get_job(db_path, job["id"])["active_task"]["turn_state"]["stale_goal_warning_cleared"] is True
+
+
+def test_context_patches_preserve_full_raw_input_in_execution_events(tmp_path):
+    from agent_backend.app.database import load_execution_events, update_task_context
+
+    db_path = str(tmp_path / "context-events.db")
+    init_db(db_path)
+    job = create_job(db_path, "Build feature")
+
+    raw_patch = {
+        "goal": "Build feature with custom metadata",
+        "custom_nested": {"config": [1, 2, 3], "enabled": True},
+        "kwargs": "Raw free-form progress notes without strict schema",
+        "files_changed": ["app/main.py", "app/utils.py"],
+    }
+    update_task_context(db_path, job["id"], raw_patch, 1)
+
+    events = load_execution_events(db_path, job["id"])
+    context_events = [e for e in events if e["event_type"] == "context_update"]
+    assert len(context_events) == 1
+    stored_payload = context_events[0]["payload"]
+    assert stored_payload["context"]["custom_nested"] == {"config": [1, 2, 3], "enabled": True}
+    assert stored_payload["context"]["kwargs"] == "Raw free-form progress notes without strict schema"
+    assert stored_payload["context"]["files_changed"] == ["app/main.py", "app/utils.py"]
+
+
+def test_event_append_ordering_stable_under_repeated_progress_updates(tmp_path):
+    from agent_backend.app.database import load_execution_events
+
+    db_path = str(tmp_path / "ordering.db")
+    init_db(db_path)
+    job = create_job(db_path, "Repeated progress job")
+
+    current_history = list(job["history"])
+    # Repeated progress updates without new history
+    for _ in range(5):
+        update_job(db_path, job["id"], status="running", history=current_history)
+
+    events_before = load_execution_events(db_path, job["id"])
+    seqs_before = [e["sequence"] for e in events_before]
+    assert seqs_before == list(range(len(events_before)))
+
+    # Now add new turns step by step
+    current_history.append({"role": "assistant", "content": "working..."})
+    for _ in range(3):
+        update_job(db_path, job["id"], status="running", history=current_history)
+
+    current_history.append({"role": "tool", "tool_call_id": "c1", "content": "tool done"})
+    for _ in range(3):
+        update_job(db_path, job["id"], status="running", history=current_history)
+
+    events_after = load_execution_events(db_path, job["id"])
+    seqs_after = [e["sequence"] for e in events_after]
+    assert seqs_after == list(range(len(events_after)))
+    # Stable ordering: earlier event ids and sequences are preserved without duplicates
+    for i in range(len(events_before)):
+        assert events_after[i]["id"] == events_before[i]["id"]
+        assert events_after[i]["sequence"] == events_before[i]["sequence"]
+
+
+def test_reconstructed_history_exactly_matches_legacy_history(tmp_path):
+    from agent_backend.app.database import (
+        _history_without_internal_control,
+        history_from_execution_events,
+        load_execution_events,
+    )
+
+    db_path = str(tmp_path / "reconstructed-history.db")
+    init_db(db_path)
+    job = create_job(db_path, "Task for reconstruction")
+
+    history = [
+        {"role": "user", "content": "Task for reconstruction"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "test", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "result 1"},
+        {"role": "assistant", "content": "All completed cleanly."},
+    ]
+    update_job(db_path, job["id"], status="completed", history=history)
+
+    events = load_execution_events(db_path, job["id"])
+    reconstructed = history_from_execution_events(events)
+    expected = _history_without_internal_control(history)
+    assert reconstructed == expected
+
+
+def test_legacy_backfill_idempotent_and_tolerant_of_malformed_entries(tmp_path):
+    from agent_backend.app.database import history_from_execution_events, load_execution_events
+
+    db_path = str(tmp_path / "backfill.db")
+    # Manually populate legacy jobs table without execution_events
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, status TEXT, prompt TEXT, history TEXT, output TEXT, error TEXT,
+                task_context TEXT, context_checkpoint INTEGER, thinking_level TEXT, mode TEXT,
+                workspace_root TEXT, goal_contract TEXT, session_context TEXT, active_task TEXT,
+                task_history TEXT, created_at TEXT, updated_at TEXT, total_tokens INTEGER,
+                input_tokens INTEGER, output_tokens INTEGER
+            )
+        """)
+        # 1. Valid legacy job
+        valid_history = json.dumps([
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi there"},
+        ])
+        conn.execute("INSERT INTO jobs(id, status, prompt, history, created_at) VALUES ('j-valid', 'completed', 'hello', ?, '2026-01-01T00:00:00Z')", (valid_history,))
+        # 2. Malformed JSON legacy job
+        conn.execute("INSERT INTO jobs(id, status, prompt, history, created_at) VALUES ('j-malformed', 'failed', 'bad', '{invalid json', '2026-01-01T00:00:00Z')")
+        # 3. Empty history legacy job
+        conn.execute("INSERT INTO jobs(id, status, prompt, history, created_at) VALUES ('j-empty', 'queued', 'empty', '', '2026-01-01T00:00:00Z')")
+
+    # Run init_db (first time)
+    init_db(db_path)
+
+    events_valid_1 = load_execution_events(db_path, "j-valid")
+    assert len(events_valid_1) == 2
+    assert history_from_execution_events(events_valid_1) == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi there"},
+    ]
+    # Malformed did not crash init_db
+    assert load_execution_events(db_path, "j-malformed") == []
+    assert load_execution_events(db_path, "j-empty") == []
+
+    # Run init_db second time (idempotency check)
+    init_db(db_path)
+    events_valid_2 = load_execution_events(db_path, "j-valid")
+    assert [e["id"] for e in events_valid_2] == [e["id"] for e in events_valid_1]
+
+
+def test_job_deletion_removes_execution_events(tmp_path):
+    from agent_backend.app.database import delete_all_jobs, delete_job, load_execution_events
+
+    db_path = str(tmp_path / "deletion.db")
+    init_db(db_path)
+    job1 = create_job(db_path, "Job 1 to delete")
+    job2 = create_job(db_path, "Job 2 to delete")
+
+    update_job(db_path, job1["id"], status="completed", history=[{"role": "user", "content": "Job 1 to delete"}, {"role": "assistant", "content": "Done"}])
+    update_job(db_path, job2["id"], status="completed", history=[{"role": "user", "content": "Job 2 to delete"}, {"role": "assistant", "content": "Done"}])
+
+    assert len(load_execution_events(db_path, job1["id"])) > 0
+    assert len(load_execution_events(db_path, job2["id"])) > 0
+
+    # Delete job 1
+    delete_job(db_path, job1["id"])
+    assert load_execution_events(db_path, job1["id"]) == []
+    assert len(load_execution_events(db_path, job2["id"])) > 0
+
+    # Delete all jobs
+    delete_all_jobs(db_path)
+    assert load_execution_events(db_path, job2["id"]) == []
+
+
+def test_steering_subagent_tool_calls_and_status_changes_represented(tmp_path):
+    from agent_backend.app.database import append_subagent_summary, create_subagent_job, load_execution_events
+
+    db_path = str(tmp_path / "all-event-types.db")
+    init_db(db_path)
+    job = create_job(db_path, "Represented events job")
+    job_id = job["id"]
+
+    # 1. Status change event (queued -> running)
+    update_job(db_path, job_id, status="running")
+
+    # 2. Tool call and Tool result events
+    tool_history = [
+        {"role": "user", "content": "Represented events job"},
+        {"role": "assistant", "tool_calls": [{"id": "c_rep", "type": "function", "function": {"name": "do_task", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c_rep", "content": "tool executed ok"},
+    ]
+    update_job(db_path, job_id, status="running", history=tool_history)
+
+    # 3. Steering event
+    submit_human_response(db_path, job_id, "Steer: Please adjust the direction")
+
+    # 4. Subagent result event
+    child = create_subagent_job(
+        db_path,
+        parent_job_id=job_id,
+        goal="Subagent task",
+        selected_categories=[],
+        working_path=str(tmp_path),
+        thinking_level="low",
+    )
+    append_subagent_summary(db_path, job_id, child["id"], "Subagent task finished")
+
+    # 5. Final status change (running -> completed)
+    update_job(db_path, job_id, status="completed", output="Finished")
+
+    events = load_execution_events(db_path, job_id)
+    event_types = {e["event_type"] for e in events}
+
+    assert "user_message" in event_types
+    assert "status_change" in event_types
+    assert "tool_call" in event_types
+    assert "tool_result" in event_types
+    assert "steering" in event_types
+    assert "subagent_result" in event_types
+
+
+def test_existing_jobs_responses_remain_compatible(tmp_path):
+    from agent_backend.app.database import list_jobs
+
+    db_path = str(tmp_path / "compat.db")
+    init_db(db_path)
+    job = create_job(db_path, "Compatibility test")
+
+    expected_keys = {
+        "id", "status", "parent_status", "outstanding_jobs", "prompt", "thinking_level",
+        "mode", "workspace_root", "history", "output", "error", "pending_question",
+        "session_context", "active_task", "task_history", "goal_contract", "task_context",
+        "context_checkpoint", "created_at", "updated_at",
+    }
+    retrieved = get_job(db_path, job["id"])
+    assert expected_keys.issubset(set(retrieved.keys()))
+
+    jobs = list_jobs(db_path)
+    assert len(jobs) == 1
+    assert expected_keys.issubset(set(jobs[0].keys()))
+

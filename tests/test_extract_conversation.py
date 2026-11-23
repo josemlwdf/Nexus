@@ -162,3 +162,53 @@ def test_standalone_exporter_outputs_recorded_model_requests(tmp_path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"requests": [request]}
+
+
+def test_standalone_exporter_outputs_ordered_and_complete_execution_events(tmp_path) -> None:
+    db_path = tmp_path / "jobs.db"
+    expected = _create_database(db_path)
+    events = [
+        {"job_id": expected["id"], "sequence": 0, "event_type": "user_message", "payload": json.dumps({"content": "hi"}), "source": "runtime", "created_at": "2026-01-01T00:00:00Z"},
+        {"job_id": expected["id"], "sequence": 1, "event_type": "tool_call", "payload": json.dumps({"tool": "echo"}), "source": "runtime", "created_at": "2026-01-01T00:00:01Z"},
+        {"job_id": expected["id"], "sequence": 2, "event_type": "tool_result", "payload": json.dumps({"output": "ok"}), "source": "runtime", "created_at": "2026-01-01T00:00:02Z"},
+    ]
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("""
+            CREATE TABLE execution_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                event_type TEXT NOT NULL, payload TEXT NOT NULL,
+                source TEXT NOT NULL, created_at TEXT NOT NULL
+            )
+        """)
+        for e in events:
+            connection.execute(
+                "INSERT INTO execution_events(job_id, sequence, event_type, payload, source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (e["job_id"], e["sequence"], e["event_type"], e["payload"], e["source"], e["created_at"]),
+            )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--db",
+            str(db_path),
+            expected["id"],
+            "--events",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert "events" in data
+    exported = data["events"]
+    assert len(exported) == 3
+    assert [e["sequence"] for e in exported] == [0, 1, 2]
+    assert [e["event_type"] for e in exported] == ["user_message", "tool_call", "tool_result"]
+    assert exported[0]["payload"] == {"content": "hi"}
+    assert exported[1]["payload"] == {"tool": "echo"}
+    assert exported[2]["payload"] == {"output": "ok"}
+

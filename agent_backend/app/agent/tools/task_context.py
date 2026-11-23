@@ -8,7 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 TASK_CONTEXT_TOOL_NAME = "update_task_context"
 TASK_CONTEXT_TOOL_DESCRIPTION = (
-    "Patch canonical task context at meaningful milestones. Standard fields: goal (str), plan (list or str), "
+    "Patch canonical task context at meaningful milestones. "
+    "Automatic facts are conservative; explicit update_task_context calls are required for decisions, plans, acceptance criteria, and nuanced verification. "
+    "Raw tool output belongs in audit history, not structured context. Standard fields: goal (str), plan (list or str), "
     "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
     "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
     "Arbitrary custom keys and flexible JSON objects are also supported. "

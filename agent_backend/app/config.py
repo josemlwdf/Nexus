@@ -31,6 +31,11 @@ class RuntimeConfig:
     llm_providers: list[dict[str, Any]]
     selected_model: str | None
     context_budget_tokens: int
+    model_request_budget_tokens: int
+    compaction_request_budget_tokens: int
+    task_context_budget_tokens: int
+    session_context_budget_tokens: int
+    tool_result_preview_chars: int
     extras: dict[str, Any]
 
 
@@ -121,9 +126,22 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
     worker_count_raw = app_cfg.get("worker_threads", 2)
     if not isinstance(worker_count_raw, int):
         raise ValueError("config.app.worker_threads must be an integer")
-    context_budget_tokens = app_cfg.get("context_budget_tokens", 20000)
-    if isinstance(context_budget_tokens, bool) or not isinstance(context_budget_tokens, int) or context_budget_tokens <= 0:
-        raise ValueError("config.app.context_budget_tokens must be a positive integer")
+    def positive_app_int(name: str, default: int) -> int:
+        value = app_cfg.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"config.app.{name} must be a positive integer")
+        return value
+
+    context_budget_tokens = positive_app_int("context_budget_tokens", 20000)
+    model_request_budget_tokens = positive_app_int(
+        "model_request_budget_tokens", context_budget_tokens
+    )
+    compaction_request_budget_tokens = positive_app_int(
+        "compaction_request_budget_tokens", 8000
+    )
+    task_context_budget_tokens = positive_app_int("task_context_budget_tokens", 4000)
+    session_context_budget_tokens = positive_app_int("session_context_budget_tokens", 2000)
+    tool_result_preview_chars = positive_app_int("tool_result_preview_chars", 8000)
 
     llm_providers: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -192,6 +210,11 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
         llm_providers=llm_providers,
         selected_model=selected_model,
         context_budget_tokens=context_budget_tokens,
+        model_request_budget_tokens=model_request_budget_tokens,
+        compaction_request_budget_tokens=compaction_request_budget_tokens,
+        task_context_budget_tokens=task_context_budget_tokens,
+        session_context_budget_tokens=session_context_budget_tokens,
+        tool_result_preview_chars=tool_result_preview_chars,
         extras=extras,
     )
 

@@ -430,3 +430,139 @@ class TestEndToEndIntegrity:
                 if m.get("role") == "tool"
             }
             assert tool_result_ids.issubset(tool_call_ids), f"Request {req_idx} had orphaned tool results!"
+
+    def test_huge_tool_result_produces_bounded_provider_message_while_persisted_in_full(self, monkeypatch) -> None:
+        observed_requests: list[dict[str, Any]] = []
+        turn = 0
+
+        huge_content = "BIG_DATA_" + ("Z" * 30000) + "_END_DATA"
+
+        def fake_completion(**kwargs):
+            nonlocal turn
+            turn += 1
+            observed_requests.append(kwargs)
+            if turn == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    _tool_call("huge_call_1", "invoke_tool", {"tool_name": "fetch_huge", "arguments": {}})
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return {"choices": [{"message": {"role": "assistant", "content": "Done with huge data"}}]}
+
+        monkeypatch.setattr(loop, "completion", fake_completion)
+
+        result = run_agent_loop(
+            prompt="Fetch huge data and analyze",
+            history=[],
+            tool_executor=lambda name, args: huge_content,
+            tool_result_preview_chars=2000,
+        )
+
+        assert result["status"] == "completed"
+        # 1. The persisted history retains the full 30,000+ char result
+        tool_messages = [m for m in result["history"] if m.get("role") == "tool"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0]["content"] == huge_content
+        assert len(tool_messages[0]["content"]) > 30000
+
+        # 2. The provider message received by completion in turn 2 was bounded
+        assert len(observed_requests) == 2
+        provider_tool_msg = next(m for m in observed_requests[1]["messages"] if m.get("role") == "tool")
+        assert len(provider_tool_msg["content"]) <= 2000
+        assert "truncated" in provider_tool_msg["content"]
+        assert "huge_call_1" in provider_tool_msg["content"]
+
+    def test_main_agent_requests_remain_below_configured_token_budget(self, monkeypatch) -> None:
+        observed_requests = []
+        turn = 0
+
+        def fake_completion(**kwargs):
+            nonlocal turn
+            turn += 1
+            observed_requests.append(kwargs)
+            if turn < 3:
+                return {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [_tool_call(f"call_{turn}", "invoke_tool", {"tool_name": "echo", "arguments": {"idx": turn}})],
+                        }
+                    }]
+                }
+            return {"choices": [{"message": {"role": "assistant", "content": "Finished"}}]}
+
+        monkeypatch.setattr(loop, "completion", fake_completion)
+
+        # Configured budget = 1000 tokens
+        result = run_agent_loop(
+            prompt="Stay below token budget across multiple turns",
+            history=[],
+            llm_providers=[{"provider": "openai", "model": "gpt-budget-test", "context_window_tokens": 1000}],
+            context_budget_tokens=1000,
+            tool_executor=lambda name, args: "Short tool output",
+        )
+
+        assert result["status"] == "completed"
+        for req in observed_requests:
+            messages = req["messages"]
+            from agent_backend.app.agent.context import estimate_tokens
+            tokens = estimate_tokens(messages, model="gpt-budget-test", tools=req.get("tools"))
+            assert tokens <= 1000
+
+    def test_latest_user_objective_and_tool_call_result_pairing_survive_trimming(self) -> None:
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": "Initial prompt from user"},
+            {"role": "assistant", "content": "Understood, starting work."},
+        ]
+        for i in range(1, 10):
+            messages.extend(_tool_turn(f"c_{i}", f"tool_{i}", {"step": i}, f"result_{i}"))
+
+        # Under heavy trimming (target_recent=3)
+        window = _interaction_aware_window(messages, target_recent=3)
+        validate_conversation_history(window, allow_pending=True)
+
+        # Must retain the user message
+        assert any(m.get("role") == "user" for m in window)
+        user_msgs = [m for m in window if m.get("role") == "user"]
+        assert user_msgs[0]["content"] == "Initial prompt from user"
+
+        # Tool calls and results in window must remain paired
+        tool_call_ids = {
+            call["id"]
+            for m in window
+            if m.get("role") == "assistant"
+            for call in (m.get("tool_calls") or [])
+        }
+        tool_result_ids = {
+            m["tool_call_id"]
+            for m in window
+            if m.get("role") == "tool"
+        }
+        assert tool_call_ids == tool_result_ids
+
+    def test_existing_tool_history_integrity_tests_continue_to_reject_orphaned_or_duplicated_tool_results(self) -> None:
+        # Orphaned tool result
+        orphaned = [
+            {"role": "user", "content": "Do task"},
+            {"role": "tool", "tool_call_id": "nonexistent_call", "content": "orphan"},
+        ]
+        with pytest.raises(ConversationIntegrityError, match="Orphaned tool response"):
+            validate_conversation_history(orphaned)
+
+        # Duplicate tool result
+        duplicated = [
+            {"role": "user", "content": "Do task"},
+            {"role": "assistant", "tool_calls": [_tool_call("dup_call", "action", {})]},
+            {"role": "tool", "tool_call_id": "dup_call", "content": "first result"},
+            {"role": "tool", "tool_call_id": "dup_call", "content": "second result"},
+        ]
+        with pytest.raises(ConversationIntegrityError, match="Duplicate tool response"):
+            validate_conversation_history(duplicated)
+

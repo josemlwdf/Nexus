@@ -368,8 +368,8 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             tools_payload = observed_completion_kwargs.get("tools")
             assert isinstance(tools_payload, list)
             assert [item["function"]["name"] for item in tools_payload] == [
-                "update_task_context", "get_capabilities",
-                "get_tool_details", "invoke_tool", "set_thinking_level",
+                "update_task_context", "mcp_handy_coder_get_capabilities",
+                "mcp_handy_coder_get_tool_details", "mcp_handy_coder_invoke_tool", "set_thinking_level",
             ]
             assert "change_mode" not in [item["function"]["name"] for item in tools_payload]
     finally:

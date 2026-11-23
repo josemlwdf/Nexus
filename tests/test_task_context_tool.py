@@ -241,8 +241,8 @@ def test_agent_loop_update_task_context_raw_non_json_arguments_end_to_end(monkey
     assert "error" not in tool_payload
     direct_call = next(m for m in result["history"] if m.get("role") == "assistant" and m.get("tool_calls"))
     direct_args = json.loads(direct_call["tool_calls"][0]["function"]["arguments"])
-    assert direct_args == {"updated_fields": ["kwargs"]}
-    assert direct_args["updated_fields"] == tool_payload["fields"]
+    assert direct_args == {"content": {"kwargs": "raw text note from model without json wrapper"}}
+    assert "kwargs" in tool_payload["fields"]
 
 
 def test_agent_loop_update_task_context_flat_arguments_end_to_end(monkeypatch):
@@ -343,6 +343,6 @@ def test_agent_loop_invoke_tool_unwrapping_task_context_string_end_to_end(monkey
     wrapped_args = json.loads(wrapped_call["tool_calls"][0]["function"]["arguments"])
     assert wrapped_args == {
         "tool_name": TASK_CONTEXT_TOOL_NAME,
-        "arguments": {"updated_fields": ["kwargs"]},
+        "arguments": {"content": {"kwargs": "unstructured progress note"}},
     }
-    assert wrapped_args["arguments"]["updated_fields"] == tool_payload["fields"]
+    assert "kwargs" in tool_payload["fields"]

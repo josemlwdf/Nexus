@@ -184,3 +184,110 @@ def test_successful_invocation_clears_invocation_blocker_and_persists_revised_wo
     context = json.loads(task_context_message.split(": ", 1)[1])
     assert context["blockers"] == ["directory listing unavailable"]
     assert context["pending_work"] == ["Use git_manage for Git operations"]
+
+
+def test_git_commit_file_change_clean_tree_and_test_outcomes_create_only_supported_facts(monkeypatch) -> None:
+    from agent_backend.app.agent.loop import (
+        _maybe_auto_record_context,
+        _verification_item_supported,
+        evaluate_commit_cleanliness,
+    )
+
+    # 1. Clean tree verification from commit
+    clean_commit_result = {
+        "exit_code": 0,
+        "commit": "abc1234",
+        "uncommitted_changes": {"staged": [], "unstaged": [], "untracked_files": []},
+    }
+    assert evaluate_commit_cleanliness(clean_commit_result) == "clean"
+    evidence_clean = [("git_manage", {"action": "commit"}, json.dumps(clean_commit_result))]
+    assert _verification_item_supported("Working tree is clean", evidence_clean) is True
+    assert _verification_item_supported("Commit created", evidence_clean) is True
+
+    # Dirty or incomplete commit cannot establish clean tree
+    dirty_commit_result = {
+        "exit_code": 0,
+        "commit": "abc1234",
+        "uncommitted_changes": {"staged": ["modified.py"], "unstaged": [], "untracked_files": []},
+    }
+    assert evaluate_commit_cleanliness(dirty_commit_result) == "dirty"
+    evidence_dirty = [("git_manage", {"action": "commit"}, json.dumps(dirty_commit_result))]
+    assert _verification_item_supported("Working tree is clean", evidence_dirty) is False
+
+    # 2. Test outcome verification
+    evidence_tests_pass = [("run_tests", {}, "3 passed in 0.12s")]
+    assert _verification_item_supported("All tests passed", evidence_tests_pass) is True
+    assert _verification_item_supported("Clean worktree", evidence_tests_pass) is False
+
+    # 3. File change auto-recording on write/create/move tool
+    ctx = {"files_changed": ["existing.py"]}
+    patch = _maybe_auto_record_context(
+        "file_write",
+        {"path": "new_feature.py", "status": "written"},
+        ctx,
+        failed=False,
+    )
+    assert patch is not None
+    assert "new_feature.py" in patch["files_changed"]
+    assert "existing.py" in patch["files_changed"]
+
+    # Read tool does NOT create file change facts
+    read_patch = _maybe_auto_record_context(
+        "file_read",
+        {"content": "file contents of other.py"},
+        ctx,
+        failed=False,
+    )
+    assert read_patch is None
+
+
+def test_explicit_context_updates_override_or_extend_automatic_facts(monkeypatch) -> None:
+    requests = []
+
+    def fake_completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            # First tool call writes a file (triggering auto_patch for files_changed)
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "write_1", "type": "function", "function": {
+                    "name": "invoke_tool",
+                    "arguments": json.dumps({"tool_name": "file_write", "arguments": {"path": "auto_file.py"}}),
+                },
+            }]}}]}
+        if len(requests) == 2:
+            # Second tool call explicitly updates task context to override/extend facts
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "update_ctx", "type": "function", "function": {
+                    "name": "update_task_context",
+                    "arguments": json.dumps({"content": {
+                        "files_changed": ["explicit_override.py"],
+                        "blockers": ["Custom explicit blocker"],
+                    }}),
+                },
+            }]}}]}
+        return {"choices": [{"message": {"role": "assistant", "content": "Done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+
+    result = run_agent_loop(
+        prompt="Write file and update context",
+        history=[{"role": "user", "content": "Write file and update context"}],
+        mcp_tools=["invoke_tool"],
+        tool_executor=lambda name, args: {"path": "auto_file.py", "bytes_written": 42},
+        task_context={"files_changed": ["initial.py"], "blockers": ["auto blocker"]},
+    )
+
+    assert result["status"] == "completed"
+    # Turn 2 has the auto-recorded fact
+    turn2_ctx_msg = next(m["content"] for m in requests[1]["messages"]
+                         if m.get("role") == "system" and "Structured task context" in m.get("content", ""))
+    turn2_ctx = json.loads(turn2_ctx_msg.split(": ", 1)[1])
+    assert "auto_file.py" in turn2_ctx["files_changed"]
+
+    # Turn 3 has the explicit context update that overrode files_changed and blockers
+    turn3_ctx_msg = next(m["content"] for m in requests[2]["messages"]
+                         if m.get("role") == "system" and "Structured task context" in m.get("content", ""))
+    turn3_ctx = json.loads(turn3_ctx_msg.split(": ", 1)[1])
+    assert turn3_ctx["files_changed"] == ["explicit_override.py"]
+    assert turn3_ctx["blockers"] == ["Custom explicit blocker"]
+

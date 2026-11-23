@@ -82,10 +82,10 @@ def test_agent_request_uses_selected_schemas_and_instruction_modules(monkeypatch
     )
     names = [item["function"]["name"] for item in observed["tools"]]
     assert result["status"] == "completed"
-    assert "local_read_files" in names
-    assert "local_deploy_service" not in names
-    assert "get_capabilities" in names
-    assert "invoke_tool" in names
+    assert "mcp_local_read_files" in names
+    assert "mcp_local_deploy_service" not in names
+    assert "mcp_handy_coder_get_capabilities" in names
+    assert "mcp_handy_coder_invoke_tool" in names
     system = observed["messages"][0]["content"]
     assert "Never guess tools." in system
     assert "Track completion." in system

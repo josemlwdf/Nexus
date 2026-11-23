@@ -147,6 +147,11 @@ class JobWorkerManager:
         selected_model: str | None = None,
         config_path: str | None = None,
         context_budget_tokens: int = 20000,
+        model_request_budget_tokens: int | None = None,
+        compaction_request_budget_tokens: int = 8000,
+        task_context_budget_tokens: int = 4000,
+        session_context_budget_tokens: int = 2000,
+        tool_result_preview_chars: int = 8000,
         agent_prompts: dict[str, str] | None = None,
         subagent_process_target: Any = None,
     ) -> None:
@@ -160,6 +165,11 @@ class JobWorkerManager:
         self.selected_model = selected_model
         self.config_path = config_path
         self.context_budget_tokens = context_budget_tokens
+        self.model_request_budget_tokens = model_request_budget_tokens or context_budget_tokens
+        self.compaction_request_budget_tokens = compaction_request_budget_tokens
+        self.task_context_budget_tokens = task_context_budget_tokens
+        self.session_context_budget_tokens = session_context_budget_tokens
+        self.tool_result_preview_chars = tool_result_preview_chars
         if not agent_prompts and config_path is not None:
             # Keep the prompt source tied to the configured runtime even when
             # this manager is constructed outside the Flask app factory.
@@ -732,6 +742,11 @@ class JobWorkerManager:
                     and not has_main_agent_model_request(self.db_path, job_id)
                 ),
                 context_budget_tokens=self.context_budget_tokens,
+                model_request_budget_tokens=self.model_request_budget_tokens,
+                compaction_request_budget_tokens=self.compaction_request_budget_tokens,
+                task_context_budget_tokens=self.task_context_budget_tokens,
+                session_context_budget_tokens=self.session_context_budget_tokens,
+                tool_result_preview_chars=self.tool_result_preview_chars,
                 agent_prompt=self.agent_prompts.get(job.get("mode", "agent"), self.agent_prompts["agent"]),
                 mode=mode,
                 plan_path=str(Path(job.get("workspace_root") or os.getcwd()) / "plan.md"),

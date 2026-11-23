@@ -127,6 +127,29 @@ def get_model_requests(db_path: Path, job_id: str) -> list[dict[str, Any]]:
     return requests
 
 
+def get_execution_events(db_path: Path, job_id: str) -> list[dict[str, Any]]:
+    with closing(_connect_readonly(db_path)) as connection:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'execution_events'"
+        ).fetchone()
+        if not table:
+            return []
+        rows = connection.execute(
+            "SELECT id, job_id, sequence, event_type, payload, source, created_at "
+            "FROM execution_events WHERE job_id = ? ORDER BY sequence",
+            (job_id,),
+        ).fetchall()
+    events = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["payload"] = json.loads(item["payload"])
+        except (TypeError, ValueError):
+            item["payload"] = {"raw": item["payload"]}
+        events.append(item)
+    return events
+
+
 def _format_text(conversation: dict[str, Any]) -> str:
     lines = [
         f"Conversation: {conversation['id']}",
@@ -191,6 +214,11 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--events",
+        action="store_true",
+        help="Export the ordered execution events for the conversation as JSON",
+    )
+    parser.add_argument(
         "--full",
         metavar="OUTPUT_DIR",
         help=(
@@ -203,11 +231,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.full is None and args.list == bool(args.job_id):
         parser.error("provide a conversation ID, or use --list")
-    if args.list and (args.output or args.format or args.model_input or args.full is not None):
-        parser.error("--format, --model-input, and --output require a conversation ID")
-    if args.model_input and args.format:
-        parser.error("--format cannot be combined with --model-input")
-    if args.full is not None and (args.job_id or args.output or args.format or args.model_input):
+    if args.list and (args.output or args.format or args.model_input or args.events or args.full is not None):
+        parser.error("--format, --model-input, --events, and --output require a conversation ID")
+    exclusive_flags = sum(bool(x) for x in (args.format, args.model_input, args.events))
+    if exclusive_flags > 1:
+        parser.error("--format, --model-input, and --events are mutually exclusive")
+    if args.full is not None and (args.job_id or args.output or args.format or args.model_input or args.events):
         parser.error("--full cannot be combined with a conversation ID or other export options")
 
     try:
@@ -255,8 +284,27 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(conversation, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+            events = get_execution_events(db_path, job_id)
+            if events:
+                events_path = output_dir / f"events-{job_id}.json"
+                events_path.write_text(
+                    json.dumps({"events": events}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                print(f"Events: {events_path}")
             print(f"Model input: {model_path}")
             print(f"Conversation: {conversation_path}")
+            return 0
+
+        if args.events:
+            if get_conversation(db_path, args.job_id) is None:
+                print(f"Conversation not found: {args.job_id}", file=sys.stderr)
+                return 1
+            events = get_execution_events(db_path, args.job_id)
+            _write_output(
+                json.dumps({"events": events}, ensure_ascii=False, indent=2),
+                args.output,
+            )
             return 0
 
         if args.model_input:

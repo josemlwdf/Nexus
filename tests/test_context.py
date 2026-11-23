@@ -198,3 +198,142 @@ def test_valid_context_accepts_custom_keys_alongside_canonical_fields():
     ctx["custom_flag"] = True
     assert task_context._valid_context(ctx) is True
 
+
+def test_bounded_tool_result_preview_string_retains_head_tail_marker():
+    huge_str = "PREFIX_" + "X" * 15000 + "_SUFFIX"
+    bounded = task_context.bounded_tool_result_preview(huge_str, max_chars=1000, event_id="evt_123")
+    assert len(bounded) <= 1000
+    assert bounded.startswith("PREFIX_")
+    assert bounded.endswith("_SUFFIX")
+    assert "truncated" in bounded
+    assert "evt_123" in bounded
+
+
+def test_bounded_tool_result_preview_dict_content_and_diagnostics():
+    raw_dict = {
+        "status": "error",
+        "error_code": "read_failed",
+        "error": "Access denied",
+        "content": "DATA_" + "Y" * 20000 + "_END",
+    }
+    bounded = task_context.bounded_tool_result_preview(raw_dict, max_chars=800, event_id="call_789")
+    assert isinstance(bounded, dict)
+    assert bounded["status"] == "error"
+    assert bounded["error_code"] == "read_failed"
+    assert bounded["error"] == "Access denied"
+    assert bounded["truncated"] is True
+    assert bounded["event_id"] == "call_789"
+    assert len(bounded["content"]) <= 800
+    assert "truncated" in bounded["content"]
+
+
+def test_compaction_sends_multiple_bounded_chunks_and_advances_checkpoint_on_success(monkeypatch):
+    observed_chunks = []
+    chunk_counter = 0
+
+    def fake_completion(**kwargs):
+        nonlocal chunk_counter
+        chunk_counter += 1
+        prompt = kwargs["messages"][0]["content"] if "messages" in kwargs else kwargs["messages"]
+        observed_chunks.append(prompt)
+        res = task_context.empty_context()
+        res["project_facts"] = [f"fact_from_chunk_{chunk_counter}"]
+        return {"choices": [{"message": {"content": json.dumps(res)}}]}
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=fake_completion))
+
+    # Build history with multiple assistant/user interaction turns
+    history = []
+    for i in range(15):
+        history.append({"role": "user", "content": f"User query {i}"})
+        history.append({"role": "assistant", "content": f"Assistant response {i}"})
+
+    # Token counter: returns 500 tokens for long transcript beyond checkpoint, but small for single message
+    def mock_counter(**kwargs):
+        msgs = kwargs.get("messages", [])
+        if len(msgs) > 6:
+            return 25000
+        return 100
+
+    monkeypatch.setattr(task_context, "token_counter", mock_counter)
+
+    model_entry = {"provider": "openai", "model": "gpt-test", "context_window_tokens": 10000}
+    # trigger = 6000 tokens
+    updated_ctx, final_checkpoint = task_context.compact_if_needed(
+        model_entry=model_entry,
+        providers=[model_entry],
+        context=task_context.empty_context(),
+        checkpoint=0,
+        history=history,
+        budget=5000,
+        tool_result_preview_chars=500,
+    )
+
+    assert final_checkpoint > 0
+    assert chunk_counter >= 1
+    assert "fact_from_chunk" in updated_ctx["project_facts"][0]
+
+
+def test_compaction_failure_preserves_previous_context_and_checkpoint(monkeypatch):
+    call_count = 0
+
+    def failing_completion(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        # Fail the call
+        raise RuntimeError("API timeout")
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=failing_completion))
+    monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: 50000)
+
+    history = [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "content": "Answer"},
+    ] * 8
+
+    initial_context = task_context.empty_context()
+    initial_context["decisions"] = ["Preserve this exact decision"]
+
+    updated_ctx, checkpoint = task_context.compact_if_needed(
+        model_entry={"provider": "openai", "model": "gpt-test", "context_window_tokens": 1000},
+        providers=[{"provider": "openai", "model": "gpt-test"}],
+        context=initial_context,
+        checkpoint=2,
+        history=history,
+        budget=2000,
+    )
+
+    assert checkpoint == 2
+    assert updated_ctx["decisions"] == ["Preserve this exact decision"]
+
+
+def test_oversized_task_context_deterministically_bounded():
+    oversized = task_context.empty_context()
+    oversized["goal"] = "Complete critical mission"
+    oversized["custom_huge_data"] = ["X" * 300 for _ in range(50)]
+    oversized["kwargs"] = {"extra_details": "Y" * 4000}
+    oversized["project_facts"] = [f"fact {i}: " + ("Z" * 100) for i in range(20)]
+    oversized["decisions"] = [f"decision {i}: " + ("D" * 100) for i in range(20)]
+    oversized["plan"] = [f"step {i}: do something" for i in range(10)]
+
+    bounded = task_context.bound_structured_context(oversized, budget_tokens=500, model="gpt-4o-mini")
+    assert bounded.get("goal") == "Complete critical mission"
+    assert bounded.get("context_truncated") is True
+    # Custom huge data and kwargs were pruned first
+    assert "custom_huge_data" not in bounded
+    assert "kwargs" not in bounded
+    # Token count is within budget
+    assert task_context.estimate_tokens([{"role": "system", "content": json.dumps(bounded)}]) <= 500
+
+
+def test_oversized_session_context_deterministically_bounded():
+    session = {
+        "project_facts": [f"fact_{i}: " + "W" * 200 for i in range(30)],
+        "custom_notes": {"note": "N" * 5000},
+    }
+    bounded = task_context.bound_structured_context(session, budget_tokens=400, model="gpt-4o-mini")
+    assert bounded.get("context_truncated") is True
+    assert "custom_notes" not in bounded
+    assert task_context.estimate_tokens([{"role": "system", "content": json.dumps(bounded)}]) <= 400
+
+

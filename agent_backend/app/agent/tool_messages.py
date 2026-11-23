@@ -109,7 +109,7 @@ def format_tool_usage_system_message(
             mcp_server = mcp_server or "handy-coder"
     elif not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
         mcp_server = "handy-coder"
-    source = mcp_server or ("native-tool" if tool_name in NATIVE_TOOL_REGISTRY else "nativetool")
+    source = mcp_server or ("native-tool" if tool_name in NATIVE_TOOL_REGISTRY or tool_name == "update_scratchpad" else "nativetool")
 
     # Select the most useful identifying argument for the called operation.
     candidates = [

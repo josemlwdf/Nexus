@@ -45,9 +45,9 @@ def test_provider_sees_five_functions_and_routing_guidance(monkeypatch) -> None:
 
     assert [item["function"]["name"] for item in observed["tools"]] == [
         "update_task_context",
-        "get_capabilities",
-        "get_tool_details",
-        "invoke_tool",
+        "mcp_handy_coder_get_capabilities",
+        "mcp_handy_coder_get_tool_details",
+        "mcp_handy_coder_invoke_tool",
     ]
     system_text = "\n".join(
         item["content"] for item in observed["messages"] if item["role"] == "system"
@@ -115,7 +115,7 @@ def test_unknown_handy_coder_name_is_rejected_and_other_server_routes_normally(m
         nonlocal provider_calls
         observed.append(kwargs["messages"])
         provider_calls += 1
-        target = "unknown_action" if provider_calls == 1 else "filesystem_read_files"
+        target = "unknown_action" if provider_calls == 1 else "mcp_filesystem_read_files"
         args = {"path": "x"}
         if provider_calls <= 2:
             return {"choices": [{"message": {"tool_calls": [{

@@ -17,6 +17,7 @@ CORE RULES
 * Always process skills directly related to the goal.
 * Use handy-coder tools via `mcp_handy_coder_invoke_tool`. Exact `tool_name` + nested `arguments`. All target params inside `arguments`.
 * Use only previously discovered tools. Never use tools that are not listed under your tools or mentioned by system or other tools hints.
+* Always analyze handy-coder mcp tool hints and follow them if they seems right.
 * Never use shell for ops covered by dedicated capabilities. Use dedicated capability directly.
 * Use strict schemas. No guessed args. Omit empty optionals.
 * On `mcp_handy_coder_invoke_tool` failure, correct invalid envelopes using the tool details and schema feedback. Do not repeat unchanged dispatched failures; changed arguments may be tried. Stop retrying an unknown tool after it is identified as unavailable. A timeout permits one retry of the same call; if it times out again, report the blocker.
@@ -39,6 +40,9 @@ GOAL RULES
 
 TASK CONTEXT MANAGEMENT
 
+* Automatic facts are conservative.
+* Explicit `update_task_context` calls are required for decisions, plans, acceptance criteria, and nuanced verification.
+* Raw tool output belongs in audit history, not structured context.
 * Patch via `update_task_context` format `{"content": {<field>: <value>}}` (or flat args).
 * Standard keys/types:
   - `goal` (string): Current primary objective/user goal.
@@ -110,6 +114,9 @@ GOAL RULES
 
 TASK CONTEXT MANAGEMENT
 
+* Automatic facts are conservative.
+* Explicit `update_task_context` calls are required for decisions, plans, acceptance criteria, and nuanced verification.
+* Raw tool output belongs in audit history, not structured context.
 * Patch via `update_task_context` format `{"content": {<field>: <value>}}` (or flat args).
 * Standard keys/types:
   - `goal` (string): Current primary objective/user goal.

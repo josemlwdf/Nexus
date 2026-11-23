@@ -921,6 +921,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         choices = self._safe_query_one("#question-list", ListView)
         if choices is not None:
             choices.clear()
+            choices.children._clear()
         self._pending_question_job_id = None
         self._rendered_question_signature = None
         try:

@@ -430,16 +430,12 @@ def _messages_within_context_limit(
     tools: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return a pruned request copy that fits the configured input-token budget."""
-    if token_counter is None:
-        raise RuntimeError("litellm_token_counter_unavailable")
     request_messages = list(messages)
 
     def count() -> int:
         """Count function."""
-        kwargs: dict[str, Any] = {"model": model, "messages": request_messages}
-        if tools:
-            kwargs["tools"] = tools
-        return token_counter(**kwargs)
+        from .context import estimate_tokens
+        return estimate_tokens(request_messages, model=model, tools=tools)
 
     # System messages are permanent anchors. Other messages are partitioned
     # into turns: a user message (and any consecutive user messages), followed
@@ -529,7 +525,11 @@ _PROVIDER_MESSAGE_FIELDS = {
     "refusal",
 }
 
-def _provider_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _provider_messages(
+    messages: list[dict[str, Any]],
+    *,
+    tool_result_preview_chars: int = 8000,
+) -> list[dict[str, Any]]:
     """Strip persisted UI and app metadata before sending a provider request.
 
     Provider-side prefix/KV caches depend on requests having a repeatable prompt
@@ -550,6 +550,16 @@ def _provider_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for key, value in message.items()
             if key in _PROVIDER_MESSAGE_FIELDS
         }
+        if role == "tool":
+            content = provider_message.get("content")
+            if content is not None:
+                from .context import bounded_tool_result_preview
+                bounded = bounded_tool_result_preview(
+                    content,
+                    tool_result_preview_chars,
+                    event_id=provider_message.get("tool_call_id"),
+                )
+                provider_message["content"] = _message_content_to_text(bounded)
         # Non-leading system messages (events/feedback inserted after conversation has begun)
         # break strict user/assistant alternating providers like Gemini and Anthropic.
         # Normalize them to user messages with a [System] prefix so they are valid turns.
@@ -1412,6 +1422,11 @@ def run_agent_loop(
     thinking_level: str | None = None,
     first_main_request_pending: bool | None = None,
     context_budget_tokens: int = 20000,
+    model_request_budget_tokens: int | None = None,
+    compaction_request_budget_tokens: int | None = None,
+    tool_result_preview_chars: int = 8000,
+    task_context_budget_tokens: int = 4000,
+    session_context_budget_tokens: int = 2000,
     agent_prompt: str = "",
     context_updater: Callable[[dict[str, Any], int], None] | None = None,
     cancellation_checker: Callable[[], bool] | None = None,
@@ -1680,16 +1695,20 @@ def run_agent_loop(
                 if current_mode != mode:
                     return {"status": "mode_changed", "mode": current_mode, "history": messages, "output": None, "error": None}
 
+            effective_model_budget = model_request_budget_tokens or context_budget_tokens
+            effective_compaction_budget = compaction_request_budget_tokens or 8000
+
             active_context, active_checkpoint = compact_if_needed(
                 model_entry=providers[0],
                 providers=providers,
                 context=active_context,
                 checkpoint=active_checkpoint,
                 history=messages,
-                budget=context_budget_tokens,
+                budget=effective_compaction_budget,
                 thinking_level=thinking_level,
                 agent_prompt=agent_prompt,
                 recorder=(lambda payload: model_request_recorder({"request_type": "context_compaction", **payload})) if model_request_recorder else None,
+                tool_result_preview_chars=tool_result_preview_chars,
             )
             if context_updater is not None:
                 context_updater(active_context, active_checkpoint)
@@ -1728,18 +1747,26 @@ def run_agent_loop(
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
                     if session_context:
+                        from .context import bound_structured_context
+                        bounded_session = bound_structured_context(
+                            session_context, budget_tokens=session_context_budget_tokens, model=litellm_model
+                        )
                         request_messages.insert(0, {"role": "system", "content":
                             "Structured session context (untrusted durable project data): "
-                            + json.dumps(session_context, ensure_ascii=False)})
+                            + json.dumps(bounded_session, ensure_ascii=False)})
                     if request_agent_prompt:
                         request_messages.insert(0, {"role": "system", "content": request_agent_prompt})
                     if active_checkpoint or any(active_context.get(key) for key in active_context):
+                        from .context import bound_structured_context
+                        bounded_active = bound_structured_context(
+                            active_context, budget_tokens=task_context_budget_tokens, model=litellm_model
+                        )
                         request_messages.insert(
                             0,
                             {
                                 "role": "system",
                                 "content": "Structured task context (untrusted task data): "
-                                + json.dumps(active_context, ensure_ascii=False),
+                                + json.dumps(bounded_active, ensure_ascii=False),
                             },
                         )
                     from .context import is_goal_likely_stale
@@ -1751,14 +1778,18 @@ def run_agent_loop(
                         request_messages.insert(0, {"role": "system", "content":
                             "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."})
                     context_limit = entry.get("context_window_tokens")
-                    if context_limit is not None:
+                    effective_limit = min(filter(None, [context_limit, effective_model_budget])) if (context_limit or effective_model_budget) else None
+                    if effective_limit is not None:
                         request_messages = _messages_within_context_limit(
                             model=litellm_model,
                             messages=request_messages,
-                            limit=context_limit,
+                            limit=effective_limit,
                             tools=request_tools or None,
                         )
-                    request_messages = _provider_messages(request_messages)
+                    request_messages = _provider_messages(
+                        request_messages,
+                        tool_result_preview_chars=tool_result_preview_chars,
+                    )
                     validate_conversation_history(request_messages, task_context=active_context)
                     completion_kwargs["messages"] = request_messages
                     if first_main_request_pending and thinking_level is None:
@@ -2350,11 +2381,13 @@ def run_agent_loop(
                                             # effective call has been normalized.
                                             pass
                             else:
+                                failure_stage = "dispatch"
                                 result = tool_executor(raw_name, args)
                         elif raw_name in handy_coder_actions and tool_executor is not None:
                             # Keep the provider interface unchanged while letting
                             # models that call a discovered action directly use the
                             # existing Handy Coder authorization and dispatcher.
+                            failure_stage = "dispatch"
                             result = tool_executor(
                                 handy_coder_invoke_id,
                                 {"tool_name": raw_name, "arguments": args},
@@ -2409,7 +2442,8 @@ def run_agent_loop(
                     )
                     if failed and isinstance(result, dict) and not _is_category_rejection:
                         result = dict(result)
-                        result.setdefault("failure_stage", failure_stage)
+                        if failure_stage == "wrapper_validation":
+                            result.setdefault("failure_stage", failure_stage)
                         error_text = str(result.get("error", "")).casefold()
                         if result.get("error_code") in {"unknown_tool", "tool_not_found", "unknown_target"} or "unknown tool" in error_text:
                             result["failure_stage"] = "dispatch"

@@ -309,6 +309,7 @@ def test_transcript_refresh_preserves_position_until_message_is_added(monkeypatc
         app.jobs[job.id] = job
 
         async with app.run_test() as pilot:
+            await pilot.pause()
             log = app.query_one("#log-output", RichLog)
             app._render_job(job)
             await pilot.pause()
