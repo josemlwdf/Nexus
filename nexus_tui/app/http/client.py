@@ -10,7 +10,7 @@ import asyncio
 import json
 import random
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 from rich.text import Text
@@ -23,10 +23,6 @@ from ..shared import (
     JobState,
     format_model_display_name,
 )
-
-if TYPE_CHECKING:
-    pass
-
 
 class NexusHttpMixin:
     """All backend HTTP calls, retry logic, and connection-state tracking.
@@ -94,15 +90,20 @@ class NexusHttpMixin:
         task = self._progress_tasks.get(job_id)
         if task and not task.done():
             return
-        self._progress_tasks[job_id] = asyncio.create_task(self._listen_job_progress(job_id))
+        self._progress_tasks[job_id] = asyncio.create_task(
+            self._listen_job_progress(job_id)
+        )
 
     async def _listen_job_progress(self, job_id: str) -> None:
+        """Listen job progress function."""
         if self.client is None:
             return
         try:
-            async with self.client.stream("GET", f"/jobs/{job_id}/progress", timeout=None) as response:
+            async with self.client.stream(
+                "GET", f"/jobs/{job_id}/progress", timeout=None
+            ) as response:
                 response.raise_for_status()
-                data = ""
+                data: str = ""
                 async for line in response.aiter_lines():
                     if line.startswith("data: "):
                         data = line[6:]
@@ -110,15 +111,19 @@ class NexusHttpMixin:
                         try:
                             event = json.loads(data)
                         except ValueError:
-                            event = {}
-                        data = ""
+                            event: dict = {}
+                        data: str = ""
                         if not isinstance(event, dict):
                             continue
                         # Fetch the durable snapshot so the live transcript and reopened
                         # sessions use the same renderer and source of truth.
                         await self._fetch_and_store_job(job_id)
                         job = self.jobs.get(job_id)
-                        if self.active_job_id == job_id and job and job.status not in {"queued", "running"}:
+                        if (
+                            self.active_job_id == job_id
+                            and job
+                            and job.status not in {"queued", "running"}
+                        ):
                             return
                     elif line == "event: done":
                         await self._fetch_and_store_job(job_id)
@@ -134,7 +139,13 @@ class NexusHttpMixin:
         assert self.client is not None
         response = await self.client.post(
             "/jobs",
-            json={"prompt": prompt, "mode": getattr(self, "pending_mode", "agent"), "working_directory": getattr(self, "startup_directory", str(Path.cwd()))},
+            json={
+                "prompt": prompt,
+                "mode": getattr(self, "pending_mode", "agent"),
+                "working_directory": getattr(
+                    self, "startup_directory", str(Path.cwd())
+                ),
+            },
         )
         if response.status_code != 202:
             raise RuntimeError(
@@ -160,14 +171,19 @@ class NexusHttpMixin:
         assert self.client is not None
         response = await self.client.post(f"/jobs/{job_id}/cancel-question")
         if response.status_code != 200:
-            raise RuntimeError(f"cancel question failed ({response.status_code}): {response.text}")
+            raise RuntimeError(
+                f"cancel question failed ({response.status_code}): {response.text}"
+            )
         return self._to_job_state(response.json())
 
     async def _set_job_mode(self, job_id: str, mode: str) -> JobState:
+        """Set job mode function."""
         assert self.client is not None
         response = await self.client.post(f"/jobs/{job_id}/mode", json={"mode": mode})
         if response.status_code != 200:
-            raise RuntimeError(f"mode update failed ({response.status_code}): {response.text}")
+            raise RuntimeError(
+                f"mode update failed ({response.status_code}): {response.text}"
+            )
         return self._to_job_state(response.json())
 
     async def _get_job(self, job_id: str) -> JobState | None:
@@ -228,7 +244,7 @@ class NexusHttpMixin:
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            raise RuntimeError("invalid /llm/models payload")
+            raise TypeError("invalid /llm/models payload")
         return payload
 
     async def _set_model(self, model_id: str) -> None:
@@ -241,7 +257,7 @@ class NexusHttpMixin:
             try:
                 assert self.client is not None
                 response = await self.client.post("/llm/model", json={"id": model_id})
-                error = None
+                error: None = None
                 if response.is_error:
                     try:
                         payload = response.json()
@@ -249,7 +265,7 @@ class NexusHttpMixin:
                         try:
                             payload = json.loads(response.content.decode("utf-8-sig"))
                         except (UnicodeDecodeError, json.JSONDecodeError):
-                            payload = {}
+                            payload: dict = {}
                     error = payload.get("error") if isinstance(payload, dict) else None
                 if error == "unknown model ID":
                     log.write(
@@ -293,6 +309,7 @@ class NexusHttpMixin:
                 )
                 from rich.markup import escape
                 from textual.widgets import Label
+
                 label = self.query_one("#answer-model", Label)
                 label.update(f" ({escape(self._selected_model_name)})")
                 label.styles.display = "block"
@@ -306,6 +323,7 @@ class NexusHttpMixin:
             if self._last_failed_prompt:
                 self._pending_retry_prompt = self._last_failed_prompt
                 from ..ui.screens import ModelSwitchRetryScreen
+
                 self.push_screen(
                     ModelSwitchRetryScreen(self._selected_model_name or model_id),
                     callback=self._on_retry_last_prompt_decision,
@@ -435,9 +453,7 @@ class NexusHttpMixin:
             self._update_status_hints()
             return
 
-        self._set_connection_status(
-            f"Disconnected [{ERROR_COLOR}]●[/{ERROR_COLOR}]"
-        )
+        self._set_connection_status(f"Disconnected [{ERROR_COLOR}]●[/{ERROR_COLOR}]")
         if self._is_connected is not False:
             log = self.query_one("#log-output", RichLog)
             log.write(
@@ -467,7 +483,7 @@ class NexusHttpMixin:
             try:
                 raw_goal = json.loads(raw_goal)
             except (TypeError, ValueError):
-                raw_goal = {}
+                raw_goal: dict = {}
         return JobState(
             id=str(payload["id"]),
             status=str(payload.get("status", "unknown")),

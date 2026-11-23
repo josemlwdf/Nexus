@@ -1,10 +1,15 @@
+"""Module documentation."""
+
 from __future__ import annotations
-from typing import Any
+
+from typing import Any, ClassVar
+
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, ListItem, ListView
+
 from ..shared import (
     ConversationEntry,
     filter_conversation_entries,
@@ -19,8 +24,12 @@ class ConversationItem(ListItem):
         prompt = entry.prompt.strip() if entry.prompt else "(no prompt)"
         prompt_preview = prompt if len(prompt) <= 40 else f"{prompt[:37]}..."
         timestamp = entry.updated_at or "unknown time"
-        usage = "tokens unavailable" if entry.total_tokens is None else (
-            f"tokens {'~' if entry.usage_estimated else ''}{entry.total_tokens:,}"
+        usage = (
+            "tokens unavailable"
+            if entry.total_tokens is None
+            else (
+                f"tokens {'~' if entry.usage_estimated else ''}{entry.total_tokens:,}"
+            )
         )
         marker = "[x]" if selected else "[ ]"
         label = (
@@ -32,11 +41,10 @@ class ConversationItem(ListItem):
         super().__init__(Label(label, markup=False))
         self.job_id = entry.job_id
 
-
 class ModelSwitchRetryScreen(ModalScreen[bool]):
     """Confirmation modal asking whether to retry the last failed prompt."""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list] = [
         ("enter", "retry", "Retry"),
         ("escape", "cancel", "Cancel"),
     ]
@@ -71,11 +79,10 @@ class ModelSwitchRetryScreen(ModalScreen[bool]):
         """Dismiss modal without retrying."""
         self.dismiss(False)
 
-
 class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
     """Conversation browser over locally known jobs."""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list] = [
         ("enter", "select", "Select"),
         ("tab", "switch_tab", "Switch tab"),
         ("space", "toggle_selected", "Mark"),
@@ -85,7 +92,6 @@ class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
         ("n", "decline_delete", "Cancel delete"),
         ("escape", "cancel", "Back"),
     ]
-
 
     def __init__(self, entries: list[ConversationEntry]) -> None:
         """Init function."""
@@ -182,6 +188,7 @@ class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
 
     @property
     def selected_job_ids(self) -> set[str]:
+        """Selected job ids function."""
         return getattr(self, "_selected_job_ids", set())
 
     def action_toggle_selected(self) -> None:
@@ -189,6 +196,7 @@ class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
         self._mark_current()
 
     def _mark_current(self) -> None:
+        """Mark current function."""
         list_view = self.query_one("#conversation-list", ListView)
         if not list_view.children:
             return
@@ -242,16 +250,15 @@ class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
             query=self.search_query,
         )
         list_view = self.query_one("#conversation-list", ListView)
-        highlighted_job_id = None
-        if (
-            list_view.index is not None
-            and 0 <= list_view.index < len(list_view.children)
+        highlighted_job_id: None = None
+        if list_view.index is not None and 0 <= list_view.index < len(
+            list_view.children
         ):
             current = list_view.children[list_view.index]
             if isinstance(current, ConversationItem):
                 highlighted_job_id = current.job_id
         list_view.clear()
-        highlighted_index = 0
+        highlighted_index: int = 0
         for index, entry in enumerate(entries):
             if entry.job_id == highlighted_job_id:
                 highlighted_index = index

@@ -2,10 +2,16 @@
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 QUESTION_TOOL_NAME = "ask_question"
-
 
 class AskQuestionArguments(BaseModel):
     """Ask user a question and wait for answer."""
@@ -25,6 +31,7 @@ class AskQuestionArguments(BaseModel):
     @field_validator("question")
     @classmethod
     def _strip_and_validate_text(cls, value: str) -> str:
+        """Strip and validate text function."""
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("must be a non-empty string")
@@ -33,15 +40,17 @@ class AskQuestionArguments(BaseModel):
     @field_validator("recommended")
     @classmethod
     def _strip_recommended(cls, value: str) -> str:
+        """Strip recommended function."""
         return value.strip()
 
     @field_validator("options")
     @classmethod
     def _normalize_options(cls, value: list[str]) -> list[str]:
+        """Normalize options function."""
         cleaned: list[str] = []
         for item in value:
             if not isinstance(item, str):
-                raise ValueError("each option must be a string")
+                raise TypeError("each option must be a string")
             item = item.strip()
             if not item:
                 raise ValueError("options cannot be empty")
@@ -50,12 +59,12 @@ class AskQuestionArguments(BaseModel):
 
     @model_validator(mode="after")
     def _validate_recommended_option(self) -> "AskQuestionArguments":
+        """Validate recommended option function."""
         if not self.options and not self.recommended:
             return self
         if self.recommended not in self.options:
             raise ValueError("recommended must match one of the options")
         return self
-
 
 QUESTION_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -80,11 +89,10 @@ QUESTION_TOOL_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-
 def validate_question_arguments(arguments: Any) -> dict[str, Any]:
     """Validate ask_question arguments and return normalized data."""
     if not isinstance(arguments, dict):
-        raise ValueError("tool arguments must be an object")
+        raise TypeError("tool arguments must be an object")
     try:
         model = AskQuestionArguments.model_validate(arguments)
     except ValidationError as exc:

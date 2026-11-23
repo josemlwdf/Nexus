@@ -1,4 +1,10 @@
+"""Module documentation."""
+
 from __future__ import annotations
+
+from typing import ClassVar
+
+from rich.markup import escape
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
@@ -9,12 +15,11 @@ from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.strip import Strip
 from textual.widgets import Button, Input, Label, ListItem, ListView, TextArea
-from rich.markup import escape
+
 from ..shared import (
     ERROR_COLOR,
     HIGHLIGHT,
     INPUT_BACKGROUND_COLOR,
-    JobState,
     TEXT_COLOR,
     format_model_display_name,
     highlight,
@@ -28,7 +33,6 @@ class JobItem(ListItem):
         super().__init__(Label(text))
         self.job_id = job_id
 
-
 class SlashCommandItem(ListItem):
     """List item for slash command overlay options."""
 
@@ -38,17 +42,16 @@ class SlashCommandItem(ListItem):
         super().__init__(Label(f"{marker}[bold]{command}[/bold] \u2014 {description}"))
         self.command = command
 
-
 class CopyMessageItem(ListItem):
     """Selectable message row that retains the full text for copying."""
 
     def __init__(self, role: str, content: str, index: int) -> None:
+        """Init function."""
         preview = " ".join(content.split())
         if len(preview) > 72:
             preview = preview[:69] + "..."
         super().__init__(Label(f"{index}. {role.upper()}  {preview}", markup=False))
         self.message_text = content
-
 
 class ModelItem(ListItem):
     """List item for selectable model options, styled like slash suggestions."""
@@ -56,6 +59,7 @@ class ModelItem(ListItem):
     def __init__(
         self, model_id: str, label: str, selected: bool = False, available: bool = False
     ) -> None:
+        """Init function."""
         marker = "\u276f " if selected else "  "
         suffix = " (selected)" if selected else ""
         clean_label = format_model_display_name(label) or label
@@ -77,11 +81,17 @@ class ModelItem(ListItem):
         row.append(self.label_text)
         self.query_one(Label).update(row)
 
-
 class QuestionItem(ListItem):
     """Selectable answer option for a pending agent question."""
 
-    def __init__(self, value: str, recommended: bool = False, other: bool = False, cancel: bool = False) -> None:
+    def __init__(
+        self,
+        value: str,
+        recommended: bool = False,
+        other: bool = False,
+        cancel: bool = False,
+    ) -> None:
+        """Init function."""
         label = escape(value)
         if recommended:
             label += f" [bold {highlight}](Recommended)[/]"
@@ -90,10 +100,8 @@ class QuestionItem(ListItem):
         self.other = other
         self.cancel = cancel
 
-
 class SelectablePanel(Vertical):
     """Reusable compact panel with a heading and selectable list."""
-
 
     def __init__(
         self,
@@ -103,20 +111,22 @@ class SelectablePanel(Vertical):
         heading_id: str,
         list_id: str,
     ) -> None:
+        """Init function."""
         super().__init__(id=id)
         self.title = title
         self.heading_id = heading_id
         self.list_id = list_id
 
     def compose(self) -> ComposeResult:
+        """Compose function."""
         yield Label(self.title, id=self.heading_id)
         yield ListView(id=self.list_id)
-
 
 class QuestionPanel(Vertical):
     """Panel for a pending question and its keyboard hint."""
 
     def compose(self) -> ComposeResult:
+        """Compose function."""
         yield Label("", id="question-heading")
         yield Label(
             f"[bold {highlight}]Esc[/] [{TEXT_COLOR}]Cancel[/]",
@@ -124,11 +134,10 @@ class QuestionPanel(Vertical):
         )
         yield ListView(id="question-list")
 
-
 class ConfirmationPanel(Vertical):
     """Reusable inline panel for confirming or cancelling an action."""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list] = [
         Binding("enter", "confirm", "Confirm", priority=True),
         Binding("escape", "cancel", "Cancel", priority=True),
         Binding("left", "focus_previous_button", show=False, priority=True),
@@ -138,12 +147,13 @@ class ConfirmationPanel(Vertical):
     ]
 
     class Confirmed(Message):
-        pass
+        """Confirmed class."""
 
     class Cancelled(Message):
-        pass
+        """Cancelled class."""
 
     def compose(self) -> ComposeResult:
+        """Compose function."""
         yield Label("", id="confirmation-message", markup=False)
         with Horizontal(id="confirmation-actions"):
             yield Button("OK", id="confirmation-ok")
@@ -157,6 +167,7 @@ class ConfirmationPanel(Vertical):
         cancel_label: str = "Cancel",
         ok_variant: str = "primary",
     ) -> None:
+        """Configure function."""
         self.query_one("#confirmation-message", Label).update(message)
         ok_button = self.query_one("#confirmation-ok", Button)
         ok_button.label = ok_label
@@ -171,6 +182,7 @@ class ConfirmationPanel(Vertical):
         cancel_label: str = "Cancel",
         ok_variant: str = "primary",
     ) -> None:
+        """Show function."""
         self.configure(
             message,
             ok_label=ok_label,
@@ -181,10 +193,12 @@ class ConfirmationPanel(Vertical):
         self.query_one("#confirmation-ok", Button).focus()
 
     def hide(self) -> None:
+        """Hide function."""
         self.styles.display = "none"
 
     @on(Button.Pressed)
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        """On button pressed function."""
         event.stop()
         if event.button.id == "confirmation-ok":
             self.post_message(self.Confirmed())
@@ -192,18 +206,27 @@ class ConfirmationPanel(Vertical):
             self.post_message(self.Cancelled())
 
     def action_confirm(self) -> None:
-        self.post_message(self.Confirmed())
+        """Activate the currently focused button rather than always confirming."""
+        cancel_button = self.query_one("#confirmation-cancel", Button)
+        if cancel_button.has_focus:
+            self.post_message(self.Cancelled())
+        else:
+            self.post_message(self.Confirmed())
 
     def action_cancel(self) -> None:
+        """Action cancel function."""
         self.post_message(self.Cancelled())
 
     def action_focus_previous_button(self) -> None:
+        """Action focus previous button function."""
         self._focus_confirmation_button(-1)
 
     def action_focus_next_button(self) -> None:
+        """Action focus next button function."""
         self._focus_confirmation_button(1)
 
     def _focus_confirmation_button(self, offset: int) -> None:
+        """Focus confirmation button function."""
         buttons = list(self.query("#confirmation-actions Button"))
         if not buttons:
             return
@@ -213,21 +236,24 @@ class ConfirmationPanel(Vertical):
         )
         buttons[(current_index + offset) % len(buttons)].focus()
 
-
 class InlineTextInputPanel(Vertical):
     """Reusable inline single-line text entry panel."""
 
-    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+    BINDINGS: ClassVar[list] = [Binding("escape", "cancel", "Cancel", priority=True)]
 
     class Submitted(Message):
+        """Submitted class."""
+
         def __init__(self, value: str) -> None:
+            """Init function."""
             super().__init__()
             self.value = value
 
     class Cancelled(Message):
-        pass
+        """Cancelled class."""
 
     def compose(self) -> ComposeResult:
+        """Compose function."""
         yield Label("", id="inline-input-heading")
         yield Input(id="inline-input")
         yield Label(
@@ -236,6 +262,7 @@ class InlineTextInputPanel(Vertical):
         )
 
     def configure(self, title: str, placeholder: str, value: str = "") -> None:
+        """Configure function."""
         self.query_one("#inline-input-heading", Label).update(title)
         input_widget = self.query_one("#inline-input", Input)
         input_widget.placeholder = placeholder
@@ -243,17 +270,18 @@ class InlineTextInputPanel(Vertical):
 
     @on(Input.Submitted)
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        """On input submitted function."""
         event.stop()
         self.post_message(self.Submitted(event.value))
 
     def action_cancel(self) -> None:
+        """Action cancel function."""
         self.post_message(self.Cancelled())
-
 
 class PromptTextArea(TextArea):
     """Multiline prompt editor with an explicit submit key."""
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list] = [
         Binding("enter", "submit_prompt", "Submit", priority=True),
     ]
 

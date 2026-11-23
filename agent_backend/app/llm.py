@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import httpx
 
+import httpx
 
 def list_available_models(
     *,
@@ -52,7 +52,6 @@ def list_available_models(
         unique_models.append(model)
     return unique_models
 
-
 def update_configured_model(*, config_path: str, model_id: str) -> None:
     """Persist the selected configured LLM entry ID in config.json."""
     cleaned_id = model_id.strip()
@@ -62,12 +61,14 @@ def update_configured_model(*, config_path: str, model_id: str) -> None:
     config_file = Path(config_path)
     raw = json.loads(config_file.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
-        raise ValueError("config root must be an object")
+        raise TypeError("config root must be an object")
 
     llm = raw.get("llm")
     if not isinstance(llm, list) or not llm:
         raise ValueError("config.llm must be a non-empty array of provider entries")
-    if not any(isinstance(entry, dict) and entry.get("id") == cleaned_id for entry in llm):
+    if not any(
+        isinstance(entry, dict) and entry.get("id") == cleaned_id for entry in llm
+    ):
         raise ValueError("unknown model ID")
     raw["selected_model"] = cleaned_id
     config_file.write_text(f"{json.dumps(raw, indent=2)}\n", encoding="utf-8")

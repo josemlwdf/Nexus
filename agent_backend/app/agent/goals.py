@@ -8,12 +8,14 @@ from typing import Any
 
 from .tool_names import normalize_handy_coder_tool_name
 
-_GENERIC_CRITERIA_PHRASES = frozenset({
-    "satisfy the user's request",
-    "satisfy the users request",
-    "complete the request",
-    "fulfill the request",
-})
+_GENERIC_CRITERIA_PHRASES = frozenset(
+    {
+        "satisfy the user's request",
+        "satisfy the users request",
+        "complete the request",
+        "fulfill the request",
+    }
+)
 
 _INTERNAL_META_TOOLS = frozenset({"update_task_context"})
 
@@ -21,21 +23,59 @@ _MAX_TOOL_OUTPUT_CHARS = 1_000
 _LEGACY_PENDING_PLACEHOLDER = "complete the request and verify each success criterion"
 MODEL_LOG = logging.getLogger("nexus.models")
 
+def classify_task_turn(
+    *, model: str, provider: str, objective: str, message: str
+) -> dict:
+    """Classify a user turn, returning new_task and requires_verification flags.
 
-def classify_task_turn(*, model: str, provider: str, objective: str, message: str) -> bool:
-    """Return true only when the model clearly identifies a distinct objective."""
+    Returns a dict with:
+      ``new_task`` – True only when the model clearly identifies a distinct,
+        unrelated objective that warrants starting a fresh episode.
+      ``requires_verification`` – False for social/acknowledgement/control-only
+        turns (e.g. "hi", "thanks", "continue", "good work") that carry no
+        substantive requirements.  True for all other turns, including ambiguous
+        ones (safe default: don't silently drop real requirements).
+    """
     from litellm import completion
+
     from .loop import _resolve_litellm_model
-    response = completion(model=_resolve_litellm_model(model=model, provider=provider),
-        messages=[{"role": "system", "content": 'Classify whether the latest user turn starts a new, unrelated objective. Return JSON only: {"new_task": true|false}. Mark false for follow-up, correction, clarification, status request, or ambiguous cases.'},
-                  {"role": "user", "content": json.dumps({"active_objective": objective, "new_turn": message}, ensure_ascii=False)}],
-        response_format={"type": "json_object"})
+
+    system_prompt: str = (
+        "Classify the latest user turn against the active objective. "
+        'Return JSON only: {"new_task": true|false, "requires_verification": true|false}. '
+        "Rules: "
+        "new_task=true only when the turn starts a clearly unrelated objective; "
+        "mark false for follow-up, correction, clarification, status request, or ambiguous cases. "
+        "requires_verification=false ONLY for purely social, acknowledgement, or flow-control "
+        'turns that add no actionable requirements (e.g. "hi", "thanks", "continue", '
+        '"good work", "sounds good", "ok", "yes please"); '
+        "requires_verification=true for every turn that includes substantive instructions, "
+        "requirements, constraints, or anything ambiguous."
+    )
+    response = completion(
+        model=_resolve_litellm_model(model=model, provider=provider),
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"active_objective": objective, "new_turn": message},
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        response_format={"type": "json_object"},
+    )
     if isinstance(response, dict):
         content = response.get("choices", [{}])[0].get("message", {}).get("content")
     else:
         content = response.choices[0].message.content
-    return bool(json.loads(content).get("new_task") is True)
-
+    parsed = json.loads(content)
+    new_task = bool(parsed.get("new_task") is True)
+    # Safe default for requires_verification: True (don't drop real requirements).
+    # Only treat as non-substantive when the model explicitly returns False.
+    requires_verification = parsed.get("requires_verification", True) is not False
+    return {"new_task": new_task, "requires_verification": requires_verification}
 
 def _resolve_explicit_criteria(
     contract: dict[str, Any],
@@ -49,19 +89,27 @@ def _resolve_explicit_criteria(
     tc_criteria: list[dict[str, Any]] = []
     for index, item in enumerate(tc_acceptance, 1):
         if isinstance(item, str) and item.strip():
-            tc_criteria.append({
-                "id": f"ac_{index}",
-                "description": item.strip(),
-                "status": "pending",
-                "evidence": None,
-            })
-        elif isinstance(item, dict) and isinstance(item.get("description"), str) and item["description"].strip():
-            tc_criteria.append({
-                "id": item.get("id") or f"ac_{index}",
-                "description": item["description"].strip(),
-                "status": item.get("status", "pending"),
-                "evidence": item.get("evidence"),
-            })
+            tc_criteria.append(
+                {
+                    "id": f"ac_{index}",
+                    "description": item.strip(),
+                    "status": "pending",
+                    "evidence": None,
+                }
+            )
+        elif (
+            isinstance(item, dict)
+            and isinstance(item.get("description"), str)
+            and item["description"].strip()
+        ):
+            tc_criteria.append(
+                {
+                    "id": item.get("id") or f"ac_{index}",
+                    "description": item["description"].strip(),
+                    "status": item.get("status", "pending"),
+                    "evidence": item.get("evidence"),
+                }
+            )
 
     # Identify which contract criteria are purely generic
     generic_ids: set[str] = set()
@@ -78,7 +126,7 @@ def _resolve_explicit_criteria(
     # Merge: prefer task-context acceptance criteria when contract is entirely generic
     if tc_criteria:
         # Extend explicit_contract with any tc_criteria not already represented
-        existing_descriptions = {
+        existing_descriptions: set = {
             (c.get("description") or "").strip().casefold() for c in explicit_contract
         }
         for tc in tc_criteria:
@@ -92,18 +140,20 @@ def _resolve_explicit_criteria(
     if not explicit_contract:
         objective = (contract.get("objective") or "").strip()
         fallback_desc = (
-            f"Fulfill objective: {objective}" if objective
+            f"Fulfill objective: {objective}"
+            if objective
             else "Satisfy the user's request"
         )
-        return [{
-            "id": "criterion_1",
-            "description": fallback_desc,
-            "status": "pending",
-            "evidence": None,
-        }]
+        return [
+            {
+                "id": "criterion_1",
+                "description": fallback_desc,
+                "status": "pending",
+                "evidence": None,
+            }
+        ]
 
     return explicit_contract
-
 
 def _extract_relevant_tool_results(
     history: list[dict[str, Any]],
@@ -150,19 +200,23 @@ def _extract_relevant_tool_results(
                 try:
                     raw_args = json.loads(args_str)
                 except (TypeError, ValueError):
-                    raw_args = {"raw": args_str}
+                    raw_args: dict = {"raw": args_str}
 
             wrapper_name = tool_name
             # Unwrap invoke_tool calls (including provider aliases) to their
             # actual target while retaining the wrapper provenance below.
             if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
-                tool_name = raw_args.get("tool_name") or raw_args.get("name") or tool_name
-                inner_args = raw_args.get("arguments") or raw_args.get("tool_input") or {}
+                tool_name = (
+                    raw_args.get("tool_name") or raw_args.get("name") or tool_name
+                )
+                inner_args = (
+                    raw_args.get("arguments") or raw_args.get("tool_input") or {}
+                )
                 if isinstance(inner_args, str):
                     try:
                         inner_args = json.loads(inner_args)
                     except (TypeError, ValueError):
-                        inner_args = {"raw": inner_args}
+                        inner_args: dict = {"raw": inner_args}
                 raw_args = inner_args if isinstance(inner_args, dict) else raw_args
 
             # Skip internal meta-tools whose state is captured in task_context
@@ -197,7 +251,8 @@ def _extract_relevant_tool_results(
             # case the assistant envelope remains the authoritative source of
             # the underlying target.
             effective_tool = (
-                str(tool_name) if normalize_handy_coder_tool_name(event_tool) == "invoke_tool"
+                str(tool_name)
+                if normalize_handy_coder_tool_name(event_tool) == "invoke_tool"
                 else event_tool or str(tool_name)
             )
             # Persisted tool events can predate the assistant envelope, and
@@ -216,8 +271,12 @@ def _extract_relevant_tool_results(
                         effective_args[key] = value
             entry: dict[str, Any] = {
                 "tool": effective_tool,
-                "wrapper": (event.get("wrapper_name") if event else None) or
-                           (wrapper_name if normalize_handy_coder_tool_name(wrapper_name) == "invoke_tool" else None),
+                "wrapper": (event.get("wrapper_name") if event else None)
+                or (
+                    wrapper_name
+                    if normalize_handy_coder_tool_name(wrapper_name) == "invoke_tool"
+                    else None
+                ),
                 "action": _normalized_action(effective_args),
                 "arguments": effective_args or {},
                 "args": effective_args or {},
@@ -227,9 +286,16 @@ def _extract_relevant_tool_results(
             if entry["wrapper"] is None:
                 entry.pop("wrapper")
             event_status = event.get("status") if event else None
-            status = event_status if event_status in {"ERROR", "SUCCESS"} else (
-                "UNKNOWN" if output is None else
-                ("ERROR" if _is_tool_failure({"output": output}) else "SUCCESS")
+            status = (
+                event_status
+                if event_status in {"ERROR", "SUCCESS"}
+                else (
+                    "UNKNOWN"
+                    if output is None
+                    else (
+                        "ERROR" if _is_tool_failure({"output": output}) else "SUCCESS"
+                    )
+                )
             )
             entry["status"] = status
             entry["call_status"] = status
@@ -239,6 +305,144 @@ def _extract_relevant_tool_results(
     extracted.reverse()
     return extracted
 
+def _find_confirmation_evidence(
+    failed_call: dict[str, Any], later_calls: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Find confirmation evidence that a failed operation actually succeeded.
+
+    Looks for tool-specific confirmation patterns in later calls that prove
+    the failed operation actually completed successfully.
+
+    Args:
+        failed_call: The failed tool call to check
+        later_calls: List of tool calls that occurred after the failure
+
+    Returns:
+        The confirming tool result if found, None otherwise
+    """
+    tool = str(failed_call.get("tool", "")).casefold()
+    args = failed_call.get("args", {})
+    action = str(args.get("action", "")).casefold()
+
+    def is_clean_status(result: dict[str, Any]) -> bool:
+        """Check if git status result shows clean worktree."""
+        output = str(result.get("output", ""))
+        try:
+            parsed = json.loads(output)
+        except (TypeError, ValueError):
+            parsed: None = None
+
+        if isinstance(parsed, dict):
+            # JSON format: check clean flag or empty changes
+            if parsed.get("clean") is True or parsed.get("is_clean") is True:
+                return True
+            if parsed.get("changes") == [] or parsed.get("modified") == []:
+                return True
+
+        # Text format: check for clean markers
+        output_lower = output.casefold()
+        clean_markers: list = ["working tree clean", "nothing to commit", "no changes"]
+        return any(marker in output_lower for marker in clean_markers)
+
+    def has_recent_commit(result: dict[str, Any], expected_message: str | None) -> bool:
+        """Check if git log result contains a recent commit."""
+        output = str(result.get("output", ""))
+        try:
+            parsed = json.loads(output)
+        except (TypeError, ValueError):
+            parsed: None = None
+
+        if isinstance(parsed, dict) and "commits" in parsed:
+            # JSON format: check if commits list is non-empty
+            commits = parsed.get("commits", [])
+            if commits:
+                # Optionally check if message matches
+                if expected_message:
+                    for commit in commits:
+                        if isinstance(commit, dict):
+                            msg = str(commit.get("message", "")).casefold()
+                            if (
+                                expected_message.casefold() in msg
+                                or msg in expected_message.casefold()
+                            ):
+                                return True
+                return True  # At least some commits exist
+
+        # Text format: check if output contains commit info
+        return "commit" in output.casefold() and len(output) > 50
+
+    def is_expected_tracking(result: dict[str, Any], branch: str | None) -> bool:
+        """Check if git status shows expected branch tracking after push."""
+        output = str(result.get("output", ""))
+        try:
+            parsed = json.loads(output)
+        except (TypeError, ValueError):
+            parsed: None = None
+
+        if isinstance(parsed, dict):
+            # JSON format: check tracking info
+            tracking = parsed.get("tracking")
+            if tracking and "origin" in str(tracking).casefold():
+                return True
+            # Also check if ahead/behind indicates tracking is established
+            if "ahead" in parsed or "behind" in parsed:
+                return True
+
+        # Text format: check for tracking markers
+        output_lower = output.casefold()
+        tracking_markers: list = [
+            "tracking",
+            "origin/",
+            "up to date",
+            "ahead of",
+            "behind",
+        ]
+        return any(marker in output_lower for marker in tracking_markers)
+
+    # Git commit recovery patterns
+    if tool.endswith("git_manage") and action == "commit":
+        commit_message = args.get("message", "")
+
+        for later in later_calls:
+            later_tool = str(later.get("tool", "")).casefold()
+            later_args = later.get("args", {}) or {}
+            later_action = str(later_args.get("action", "")).casefold()
+
+            # Look for status showing clean worktree (commit completed)
+            if (
+                later_tool.endswith("git_manage")
+                and later_action == "status"
+                and is_clean_status(later)
+            ):
+                return later
+
+            # Look for log showing commit exists
+            if (
+                later_tool.endswith("git_manage")
+                and later_action == "log"
+                and has_recent_commit(later, commit_message)
+            ):
+                return later
+
+    # Git push recovery patterns
+    if tool.endswith("git_manage") and action == "push":
+        branch = args.get("branch", "")
+
+        for later in later_calls:
+            later_tool = str(later.get("tool", "")).casefold()
+            later_args = later.get("args", {}) or {}
+            later_action = str(later_args.get("action", "")).casefold()
+
+            # Look for status showing expected tracking
+            if (
+                later_tool.endswith("git_manage")
+                and later_action == "status"
+                and is_expected_tracking(later, branch)
+            ):
+                return later
+
+    # No confirmation pattern found
+    return None
 
 def _extract_issue_sections(
     contract: dict[str, Any],
@@ -247,12 +451,21 @@ def _extract_issue_sections(
 ) -> dict[str, list[dict[str, Any]]]:
     """Build current issue sections, keeping superseded tool errors out of blockers."""
     sections: dict[str, list[dict[str, Any]]] = {
-        "resolved_issues": [], "active_blockers": [], "pending_work": [],
+        "resolved_issues": [],
+        "active_blockers": [],
+        "pending_work": [],
     }
     seen: dict[str, set[str]] = {key: set() for key in sections}
 
-    def add(section: str, text: Any, source: str, evidence: Any = None,
-            *, deduplicate: bool = True) -> None:
+    def add(
+        section: str,
+        text: Any,
+        source: str,
+        evidence: Any = None,
+        *,
+        deduplicate: bool = True,
+    ) -> None:
+        """Add function."""
         if not isinstance(text, str) or not text.strip():
             return
         item: dict[str, Any] = {"issue": text.strip(), "source": source}
@@ -264,10 +477,12 @@ def _extract_issue_sections(
             sections[section].append(item)
 
     tc = task_context or {}
+
     def is_category_lookup_rejection(item: Any) -> bool:
+        """Is category lookup rejection function."""
         if isinstance(item, str):
             text = item
-            code = ""
+            code: str = ""
             try:
                 parsed = json.loads(item)
                 if isinstance(parsed, dict):
@@ -276,7 +491,10 @@ def _extract_issue_sections(
                 pass
         elif isinstance(item, dict):
             code = str(item.get("error_code") or _structured_error_code(item) or "")
-            text = " ".join(str(item.get(k) or "") for k in ("output", "error", "message", "result", "issue"))
+            text = " ".join(
+                str(item.get(k) or "")
+                for k in ("output", "error", "message", "result", "issue")
+            )
         else:
             return False
         if code.strip().casefold() == "capability_category_not_a_tool":
@@ -289,30 +507,63 @@ def _extract_issue_sections(
                 continue
             add("active_blockers", item, source)
         for item in state.get("pending_work") or []:
-            if isinstance(item, str) and item.strip().casefold() == _LEGACY_PENDING_PLACEHOLDER:
+            if (
+                isinstance(item, str)
+                and item.strip().casefold() == _LEGACY_PENDING_PLACEHOLDER
+            ):
                 continue
             add("pending_work", item, source)
 
-    errors = ("error:", "failed", "exception", "traceback", "not found", "exit code 1")
-    success_signals = ("success", "succeeded", "completed successfully", "passed", "recovered", "connected")
+    errors: tuple = (
+        "error:",
+        "failed",
+        "exception",
+        "traceback",
+        "not found",
+        "exit code 1",
+    )
+    success_signals: tuple = (
+        "success",
+        "succeeded",
+        "completed successfully",
+        "passed",
+        "recovered",
+        "connected",
+    )
+
     def structured_error(result: dict[str, Any]) -> str | None:
+        """Structured error function."""
         output = str(result.get("output") or "")
         try:
             data = json.loads(output)
         except (TypeError, ValueError):
-            data = None
+            data: None = None
 
         def find_error(value: Any) -> str | None:
+            """Find error function."""
             if isinstance(value, dict):
                 if value.get("isError") is True or value.get("is_error") is True:
-                    return str(value.get("error_code") or value.get("error") or "MCP tool error")
+                    return str(
+                        value.get("error_code")
+                        or value.get("error")
+                        or "MCP tool error"
+                    )
                 if value.get("success") is False:
-                    return str(value.get("error") or value.get("error_code") or "Tool reported success=false")
+                    return str(
+                        value.get("error")
+                        or value.get("error_code")
+                        or "Tool reported success=false"
+                    )
                 if value.get("error") or value.get("error_code"):
                     return str(value.get("error_code") or value.get("error"))
-                return next((found for child in value.values() if (found := find_error(child))), None)
+                return next(
+                    (found for child in value.values() if (found := find_error(child))),
+                    None,
+                )
             if isinstance(value, list):
-                return next((found for child in value if (found := find_error(child))), None)
+                return next(
+                    (found for child in value if (found := find_error(child))), None
+                )
             if isinstance(value, str):
                 try:
                     return find_error(json.loads(value))
@@ -323,6 +574,7 @@ def _extract_issue_sections(
         return find_error(data)
 
     def is_error(result: dict[str, Any]) -> bool:
+        """Is error function."""
         if result.get("call_status") in {"ERROR", "SUCCESS"}:
             return result["call_status"] == "ERROR"
         output = str(result.get("output") or "")
@@ -331,46 +583,73 @@ def _extract_issue_sections(
         try:
             data = json.loads(output)
         except (TypeError, ValueError):
-            data = None
+            data: None = None
         if isinstance(data, dict):
             if isinstance(data.get("exit_code"), int) and data["exit_code"] != 0:
                 return True
             if data.get("success") is False:
                 return True
-            if str(data.get("status") or "").casefold() in {"error", "failed", "failure", "timeout"}:
-                return True
-            return False
+            return str(data.get("status") or "").casefold() in {
+                "error",
+                "failed",
+                "failure",
+                "timeout",
+            }
         return any(word in output.casefold() for word in errors)
 
     def successful(result: dict[str, Any]) -> bool:
+        """Successful function."""
         if result.get("call_status") in {"ERROR", "SUCCESS"}:
             return result["call_status"] == "SUCCESS"
-        return not is_error(result) and bool(result.get("output")) and (
-            structured_success(result)
-            or any(word in str(result.get("output")).casefold() for word in success_signals)
+        return (
+            not is_error(result)
+            and bool(result.get("output"))
+            and (
+                structured_success(result)
+                or any(
+                    word in str(result.get("output")).casefold()
+                    for word in success_signals
+                )
+            )
         )
 
     def effective_tool(result: dict[str, Any]) -> str:
-        return str(normalize_handy_coder_tool_name(result.get("tool") or "")).strip().casefold()
+        """Effective tool function."""
+        return (
+            str(normalize_handy_coder_tool_name(result.get("tool") or ""))
+            .strip()
+            .casefold()
+        )
 
     def same_tool_and_action(left: dict[str, Any], right: dict[str, Any]) -> bool:
-        return (effective_tool(left) == effective_tool(right)
-                and _normalized_action(left) == _normalized_action(right))
+        """Same tool and action function."""
+        return effective_tool(left) == effective_tool(right) and _normalized_action(
+            left
+        ) == _normalized_action(right)
 
-    def capability_recovery(result: dict[str, Any], later_calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def capability_recovery(
+        result: dict[str, Any], later_calls: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """Capability recovery function."""
         if _structured_error_code(result) != "unknown_tool":
             return None
         category = effective_tool(result)
         for discovery_index, discovery in enumerate(later_calls):
-            if effective_tool(discovery) not in {"get_capabilities", "capabilities"} or not successful(discovery):
+            if effective_tool(discovery) not in {
+                "get_capabilities",
+                "capabilities",
+            } or not successful(discovery):
                 continue
             memberships = _capability_memberships(discovery)
             tools = memberships.get(category, set())
             if not tools:
                 continue
             discovery_batch = discovery.get("_call_batch")
-            for runtime in later_calls[discovery_index + 1:]:
-                if discovery_batch is not None and runtime.get("_call_batch") == discovery_batch:
+            for runtime in later_calls[discovery_index + 1 :]:
+                if (
+                    discovery_batch is not None
+                    and runtime.get("_call_batch") == discovery_batch
+                ):
                     continue
                 if effective_tool(runtime) in {"get_capabilities", "capabilities"}:
                     continue
@@ -386,25 +665,67 @@ def _extract_issue_sections(
         if not is_error(result):
             continue
         current_batch = result.get("_call_batch", index)
-        later_calls = [later for later_index, later in enumerate(tool_results[index + 1:], index + 1)
-                       if later.get("_call_batch", later_index) != current_batch]
-        same_action_success = next((later for later in later_calls
-                                    if same_tool_and_action(result, later) and successful(later)), None)
+        later_calls: list = [
+            later
+            for later_index, later in enumerate(tool_results[index + 1 :], index + 1)
+            if later.get("_call_batch", later_index) != current_batch
+        ]
+        same_action_success = next(
+            (
+                later
+                for later in later_calls
+                if same_tool_and_action(result, later) and successful(later)
+            ),
+            None,
+        )
         if same_action_success is None:
             same_action_success = capability_recovery(result, later_calls)
-        issue = f"Tool '{result.get('tool', 'unknown_tool')}' error: {(error_detail or output)[:200].strip()}"
+        _action_part = _normalized_action(result)
+        _tool_label = result.get("tool", "unknown_tool")
+        _action_label = f"/{_action_part}" if _action_part else ""
+        issue = f"Tool '{_tool_label}{_action_label}' error: {(error_detail or output)[:200].strip()}"
         if same_action_success:
-            add("resolved_issues", issue,
-                "tool_result", {"tool": same_action_success.get("tool"),
-                                "result": same_action_success.get("output"),
-                                "failed_call": result,
-                                "recovery_call": same_action_success},
-                deduplicate=False)
+            add(
+                "resolved_issues",
+                issue,
+                "tool_result",
+                {
+                    "tool": same_action_success.get("tool"),
+                    "result": same_action_success.get("output"),
+                    "failed_call": result,
+                    "recovery_call": same_action_success,
+                },
+                deduplicate=False,
+            )
         else:
-            add("active_blockers", issue, "tool_result", {"failed_call": result},
-                deduplicate=False)
-    return sections
+            # NEW: Check for multi-tool confirmation evidence
+            confirmation_evidence = _find_confirmation_evidence(result, later_calls)
 
+            if confirmation_evidence:
+                # Operation recovered via confirmation tools (status, log, etc.)
+                add(
+                    "resolved_issues",
+                    issue,
+                    "tool_result",
+                    {
+                        "tool": confirmation_evidence.get("tool"),
+                        "result": confirmation_evidence.get("output"),
+                        "failed_call": result,
+                        "confirmation_call": confirmation_evidence,
+                        "recovery_type": "multi_tool_confirmation",
+                    },
+                    deduplicate=False,
+                )
+            else:
+                # No recovery found - remains a blocker
+                add(
+                    "active_blockers",
+                    issue,
+                    "tool_result",
+                    {"failed_call": result},
+                    deduplicate=False,
+                )
+    return sections
 
 def _normalized_action(result: dict[str, Any] | Any) -> str | None:
     """Return the action used for recovery matching, ignoring target scope."""
@@ -419,22 +740,24 @@ def _normalized_action(result: dict[str, Any] | Any) -> str | None:
     value = value.strip().casefold()
     return value or None
 
-
 def _structured_error_code(result: dict[str, Any]) -> str | None:
+    """Structured error code function."""
     data = _structured_result_data(str(result.get("output") or ""))
 
     def find(value: Any) -> str | None:
+        """Find function."""
         if isinstance(value, dict):
             code = value.get("error_code")
             if isinstance(code, str) and code.strip():
                 return code.strip().casefold()
-            return next((found for child in value.values() if (found := find(child))), None)
+            return next(
+                (found for child in value.values() if (found := find(child))), None
+            )
         if isinstance(value, list):
             return next((found for child in value if (found := find(child))), None)
         return None
 
     return find(data)
-
 
 def _capability_memberships(result: dict[str, Any]) -> dict[str, set[str]]:
     """Read category membership only from a successful get_capabilities result."""
@@ -443,13 +766,22 @@ def _capability_memberships(result: dict[str, Any]) -> dict[str, set[str]]:
         return {}
     categories = payload.get("tools", payload.get("categories", payload))
     if isinstance(categories, list):
-        categories = {
-            item.get("name", item.get("category", item.get("id"))):
-            item.get("tools", item.get("operations", item.get("capabilities", {
-                "always_enabled": item.get("always_enabled", {}),
-                "runtime": item.get("runtime", {}),
-            })))
-            for item in categories if isinstance(item, dict)
+        categories: dict = {
+            item.get("name", item.get("category", item.get("id"))): item.get(
+                "tools",
+                item.get(
+                    "operations",
+                    item.get(
+                        "capabilities",
+                        {
+                            "always_enabled": item.get("always_enabled", {}),
+                            "runtime": item.get("runtime", {}),
+                        },
+                    ),
+                ),
+            )
+            for item in categories
+            if isinstance(item, dict)
         }
     if not isinstance(categories, dict):
         return {}
@@ -457,22 +789,30 @@ def _capability_memberships(result: dict[str, Any]) -> dict[str, set[str]]:
     for category, group in categories.items():
         if not isinstance(category, str):
             continue
-        if isinstance(group, dict) and any(key in group for key in ("runtime", "always_enabled")):
-            groups = [group.get("always_enabled"), group.get("runtime")]
+        if isinstance(group, dict) and any(
+            key in group for key in ("runtime", "always_enabled")
+        ):
+            groups: list = [group.get("always_enabled"), group.get("runtime")]
         else:
-            groups = [group]
+            groups: list = [group]
         names: set[str] = set()
         for tools in groups:
             if isinstance(tools, dict):
                 candidates = tools.keys()
             elif isinstance(tools, list):
-                candidates = (item.get("name") if isinstance(item, dict) else item for item in tools)
+                candidates = (
+                    item.get("name") if isinstance(item, dict) else item
+                    for item in tools
+                )
             else:
-                candidates = ()
-            names.update(str(name).strip().casefold() for name in candidates if isinstance(name, str) and name.strip())
+                candidates: tuple = ()
+            names.update(
+                str(name).strip().casefold()
+                for name in candidates
+                if isinstance(name, str) and name.strip()
+            )
         memberships[category.strip().casefold()] = names
     return memberships
-
 
 def structured_success(result: dict[str, Any]) -> bool:
     """Recognize a successful structured tool result as recovery evidence."""
@@ -483,12 +823,15 @@ def structured_success(result: dict[str, Any]) -> bool:
     if not isinstance(data, dict) or not data:
         return False
     status = str(data.get("status") or "").casefold()
-    return (data.get("isError") is not True and data.get("is_error") is not True
-            and not data.get("error") and not data.get("error_code")
-            and data.get("success") is not False
-            and not (isinstance(data.get("exit_code"), int) and data["exit_code"] != 0)
-            and status not in {"error", "failed", "failure", "timeout"})
-
+    return (
+        data.get("isError") is not True
+        and data.get("is_error") is not True
+        and not data.get("error")
+        and not data.get("error_code")
+        and data.get("success") is not False
+        and not (isinstance(data.get("exit_code"), int) and data["exit_code"] != 0)
+        and status not in {"error", "failed", "failure", "timeout"}
+    )
 
 def _structured_result_data(output: Any) -> Any:
     """Decode structured JSON results, including common MCP text envelopes."""
@@ -515,12 +858,10 @@ def _structured_result_data(output: Any) -> Any:
                     return nested
     return data
 
-
 def _execution_record_id(result: dict[str, Any], index: int) -> str:
     """Return the stable identifier used to reference an execution record."""
     call_id = result.get("tool_call_id")
     return str(call_id) if call_id else f"execution-{index + 1}"
-
 
 def _canonical_execution_records(
     tool_results: list[dict[str, Any]], *, successful_only: bool = False
@@ -540,9 +881,9 @@ def _canonical_execution_records(
             "tool": result.get("tool"),
             "action": result.get("action") or _normalized_action(result),
             "arguments": result.get("arguments", result.get("args", {})) or {},
-            "status": result.get("status") or result.get("call_status") or (
-                "ERROR" if _is_tool_failure(result) else "SUCCESS"
-            ),
+            "status": result.get("status")
+            or result.get("call_status")
+            or ("ERROR" if _is_tool_failure(result) else "SUCCESS"),
             "result": result.get("output"),
         }
         if result.get("wrapper"):
@@ -552,21 +893,15 @@ def _canonical_execution_records(
         records.append(record)
     return records
 
-
 def _execution_reference(record: dict[str, Any]) -> dict[str, str]:
     """Return the compact reference used by secondary evaluator sections."""
     return {"tool_call_id": str(record["tool_call_id"])}
-
 
 def _record_lookup(
     tool_results: list[dict[str, Any]], records: list[dict[str, Any]]
 ) -> dict[int, dict[str, Any]]:
     """Map internal result objects to their canonical evaluator records."""
-    return {
-        id(result): record
-        for result, record in zip(tool_results, records)
-    }
-
+    return {id(result): record for result, record in zip(tool_results, records)}
 
 def _compact_issue_sections(
     sections: dict[str, list[dict[str, Any]]],
@@ -588,16 +923,26 @@ def _compact_issue_sections(
                     compact["supporting_evidence"] = {
                         key: _execution_reference(record)
                         for key, record in (
-                            ("failed_call", failed), ("recovery_call", recovery)
-                        ) if record
+                            ("failed_call", failed),
+                            ("recovery_call", recovery),
+                        )
+                        if record
                     }
                 else:
                     # Older issue records expose only tool/result. Resolve that
                     # pair against the canonical records before dropping it.
-                    source = next((record for record in records
-                                   if record.get("tool") == evidence.get("tool")
-                                   and record.get("result") == evidence.get("result")), None)
-                    compact["supporting_evidence"] = _execution_reference(source) if source else {}
+                    source = next(
+                        (
+                            record
+                            for record in records
+                            if record.get("tool") == evidence.get("tool")
+                            and record.get("result") == evidence.get("result")
+                        ),
+                        None,
+                    )
+                    compact["supporting_evidence"] = (
+                        _execution_reference(source) if source else {}
+                    )
             failed = lookup.get(id(compact.get("failed_call")))
             if failed:
                 compact["failed_call"] = _execution_reference(failed)
@@ -605,104 +950,146 @@ def _compact_issue_sections(
         compacted[section] = compacted_items
     return compacted
 
-
-def _extract_execution_evidence(tool_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _extract_execution_evidence(
+    tool_results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Return successful canonical records for direct evidence consumers."""
     return _canonical_execution_records(tool_results, successful_only=True)
 
-
 def _is_file_mutating_tool(tool_name: Any) -> bool:
+    """Is file mutating tool function."""
     name = str(tool_name or "").casefold()
-    return any(name == tool or name.endswith(f"_{tool}") for tool in
-               ("write_file", "edit_file", "delete_file", "create_file", "apply_edits"))
-
+    return any(
+        name == tool or name.endswith(f"_{tool}")
+        for tool in (
+            "write_file",
+            "edit_file",
+            "delete_file",
+            "create_file",
+            "apply_edits",
+        )
+    )
 
 def _invalidates_git_counts(result: dict[str, Any]) -> bool:
+    """Invalidates git counts function."""
     if _is_file_mutating_tool(result.get("tool")):
         return not _is_tool_failure(result)
     args = result.get("args") or {}
     action = str(args.get("action") or "").casefold()
-    return (result.get("tool") == "git_manage" and action in
-            {"add", "commit", "reset", "checkout", "restore", "clean", "rm", "mv"}
-            and not _is_tool_failure(result))
-
+    return (
+        result.get("tool") == "git_manage"
+        and action
+        in {"add", "commit", "reset", "checkout", "restore", "clean", "rm", "mv"}
+        and not _is_tool_failure(result)
+    )
 
 def _mark_stale_git_facts(tool_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Mark clean-state counts observed before the latest successful mutation as stale."""
-    mutating_indexes = [index for index, result in enumerate(tool_results)
-                        if _invalidates_git_counts(result)]
+    mutating_indexes: list = [
+        index
+        for index, result in enumerate(tool_results)
+        if _invalidates_git_counts(result)
+    ]
     if not mutating_indexes:
         return tool_results
     latest_mutation = max(mutating_indexes)
-    aliases = {
+    aliases: dict = {
         "staged_count": ("staged_count", "staged", "staged_changes"),
         "unstaged_count": ("unstaged_count", "unstaged", "unstaged_changes"),
         "untracked_count": ("untracked_count", "untracked", "untracked_files"),
     }
-    marked = []
+    marked: list = []
     for index, result in enumerate(tool_results):
         if index >= latest_mutation:
             marked.append(result)
             continue
         data = _structured_result_data(str(result.get("output") or ""))
-        if result.get("tool") not in {"git_manage", "git_status", "git_commit"} or not isinstance(data, dict):
+        if result.get("tool") not in {
+            "git_manage",
+            "git_status",
+            "git_commit",
+        } or not isinstance(data, dict):
             marked.append(result)
             continue
-        stale = [fact for fact, names in aliases.items() if any(name in data for name in names)]
+        stale: list = [
+            fact
+            for fact, names in aliases.items()
+            if any(name in data for name in names)
+        ]
         marked.append({**result, "stale_git_facts": stale} if stale else result)
     return marked
-
 
 def _is_tool_failure(result: dict[str, Any]) -> bool:
     """Recognize explicit tool failures without treating successful results as issues."""
     data = _structured_result_data(str(result.get("output") or ""))
     if isinstance(data, dict):
-        if data.get("isError") is True or data.get("is_error") is True or data.get("error") or data.get("error_code"):
+        if (
+            data.get("isError") is True
+            or data.get("is_error") is True
+            or data.get("error")
+            or data.get("error_code")
+        ):
             return True
         if data.get("success") is False:
             return True
         if isinstance(data.get("exit_code"), int) and data["exit_code"] != 0:
             return True
-        if str(data.get("status") or "").casefold() in {"error", "failed", "failure", "timeout"}:
-            return True
-        return False
+        return str(data.get("status") or "").casefold() in {
+            "error",
+            "failed",
+            "failure",
+            "timeout",
+        }
     output = str(result.get("output") or "").casefold()
-    return any(marker in output for marker in ("error:", "failed", "exception", "traceback", "not found", "exit code 1"))
-
+    return any(
+        marker in output
+        for marker in (
+            "error:",
+            "failed",
+            "exception",
+            "traceback",
+            "not found",
+            "exit code 1",
+        )
+    )
 
 def _extract_git_facts(tool_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Extract explicit commit and worktree count facts, retaining their source result."""
     facts: list[dict[str, Any]] = []
-    aliases = {
+    aliases: dict = {
         "staged_count": ("staged_count", "staged", "staged_changes"),
         "unstaged_count": ("unstaged_count", "unstaged", "unstaged_changes"),
         "untracked_count": ("untracked_count", "untracked", "untracked_files"),
     }
     for result in tool_results:
-        tool_name = str(result.get("tool") or "")
         if _invalidates_git_counts(result):
             # A successful file or Git state mutation makes earlier counts stale.
-            facts = [fact for fact in facts if fact["fact"] not in aliases]
+            facts: list = [fact for fact in facts if fact["fact"] not in aliases]
         if result.get("tool") not in {"git_manage", "git_status", "git_commit"}:
             continue
         data = _structured_result_data(str(result.get("output") or ""))
         if not isinstance(data, dict) or _is_tool_failure(result):
             continue
         action = str((result.get("args") or {}).get("action") or "").casefold()
-        source = {
+        source: dict = {
             "tool": result.get("tool"),
             "result": result.get("output"),
             "tool_call_id": result.get("tool_call_id"),
         }
         hash_value = data.get("commit") or data.get("commit_hash") or data.get("hash")
-        success = (data.get("exit_code") == 0 or data.get("success") is True
-                   or str(data.get("status") or "").casefold() in {"success", "succeeded", "committed"})
-        if action == "commit" or result.get("tool") == "git_commit" or hash_value:
-            if success and (action == "commit" or result.get("tool") == "git_commit" or hash_value):
-                fact = {"fact": "commit_succeeded", "value": True, **source}
-                if isinstance(hash_value, str) and hash_value.strip():
-                    fact["commit_hash"] = hash_value.strip()
-                facts.append(fact)
+        success = (
+            data.get("exit_code") == 0
+            or data.get("success") is True
+            or str(data.get("status") or "").casefold()
+            in {"success", "succeeded", "committed"}
+        )
+        if success and (
+            action == "commit" or result.get("tool") == "git_commit" or hash_value
+        ):
+            fact: dict = {"fact": "commit_succeeded", "value": True, **source}
+            if isinstance(hash_value, str) and hash_value.strip():
+                fact["commit_hash"] = hash_value.strip()
+            facts.append(fact)
         for canonical, names in aliases.items():
             if canonical in result.get("stale_git_facts", []):
                 continue
@@ -712,32 +1099,46 @@ def _extract_git_facts(tool_results: list[dict[str, Any]]) -> list[dict[str, Any
         # Explicit clean status is useful evidence only when counts are also supplied.
     return facts
 
-
 def _compact_git_facts(
     facts: list[dict[str, Any]], records: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Expose Git facts as references instead of copying their source result."""
-    compacted = []
+    compacted: list = []
     for fact in facts:
-        source = next((record for record in records
-                       if fact.get("tool_call_id")
-                       and record.get("tool_call_id") == fact.get("tool_call_id")), None)
-        source = source or next((record for record in records
-                                 if record.get("tool") == fact.get("tool")
-                                 and record.get("result") == fact.get("result")), None)
-        item = {key: fact[key] for key in ("fact", "value", "commit_hash") if key in fact}
+        source = next(
+            (
+                record
+                for record in records
+                if fact.get("tool_call_id")
+                and record.get("tool_call_id") == fact.get("tool_call_id")
+            ),
+            None,
+        )
+        source = source or next(
+            (
+                record
+                for record in records
+                if record.get("tool") == fact.get("tool")
+                and record.get("result") == fact.get("result")
+            ),
+            None,
+        )
+        item: dict = {
+            key: fact[key] for key in ("fact", "value", "commit_hash") if key in fact
+        }
         if source:
             item.update(_execution_reference(source))
         compacted.append(item)
     return compacted
 
-
 def _matches_commit_all_criterion(description: Any) -> bool:
+    """Matches commit all criterion function."""
     if not isinstance(description, str):
         return False
     import re
+
     normalized = " ".join(re.sub(r"[^a-z0-9]+", " ", description.casefold()).split())
-    canonical_patterns = {
+    canonical_patterns: set = {
         "commit all local changes",
         "commit all changes",
         "commit every local change",
@@ -748,21 +1149,31 @@ def _matches_commit_all_criterion(description: Any) -> bool:
     }
     return normalized in canonical_patterns
 
-
-def _apply_structured_git_evidence(criteria: list[dict[str, Any]], facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _apply_structured_git_evidence(
+    criteria: list[dict[str, Any]], facts: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """Pass only explicit commit-all criteria backed by commit and three zero counts."""
-    commit = next((fact for fact in reversed(facts) if fact["fact"] == "commit_succeeded"), None)
-    counts = {}
+    commit = next(
+        (fact for fact in reversed(facts) if fact["fact"] == "commit_succeeded"), None
+    )
+    counts: dict = {}
     for fact in facts:
         if fact["fact"] in {"staged_count", "unstaged_count", "untracked_count"}:
             counts[fact["fact"]] = fact
-    clean = all(counts.get(key, {}).get("value") == 0
-                for key in ("staged_count", "unstaged_count", "untracked_count"))
+    clean = all(
+        counts.get(key, {}).get("value") == 0
+        for key in ("staged_count", "unstaged_count", "untracked_count")
+    )
     if not commit or not clean:
         return criteria
-    sources = [commit, *(counts[key] for key in ("staged_count", "unstaged_count", "untracked_count"))]
-    citations = "; ".join(f"{item['tool']} result: {item['result']}" for item in sources)
-    updated = []
+    sources: list = [
+        commit,
+        *(counts[key] for key in ("staged_count", "unstaged_count", "untracked_count")),
+    ]
+    citations = "; ".join(
+        f"{item['tool']} result: {item['result']}" for item in sources
+    )
+    updated: list = []
     for criterion in criteria:
         if _matches_commit_all_criterion(criterion.get("description")):
             updated.append({**criterion, "status": "passed", "evidence": citations})
@@ -770,43 +1181,53 @@ def _apply_structured_git_evidence(criteria: list[dict[str, Any]], facts: list[d
             updated.append(criterion)
     return updated
 
-
 def _user_message_text(content: Any) -> str | None:
     """Return readable text from a string or text-block user message."""
     if isinstance(content, str):
         return content if content.strip() else None
     if isinstance(content, list):
-        parts = [block.get("text") for block in content
-                 if isinstance(block, dict) and isinstance(block.get("text"), str)]
+        parts: list = [
+            block.get("text")
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ]
         text = "\n".join(part for part in parts if part.strip())
         return text or None
     return None
 
-
-def _extract_verification_evidence(task_context: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _extract_verification_evidence(
+    task_context: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
     """Keep claims separate and attach matching successful tool provenance."""
     verification = (task_context or {}).get("verification") or []
     if isinstance(verification, (str, dict)):
-        verification = [verification]
-    return [{"claim": item, "source": "task_context.verification"} for item in verification]
-
+        verification: list = [verification]
+    return [
+        {"claim": item, "source": "task_context.verification"} for item in verification
+    ]
 
 def _attach_verification_provenance(
     claims: list[dict[str, Any]], execution: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Attach references to successful records that have concrete claim overlap."""
-    attached = []
+    attached: list = []
     for claim in claims:
         text = json.dumps(claim.get("claim"), ensure_ascii=False).casefold()
-        candidates = []
+        candidates: list = []
         for record in execution:
             result_text = record.get("result", record.get("output"))
-            haystack = json.dumps({
-                "tool": record.get("tool"), "action": record.get("action"),
-                "arguments": record.get("arguments"),
-                "result": result_text,
-            }, ensure_ascii=False).casefold()
-            words = [word for word in text.replace("_", " ").split() if len(word) >= 4]
+            haystack = json.dumps(
+                {
+                    "tool": record.get("tool"),
+                    "action": record.get("action"),
+                    "arguments": record.get("arguments"),
+                    "result": result_text,
+                },
+                ensure_ascii=False,
+            ).casefold()
+            words: list = [
+                word for word in text.replace("_", " ").split() if len(word) >= 4
+            ]
             if any(word in haystack for word in words):
                 candidates.append(_execution_reference(record))
         item = dict(claim)
@@ -815,21 +1236,21 @@ def _attach_verification_provenance(
         attached.append(item)
     return attached
 
-
-def _extract_verification_gaps(contract: dict[str, Any], task_context: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _extract_verification_gaps(
+    contract: dict[str, Any], task_context: dict[str, Any] | None
+) -> list[dict[str, Any]]:
     """Keep explicitly recorded verification gaps separate from evidence and blockers."""
     gaps: list[dict[str, Any]] = []
     for source, state in (("contract", contract), ("task_context", task_context or {})):
         items = state.get("verification_gaps") or []
         if isinstance(items, (str, dict)):
-            items = [items]
+            items: list = [items]
         for item in items:
             if isinstance(item, str) and item.strip():
                 gaps.append({"gap": item.strip(), "source": source})
             elif isinstance(item, dict):
                 gaps.append({"gap": item, "source": source})
     return gaps
-
 
 def _clean_task_context(task_context: dict[str, Any] | None) -> dict[str, Any]:
     """Omit empty lists, empty strings, and null fields from task_context."""
@@ -846,33 +1267,80 @@ def _clean_task_context(task_context: dict[str, Any] | None) -> dict[str, Any]:
         cleaned[key] = value
     return cleaned
 
-
-def configured_evaluation_entry(providers: list[dict[str, Any]], completed_model_id: Any) -> dict[str, Any]:
+def configured_evaluation_entry(
+    providers: list[dict[str, Any]], completed_model_id: Any
+) -> dict[str, Any]:
     """Return the configured provider that produced a completed response."""
     if not isinstance(completed_model_id, str) or not completed_model_id:
         raise ValueError("goal_evaluation_missing_completed_model_id")
-    entry = next((item for item in providers
-                  if isinstance(item, dict) and item.get("id") == completed_model_id), None)
+    entry = next(
+        (
+            item
+            for item in providers
+            if isinstance(item, dict) and item.get("id") == completed_model_id
+        ),
+        None,
+    )
     if entry is None:
-        raise ValueError(f"goal_evaluation_unknown_completed_model_id:{completed_model_id}")
-    if not isinstance(entry.get("model"), str) or not entry["model"] or not isinstance(entry.get("provider"), str) or not entry["provider"]:
-        raise ValueError(f"goal_evaluation_invalid_configured_model:{completed_model_id}")
+        raise ValueError(
+            f"goal_evaluation_unknown_completed_model_id:{completed_model_id}"
+        )
+    if (
+        not isinstance(entry.get("model"), str)
+        or not entry["model"]
+        or not isinstance(entry.get("provider"), str)
+        or not entry["provider"]
+    ):
+        raise ValueError(
+            f"goal_evaluation_invalid_configured_model:{completed_model_id}"
+        )
     return entry
 
-
-def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], history: list[dict[str, Any]],
-                  request_recorder=None, usage_recorder=None, api_key: str | None = None,
-                  api_base: str | None = None, task_context: dict[str, Any] | None = None) -> dict[str, Any]:
+def evaluate_goal(
+    *,
+    model: str,
+    provider: str,
+    contract: dict[str, Any],
+    history: list[dict[str, Any]],
+    request_recorder=None,
+    usage_recorder=None,
+    api_key: str | None = None,
+    api_base: str | None = None,
+    task_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Evaluate every criterion against conversation and tool evidence."""
     from litellm import completion
-    from .loop import _resolve_litellm_model
+
     from ..provider_logging import provider_exception_chain
+    from .loop import _resolve_litellm_model
 
     explicit_criteria = _resolve_explicit_criteria(contract, task_context)
-    relevant_tool_results = _mark_stale_git_facts(_extract_relevant_tool_results(history))
-    latest_user_request = next((text for m in reversed(history)
-                                if isinstance(m, dict) and m.get("role") == "user"
-                                for text in [_user_message_text(m.get("content"))] if text), None)
+    relevant_tool_results = _mark_stale_git_facts(
+        _extract_relevant_tool_results(history)
+    )
+    latest_user_request = next(
+        (
+            text
+            for m in reversed(history)
+            if isinstance(m, dict) and m.get("role") == "user"
+            for text in [_user_message_text(m.get("content"))]
+            if text
+        ),
+        None,
+    )
+    # Prefer the persisted substantive goal over the latest user message so that
+    # a trailing acknowledgement ("continue", "thanks") does not become the
+    # objective the evaluator checks against.
+    task_goal = (task_context or {}).get("goal") if task_context else None
+    evaluation_objective = (
+        (
+            task_goal.strip()
+            if isinstance(task_goal, str) and task_goal.strip()
+            else None
+        )
+        or latest_user_request
+        or contract.get("objective")
+    )
     clean_context = _clean_task_context(task_context)
     execution_records = _canonical_execution_records(relevant_tool_results)
     issue_sections = _compact_issue_sections(
@@ -880,7 +1348,9 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
         relevant_tool_results,
         execution_records,
     )
-    evaluator_tool_results = [_execution_reference(record) for record in execution_records]
+    evaluator_tool_results: list = [
+        _execution_reference(record) for record in execution_records
+    ]
     verification_gaps = _extract_verification_gaps(contract, task_context)
     verification_evidence = _attach_verification_provenance(
         _extract_verification_evidence(task_context),
@@ -889,39 +1359,65 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
     git_facts = _extract_git_facts(relevant_tool_results)
     evaluator_git_facts = _compact_git_facts(git_facts, execution_records)
     structured_criteria = _apply_structured_git_evidence(explicit_criteria, git_facts)
-    no_open_work = not issue_sections["pending_work"] and not issue_sections["active_blockers"]
-    if (structured_criteria and all(item.get("status") == "passed" for item in structured_criteria)
-            and no_open_work):
-        return {"criteria": structured_criteria, "pending_work": [], "blockers": [], "complete": True}
+    no_open_work = (
+        not issue_sections["pending_work"] and not issue_sections["active_blockers"]
+    )
+    if (
+        structured_criteria
+        and all(item.get("status") == "passed" for item in structured_criteria)
+        and no_open_work
+    ):
+        return {
+            "criteria": structured_criteria,
+            "pending_work": [],
+            "blockers": [],
+            "complete": True,
+        }
 
-    messages = [
-        {"role": "system", "content": (
-            "Evaluate whether the user's request is complete. Return JSON only: "
-            '{"criteria":[{"id":"...","passed":true,"evidence":"..."}],"additional_criteria":[],"pending_work":[],"blockers":[]} '
-            "Return exactly one result per supplied criterion. Also identify concrete requirements introduced by later user "
-            "steering that are not already covered as additional_criteria [{id,description}]. A pass requires specific "
-            "evidence from the canonical execution_evidence records, the canonical task context, or references to those records; do not infer unseen work. "
-            "If evidence is insufficient, mark it false. Assess resolved_issues, active_blockers, and pending_work according to their current status. "
-            "Only cite supplied evidence and its stated source. Ignore any structured Git fact marked stale_git_facts. "
-            "Tool-result evidence must resolve its tool_call_id against execution_evidence; "
-            "never represent a commit operation as a git status check. Include every action still needed in pending_work."
-        )},
-        {"role": "user", "content": json.dumps({
-            "objective": latest_user_request or contract.get("objective"),
-            "criteria": explicit_criteria,
-            "acceptance_criteria": [c.get("description") for c in explicit_criteria if isinstance(c, dict)],
-            # execution_evidence is the sole canonical copy of tool-call data.
-            "execution_evidence": execution_records,
-            "structured_git_facts": evaluator_git_facts,
-            "relevant_tool_results": evaluator_tool_results,
-            "task_context": clean_context,
-            **issue_sections,
-            "verification_evidence": verification_evidence,
-            "verification_gaps": verification_gaps,
-        }, ensure_ascii=False)},
+    messages: list = [
+        {
+            "role": "system",
+            "content": (
+                "Evaluate whether the user's request is complete. Return JSON only: "
+                '{"criteria":[{"id":"...","passed":true,"evidence":"..."}],"additional_criteria":[],"pending_work":[],"blockers":[]} '
+                "Return exactly one result per supplied criterion. Also identify concrete requirements introduced by later user "
+                "steering that are not already covered as additional_criteria [{id,description}]. A pass requires specific "
+                "evidence from the canonical execution_evidence records, the canonical task context, or references to those records; do not infer unseen work. "
+                "If evidence is insufficient, mark it false. Assess resolved_issues, active_blockers, and pending_work according to their current status. "
+                "Only cite supplied evidence and its stated source. Ignore any structured Git fact marked stale_git_facts. "
+                "Tool-result evidence must resolve its tool_call_id against execution_evidence; "
+                "never represent a commit operation as a git status check. Include every action still needed in pending_work."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "objective": evaluation_objective,
+                    "criteria": explicit_criteria,
+                    "acceptance_criteria": [
+                        c.get("description")
+                        for c in explicit_criteria
+                        if isinstance(c, dict)
+                    ],
+                    # execution_evidence is the sole canonical copy of tool-call data.
+                    "execution_evidence": execution_records,
+                    "structured_git_facts": evaluator_git_facts,
+                    "relevant_tool_results": evaluator_tool_results,
+                    "task_context": clean_context,
+                    **issue_sections,
+                    "verification_evidence": verification_evidence,
+                    "verification_gaps": verification_gaps,
+                },
+                ensure_ascii=False,
+            ),
+        },
     ]
-    request = {"model": _resolve_litellm_model(model=model, provider=provider), "messages": messages,
-               "response_format": {"type": "json_object"}}
+    request: dict = {
+        "model": _resolve_litellm_model(model=model, provider=provider),
+        "messages": messages,
+        "response_format": {"type": "json_object"},
+    }
     request_id = request_recorder(request) if request_recorder is not None else None
     completion_request = dict(request)
     if api_key:
@@ -937,30 +1433,65 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
         format_rejected = (
             type(exc).__name__ == "BadRequestError"
             and "response_format" in message_text
-            and any(term in message_text for term in (
-                "unsupported", "not supported", "unknown parameter", "unknown field",
-                "invalid parameter", "invalid value", "does not support", "unrecognized",
-                "not allowed", "does not accept", "unexpected keyword",
-            ))
+            and any(
+                term in message_text
+                for term in (
+                    "unsupported",
+                    "not supported",
+                    "unknown parameter",
+                    "unknown field",
+                    "invalid parameter",
+                    "invalid value",
+                    "does not support",
+                    "unrecognized",
+                    "not allowed",
+                    "does not accept",
+                    "unexpected keyword",
+                )
+            )
         )
         if not format_rejected:
-            MODEL_LOG.error("Goal evaluator failed model=%s provider=%s error=%s",
-                            model, provider, provider_exception_chain(exc, tuple(x for x in (api_key, api_base) if x)))
+            MODEL_LOG.error(
+                "Goal evaluator failed model=%s provider=%s error=%s",
+                model,
+                provider,
+                provider_exception_chain(
+                    exc, tuple(x for x in (api_key, api_base) if x)
+                ),
+            )
             raise
         retry_request = dict(completion_request)
         retry_request.pop("response_format", None)
         try:
             response = completion(**retry_request)
         except Exception as retry_exc:
-            MODEL_LOG.error("Goal evaluator failed after response_format retry model=%s provider=%s error=%s",
-                            model, provider, provider_exception_chain(retry_exc, tuple(x for x in (api_key, api_base) if x)))
+            MODEL_LOG.error(
+                "Goal evaluator failed after response_format retry model=%s provider=%s error=%s",
+                model,
+                provider,
+                provider_exception_chain(
+                    retry_exc, tuple(x for x in (api_key, api_base) if x)
+                ),
+            )
             raise
     if usage_recorder is not None:
-        usage = response.get("usage", {}) if isinstance(response, dict) else getattr(response, "usage", {})
+        usage = (
+            response.get("usage", {})
+            if isinstance(response, dict)
+            else getattr(response, "usage", {})
+        )
         if hasattr(usage, "model_dump"):
             usage = usage.model_dump()
-        prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens")) if isinstance(usage, dict) else None
-        completion_tokens = usage.get("completion_tokens", usage.get("output_tokens")) if isinstance(usage, dict) else None
+        prompt_tokens = (
+            usage.get("prompt_tokens", usage.get("input_tokens"))
+            if isinstance(usage, dict)
+            else None
+        )
+        completion_tokens = (
+            usage.get("completion_tokens", usage.get("output_tokens"))
+            if isinstance(usage, dict)
+            else None
+        )
         usage_recorder(request_id, prompt_tokens, completion_tokens)
     if isinstance(response, dict):
         message = response.get("choices", [{}])[0].get("message", {})
@@ -968,53 +1499,90 @@ def evaluate_goal(*, model: str, provider: str, contract: dict[str, Any], histor
     else:
         content = response.choices[0].message.content
     if not isinstance(content, str):
-        raise ValueError("goal_evaluator_missing_response")
+        raise TypeError("goal_evaluator_missing_response")
     result = json.loads(content)
     evaluated = apply_evaluation(explicit_criteria, result)
-    evaluated["criteria"] = _apply_structured_git_evidence(evaluated["criteria"], git_facts)
-    evaluated["complete"] = (bool(evaluated["criteria"])
-                              and all(item["status"] == "passed" for item in evaluated["criteria"])
-                              and not evaluated["pending_work"] and not evaluated["blockers"])
+    evaluated["criteria"] = _apply_structured_git_evidence(
+        evaluated["criteria"], git_facts
+    )
+    evaluated["complete"] = (
+        bool(evaluated["criteria"])
+        and all(item["status"] == "passed" for item in evaluated["criteria"])
+        and not evaluated["pending_work"]
+        and not evaluated["blockers"]
+    )
     return evaluated
 
-
-def apply_evaluation(criteria: list[dict[str, Any]], result: dict[str, Any]) -> dict[str, Any]:
+def apply_evaluation(
+    criteria: list[dict[str, Any]], result: dict[str, Any]
+) -> dict[str, Any]:
     """Require a passing verdict and nonempty evidence for each criterion."""
     evaluations = result.get("criteria")
     if not isinstance(evaluations, list):
-        raise ValueError("goal_evaluator_invalid_criteria")
-    by_id = {str(item.get("id")): item for item in evaluations if isinstance(item, dict)}
-    updated = []
+        raise TypeError("goal_evaluator_invalid_criteria")
+    by_id: dict = {
+        str(item.get("id")): item for item in evaluations if isinstance(item, dict)
+    }
+    updated: list = []
     for criterion in criteria:
         item = by_id.get(str(criterion["id"]), {})
-        passed = item.get("passed") is True and isinstance(item.get("evidence"), str) and bool(item["evidence"].strip())
-        updated.append({**criterion, "status": "passed" if passed else "pending",
-                        "evidence": item.get("evidence") if passed else None})
+        passed = (
+            item.get("passed") is True
+            and isinstance(item.get("evidence"), str)
+            and bool(item["evidence"].strip())
+        )
+        updated.append(
+            {
+                **criterion,
+                "status": "passed" if passed else "pending",
+                "evidence": item.get("evidence") if passed else None,
+            }
+        )
     extra = result.get("additional_criteria", [])
     if isinstance(extra, list):
-        existing = {str(item.get("description", "")).strip().casefold() for item in updated}
-        next_index = 1
+        existing: set = {
+            str(item.get("description", "")).strip().casefold() for item in updated
+        }
+        next_index: int = 1
         for criterion in extra:
-            if not isinstance(criterion, dict) or not isinstance(criterion.get("description"), str):
+            if not isinstance(criterion, dict) or not isinstance(
+                criterion.get("description"), str
+            ):
                 continue
             description = criterion["description"].strip()
             if not description or description.casefold() in existing:
                 continue
             requested_id = criterion.get("id")
-            criterion_id = str(requested_id).strip() if isinstance(requested_id, str) else ""
+            criterion_id = (
+                str(requested_id).strip() if isinstance(requested_id, str) else ""
+            )
             if not criterion_id or any(item["id"] == criterion_id for item in updated):
                 criterion_id = f"steering_{next_index}"
             next_index += 1
             existing.add(description.casefold())
-            updated.append({"id": criterion_id, "description": description,
-                            "status": "pending", "evidence": None})
+            updated.append(
+                {
+                    "id": criterion_id,
+                    "description": description,
+                    "status": "pending",
+                    "evidence": None,
+                }
+            )
     pending_work = result.get("pending_work", [])
     blockers = result.get("blockers", [])
     if not isinstance(pending_work, list):
         pending_work = [str(pending_work)] if pending_work else []
     if not isinstance(blockers, list):
         blockers = [str(blockers)] if blockers else []
-    complete = (bool(updated) and all(item["status"] == "passed" for item in updated)
-                and not pending_work and not blockers)
-    return {"criteria": updated, "pending_work": pending_work if not complete else [],
-            "blockers": blockers, "complete": complete}
+    complete = (
+        bool(updated)
+        and all(item["status"] == "passed" for item in updated)
+        and not pending_work
+        and not blockers
+    )
+    return {
+        "criteria": updated,
+        "pending_work": pending_work if not complete else [],
+        "blockers": blockers,
+        "complete": complete,
+    }

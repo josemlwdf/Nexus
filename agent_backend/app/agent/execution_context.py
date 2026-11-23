@@ -5,37 +5,95 @@ from __future__ import annotations
 import re
 from typing import Any
 
-
 _CORE_INSTRUCTION_SECTIONS = {
-    "ROLE", "TASK", "CORE RULES", "GOAL RULES", "COMMUNICATION RULES", "CORE LOOP",
+    "ROLE",
+    "TASK",
+    "CORE RULES",
+    "GOAL RULES",
+    "COMMUNICATION RULES",
+    "CORE LOOP",
 }
 _OPTIONAL_INSTRUCTION_SECTIONS = {
-    "TASK CONTEXT MANAGEMENT", "SUBAGENT RULES", "ASYNC EXECUTION",
+    "TASK CONTEXT MANAGEMENT",
+    "SUBAGENT RULES",
+    "ASYNC EXECUTION",
 }
 _CORE_TOOLS = {
-    "ask_question", "update_task_context", "get_capabilities", "get_tool_details",
-    "invoke_tool", "change_mode", "set_thinking_level",
+    "ask_question",
+    "update_task_context",
+    "get_capabilities",
+    "get_tool_details",
+    "invoke_tool",
+    "change_mode",
+    "set_thinking_level",
     "manage_execution_registry",
-    "mcp_handy_coder_get_capabilities", "mcp_handy_coder_get_tool_details",
+    "mcp_handy_coder_get_capabilities",
+    "mcp_handy_coder_get_tool_details",
     "mcp_handy_coder_invoke_tool",
 }
 _STOP_WORDS = {
-    "about", "after", "again", "also", "and", "any", "are", "because", "been",
-    "before", "being", "between", "could", "does", "from", "have", "into", "make",
-    "more", "need", "only", "please", "same", "should", "some", "that", "them",
-    "then", "there", "these", "they", "this", "through", "using", "what", "when",
-    "where", "which", "with", "would", "your", "task", "work", "goal",
+    "about",
+    "after",
+    "again",
+    "also",
+    "and",
+    "any",
+    "are",
+    "because",
+    "been",
+    "before",
+    "being",
+    "between",
+    "could",
+    "does",
+    "from",
+    "have",
+    "into",
+    "make",
+    "more",
+    "need",
+    "only",
+    "please",
+    "same",
+    "should",
+    "some",
+    "that",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "through",
+    "using",
+    "what",
+    "when",
+    "where",
+    "which",
+    "with",
+    "would",
+    "your",
+    "task",
+    "work",
+    "goal",
 }
 
-
 def _tokens(value: str) -> set[str]:
-    return {token for token in re.findall(r"[a-z0-9]+", value.casefold())
-            if len(token) > 2 and token not in _STOP_WORDS}
+    """Tokens function."""
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", value.casefold())
+        if len(token) > 2 and token not in _STOP_WORDS
+    }
 
-
-def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
-                               task_context: dict[str, Any] | None = None,
-                               has_spawned_subagents: bool = False) -> str:
+def select_instruction_modules(
+    prompt: str,
+    *,
+    task_text: str,
+    mode: str,
+    task_context: dict[str, Any] | None = None,
+    has_spawned_subagents: bool = False,
+) -> str:
     """Keep the core contract and add optional instruction sections as needed."""
     lines = prompt.splitlines()
     sections: list[tuple[str | None, list[str]]] = []
@@ -55,15 +113,39 @@ def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
 
     context = task_context or {}
     tokens = _tokens(task_text)
-    context_needed = bool(any(context.get(key) for key in (
-        "acceptance_criteria", "constraints", "decisions", "completed_work",
-        "verification", "pending_work", "blockers", "subagents",
-    ))) or len(tokens) >= 8 or any(word in task_text.casefold() for word in (
-        "implement", "multiple", "verify", "test", "refactor", "build", "create",
-    ))
+    context_needed = (
+        bool(
+            any(
+                context.get(key)
+                for key in (
+                    "acceptance_criteria",
+                    "constraints",
+                    "decisions",
+                    "completed_work",
+                    "verification",
+                    "pending_work",
+                    "blockers",
+                    "subagents",
+                )
+            )
+        )
+        or len(tokens) >= 8
+        or any(
+            word in task_text.casefold()
+            for word in (
+                "implement",
+                "multiple",
+                "verify",
+                "test",
+                "refactor",
+                "build",
+                "create",
+            )
+        )
+    )
     has_subagents = bool(has_spawned_subagents or context.get("subagents"))
     delegation_needed = mode == "multiagent" or has_subagents
-    selected = []
+    selected: list = []
     for name, content in sections:
         keep = name is None or name in _CORE_INSTRUCTION_SECTIONS
         if name == "TASK CONTEXT MANAGEMENT":
@@ -71,17 +153,18 @@ def select_instruction_modules(prompt: str, *, task_text: str, mode: str,
         elif name in {"SUBAGENT RULES", "ASYNC EXECUTION"}:
             keep = delegation_needed
         elif name in _OPTIONAL_INSTRUCTION_SECTIONS:
-            keep = False
+            keep: bool = False
         else:
             # Keep custom prompt sections by default; only the known optional
             # modules are omitted, so local safeguards remain intact.
-            keep = True
+            keep: bool = True
         if keep:
             selected.extend(content)
     return "\n".join(selected).strip()
 
-
-def select_task_tools(tools: list[dict[str, Any]], *, task_text: str) -> list[dict[str, Any]]:
+def select_task_tools(
+    tools: list[dict[str, Any]], *, task_text: str
+) -> list[dict[str, Any]]:
     """Select tools relevant to the current work while retaining discovery."""
     task_tokens = _tokens(task_text)
     if not task_tokens:

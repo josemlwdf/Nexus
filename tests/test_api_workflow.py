@@ -5,19 +5,19 @@ from pathlib import Path
 
 import pytest
 
-from agent_backend.app import create_app
-import agent_backend.app.agent.loop as loop_module
 import agent_backend.app.agent.goals as goals_module
+import agent_backend.app.agent.loop as loop_module
+from agent_backend.app import create_app
 from agent_backend.app.agent.mcp_client import MCPClientManager
-import agent_backend.app.routes as routes
-
 
 def _install_test_prompts(config_path: Path) -> None:
+    """Install test prompts function."""
     directory = config_path.parent / "prompts"
     directory.mkdir(exist_ok=True)
     source = Path(__file__).resolve().parents[1] / "prompts" / "prompts.md"
-    (directory / "prompts.md").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-
+    (directory / "prompts.md").write_text(
+        source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
 
 def test_health_endpoint_reports_status_and_configured_workers(app_client) -> None:
     """Test health endpoint reports status and configured workers function."""
@@ -32,8 +32,8 @@ def test_health_endpoint_reports_status_and_configured_workers(app_client) -> No
     assert payload["mcp_servers"] == []
     assert payload["mcp_tools"] == []
 
-
 def test_job_mode_defaults_validates_and_updates(app_client) -> None:
+    """Test job mode defaults validates and updates function."""
     app, client = app_client
     del app
     created = client.post("/jobs", json={"prompt": "mode check"})
@@ -43,7 +43,9 @@ def test_job_mode_defaults_validates_and_updates(app_client) -> None:
     job_id = created_payload["job_id"]
     assert client.post("/jobs", json=[{"prompt": "bad"}]).status_code == 400
     assert client.get(f"/jobs/{job_id}").get_json()["mode"] == "agent"
-    assert client.post(f"/jobs/{job_id}/mode", json={"mode": "invalid"}).status_code == 400
+    assert (
+        client.post(f"/jobs/{job_id}/mode", json={"mode": "invalid"}).status_code == 400
+    )
     assert client.post(f"/jobs/{job_id}/mode", json={"mode": []}).status_code == 400
     changed = client.post(f"/jobs/{job_id}/mode", json={"mode": "plan"})
     assert changed.status_code == 200
@@ -51,40 +53,62 @@ def test_job_mode_defaults_validates_and_updates(app_client) -> None:
     assert client.get(f"/jobs/{job_id}").get_json()["mode"] == "plan"
     listed = client.get("/jobs").get_json()["jobs"]
     assert next(item for item in listed if item["id"] == job_id)["mode"] == "plan"
-    explicitly_multiagent = client.post("/jobs", json={"prompt": "mode is optional", "mode": "multiagent"})
+    explicitly_multiagent = client.post(
+        "/jobs", json={"prompt": "mode is optional", "mode": "multiagent"}
+    )
     assert explicitly_multiagent.status_code == 202
     assert explicitly_multiagent.get_json()["mode"] == "multiagent"
 
-
 def test_cancel_question_endpoint_state_checks_and_queues(app_client) -> None:
+    """Test cancel question endpoint state checks and queues function."""
     app, client = app_client
     created = client.post("/jobs", json={"prompt": "pick"}).get_json()
     job_id = created["job_id"]
     db_path = app.extensions["agent_backend"]["db_path"]
     from agent_backend.app.database import update_job
-    update_job(db_path, job_id, status="awaiting_input",
-               history=[{"role": "user", "content": "pick"}, {"role": "assistant", "tool_calls": [{"id": "q"}]}],
-               pending_question={"question": "Pick?", "options": ["A"]}, pending_tool_call_id="q")
+
+    update_job(
+        db_path,
+        job_id,
+        status="awaiting_input",
+        history=[
+            {"role": "user", "content": "pick"},
+            {"role": "assistant", "tool_calls": [{"id": "q"}]},
+        ],
+        pending_question={"question": "Pick?", "options": ["A"]},
+        pending_tool_call_id="q",
+    )
     response = client.post(f"/jobs/{job_id}/cancel-question")
     assert response.status_code == 200
     assert response.get_json()["status"] == "queued"
     assert response.get_json()["history"][0] == {"role": "user", "content": "pick"}
     assert not any("tool_calls" in item for item in response.get_json()["history"])
     assert response.get_json()["pending_question"] is None
-    assert "cancelled the pending question without answering" in response.get_json()["history"][-1]["content"]
+    assert (
+        "cancelled the pending question without answering"
+        in response.get_json()["history"][-1]["content"]
+    )
     assert client.post("/jobs/missing/cancel-question").status_code == 404
     assert client.post(f"/jobs/{job_id}/cancel-question").status_code == 409
 
-
 def test_cancel_evaluator_question_queues_without_inventing_answer(app_client) -> None:
+    """Test cancel evaluator question queues without inventing answer function."""
     app, client = app_client
     created = client.post("/jobs", json={"prompt": "pick"}).get_json()
     job_id = created["job_id"]
     db_path = app.extensions["agent_backend"]["db_path"]
     from agent_backend.app.database import update_job
-    update_job(db_path, job_id, status="awaiting_input",
-               history=[{"role": "user", "content": "pick"}, {"role": "assistant", "content": "Which?"}],
-               pending_question={"question": "Which?", "options": []})
+
+    update_job(
+        db_path,
+        job_id,
+        status="awaiting_input",
+        history=[
+            {"role": "user", "content": "pick"},
+            {"role": "assistant", "content": "Which?"},
+        ],
+        pending_question={"question": "Which?", "options": []},
+    )
     response = client.post(f"/jobs/{job_id}/cancel-question")
     assert response.status_code == 200
     payload = response.get_json()
@@ -94,7 +118,6 @@ def test_cancel_evaluator_question_queues_without_inventing_answer(app_client) -
         "role": "system",
         "content": "The user cancelled the pending question without answering it. Continue without inferring or inventing an answer.",
     }
-
 
 def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     """Test mcp endpoint reports configured servers and tools function."""
@@ -107,20 +130,29 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
     assert payload == {
         "servers": [],
         "tools": [],
-        "native_tools": ["ask_question", "change_mode", "generate_plan", "manage_execution_registry", "search_repository", "send_message", "set_thinking_level", "spawn_subagent", "update_task_context"],
+        "native_tools": [
+            "ask_question",
+            "change_mode",
+            "generate_plan",
+            "manage_execution_registry",
+            "search_repository",
+            "send_message",
+            "set_thinking_level",
+            "spawn_subagent",
+            "update_task_context",
+        ],
     }
 
-
 def test_mcp_native_tools_follow_registry_entries(app_client, monkeypatch) -> None:
+    """Test mcp native tools follow registry entries function."""
     from agent_backend.app.agent.native_tool_registry import NATIVE_TOOL_REGISTRY
 
     _, client = app_client
-    added = {"description": "Temporary native tool", "schema": {"type": "object"}}
+    added: dict = {"description": "Temporary native tool", "schema": {"type": "object"}}
     monkeypatch.setitem(NATIVE_TOOL_REGISTRY, "temporary_native_tool", added)
     assert "temporary_native_tool" in client.get("/mcp").get_json()["native_tools"]
     del NATIVE_TOOL_REGISTRY["temporary_native_tool"]
     assert "temporary_native_tool" not in client.get("/mcp").get_json()["native_tools"]
-
 
 def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
     tmp_path, monkeypatch
@@ -133,11 +165,13 @@ def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
             {
                 "app": {"db_path": str(db_path), "worker_threads": 1},
                 "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
-                "mcp": [{
-                    "name": "fake-tools-server",
-                    "command": "python",
-                    "args": ["-m", "fake_mcp_server"],
-                }],
+                "mcp": [
+                    {
+                        "name": "fake-tools-server",
+                        "command": "python",
+                        "args": ["-m", "fake_mcp_server"],
+                    }
+                ],
                 "extras": {},
             }
         ),
@@ -148,9 +182,7 @@ def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
     monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
 
-    def _fake_discover(
-        self, *, command, args, timeout_seconds
-    ) -> tuple:  # noqa: ANN001
+    def _fake_discover(self, *, command, args, timeout_seconds) -> tuple:
         """Fake discover function."""
         del self, command, args, timeout_seconds
         return ["discovered_tool"], "live"
@@ -170,7 +202,6 @@ def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
 
-
 def test_mcp_endpoint_reports_discovery_for_configured_server(
     tmp_path, monkeypatch
 ) -> None:
@@ -182,11 +213,13 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
             {
                 "app": {"db_path": str(db_path), "worker_threads": 1},
                 "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
-                "mcp": [{
-                    "name": "fake-server",
-                    "command": "python",
-                    "args": ["-m", "fake_mcp_server"],
-                }],
+                "mcp": [
+                    {
+                        "name": "fake-server",
+                        "command": "python",
+                        "args": ["-m", "fake_mcp_server"],
+                    }
+                ],
                 "extras": {},
             }
         ),
@@ -197,9 +230,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
     monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
 
-    def _fake_discover(
-        self, *, command, args, timeout_seconds
-    ) -> tuple:  # noqa: ANN001
+    def _fake_discover(self, *, command, args, timeout_seconds) -> tuple:
         """Fake discover function."""
         del self, command, args, timeout_seconds
         return ["discovered_tool"], "live"
@@ -226,11 +257,20 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                     }
                 ],
                 "tools": ["discovered_tool"],
-                "native_tools": ["ask_question", "change_mode", "generate_plan", "manage_execution_registry", "search_repository", "send_message", "set_thinking_level", "spawn_subagent", "update_task_context"],
+                "native_tools": [
+                    "ask_question",
+                    "change_mode",
+                    "generate_plan",
+                    "manage_execution_registry",
+                    "search_repository",
+                    "send_message",
+                    "set_thinking_level",
+                    "spawn_subagent",
+                    "update_task_context",
+                ],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
-
 
 def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
     tmp_path, monkeypatch
@@ -243,11 +283,13 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
             {
                 "app": {"db_path": str(db_path), "worker_threads": 1},
                 "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
-                "mcp": [{
-                    "name": "fake-fallback-server",
-                    "command": "python",
-                    "args": ["-m", "fake_mcp_server"],
-                }],
+                "mcp": [
+                    {
+                        "name": "fake-fallback-server",
+                        "command": "python",
+                        "args": ["-m", "fake_mcp_server"],
+                    }
+                ],
                 "extras": {},
             }
         ),
@@ -258,9 +300,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
     monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
 
-    def _fake_discover(
-        self, *, command, args, timeout_seconds
-    ) -> tuple:  # noqa: ANN001
+    def _fake_discover(self, *, command, args, timeout_seconds) -> tuple:
         """Fake discover function."""
         del self, command, args, timeout_seconds
         return [], "fallback"
@@ -287,11 +327,20 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                     }
                 ],
                 "tools": [],
-                "native_tools": ["ask_question", "change_mode", "generate_plan", "manage_execution_registry", "search_repository", "send_message", "set_thinking_level", "spawn_subagent", "update_task_context"],
+                "native_tools": [
+                    "ask_question",
+                    "change_mode",
+                    "generate_plan",
+                    "manage_execution_registry",
+                    "search_repository",
+                    "send_message",
+                    "set_thinking_level",
+                    "spawn_subagent",
+                    "update_task_context",
+                ],
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
-
 
 def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
     tmp_path, monkeypatch, wait_for_status
@@ -304,11 +353,13 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             {
                 "app": {"db_path": str(db_path), "worker_threads": 1},
                 "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
-                "mcp": [{
-                    "name": "handy-coder",
-                    "command": "python",
-                    "args": ["-m", "fake_mcp_server"],
-                }],
+                "mcp": [
+                    {
+                        "name": "handy-coder",
+                        "command": "python",
+                        "args": ["-m", "fake_mcp_server"],
+                    }
+                ],
                 "extras": {},
             }
         ),
@@ -319,15 +370,13 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
     monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
 
-    input_schema = {
+    input_schema: dict = {
         "type": "object",
         "properties": {"path": {"type": "string"}},
         "required": ["path"],
     }
 
-    def _fake_discover(
-        self, *, command, args, timeout_seconds
-    ) -> tuple:  # noqa: ANN001
+    def _fake_discover(self, *, command, args, timeout_seconds) -> tuple:
         """Fake discover function."""
         del self, command, args, timeout_seconds
         return [
@@ -338,18 +387,26 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
 
     observed_completion_kwargs: dict[str, object] = {}
 
-    def _fake_completion(**kwargs) -> dict:  # noqa: ANN003
+    def _fake_completion(**kwargs) -> dict:
         """Capture completion kwargs and return a deterministic response."""
         observed_completion_kwargs.update(kwargs)
         return {"choices": [{"message": {"content": "ok from fake completion"}}]}
 
     monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
     monkeypatch.setattr(loop_module, "completion", _fake_completion)
-    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **kwargs: {
-        "criteria": [{**item, "status": "passed", "evidence": "stubbed evaluator evidence"}
-                     for item in kwargs["contract"].get("criteria", [])],
-        "pending_work": [], "blockers": [], "complete": True,
-    })
+    monkeypatch.setattr(
+        goals_module,
+        "evaluate_goal",
+        lambda **kwargs: {
+            "criteria": [
+                {**item, "status": "passed", "evidence": "stubbed evaluator evidence"}
+                for item in kwargs["contract"].get("criteria", [])
+            ],
+            "pending_work": [],
+            "blockers": [],
+            "complete": True,
+        },
+    )
 
     _install_test_prompts(config_path)
     app = create_app()
@@ -368,24 +425,36 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             tools_payload = observed_completion_kwargs.get("tools")
             assert isinstance(tools_payload, list)
             assert [item["function"]["name"] for item in tools_payload] == [
-                "update_task_context", "mcp_handy_coder_get_capabilities",
-                "mcp_handy_coder_get_tool_details", "mcp_handy_coder_invoke_tool", "set_thinking_level",
+                "update_task_context",
+                "mcp_handy_coder_get_capabilities",
+                "mcp_handy_coder_get_tool_details",
+                "mcp_handy_coder_invoke_tool",
+                "set_thinking_level",
             ]
-            assert "change_mode" not in [item["function"]["name"] for item in tools_payload]
+            assert "change_mode" not in [
+                item["function"]["name"] for item in tools_payload
+            ]
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
 
-
-def test_job_create_get_and_complete_flow(app_client, wait_for_status, monkeypatch) -> None:
+def test_job_create_get_and_complete_flow(
+    app_client, wait_for_status, monkeypatch
+) -> None:
     """Test job create get and complete flow function."""
     _, client = app_client
     monkeypatch.setattr(
         loop_module,
         "completion",
-        lambda **_kwargs: {"choices": [{"message": {
-            "role": "assistant",
-            "content": "answer from configured model",
-        }}]},
+        lambda **_kwargs: {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "answer from configured model",
+                    }
+                }
+            ]
+        },
     )
 
     create_response = client.post("/jobs", json={"prompt": "hello backend"})
@@ -407,27 +476,36 @@ def test_job_create_get_and_complete_flow(app_client, wait_for_status, monkeypat
     assert fetched["history"][-1] == assistant_message
     assert listed["history"][-1] == assistant_message
 
-
 def test_task_context_patch_is_persisted_and_exposed_by_job_api(
     app_client, wait_for_status, monkeypatch
 ) -> None:
+    """Test task context patch is persisted and exposed by job api function."""
     _, client = app_client
-    requests = []
+    requests: list = []
 
-    def fake_completion(**kwargs):
+    def fake_completion(**kwargs) -> dict:
+        """Fake completion function."""
         requests.append(kwargs)
         if len(requests) == 1:
-            return {"choices": [{"message": {
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "call-memory",
-                    "type": "function",
-                    "function": {
-                        "name": "update_task_context",
-                        "arguments": '{"content":{"decisions":["Use SQLite"]}}',
-                    },
-                }],
-            }}]}
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "call-memory",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "update_task_context",
+                                        "arguments": '{"content":{"decisions":["Use SQLite"]}}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
         return {"choices": [{"message": {"content": "The decision is SQLite."}}]}
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
@@ -439,7 +517,10 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
     assert final_job["status"] == "completed"
     assert final_job["active_task"]["task_context"]["decisions"] == ["Use SQLite"]
     assert "task_context" not in final_job
-    assert any("Structured task context" in str(item.get("content", "")) for item in requests[1]["messages"])
+    assert any(
+        "Structured task context" in str(item.get("content", ""))
+        for item in requests[1]["messages"]
+    )
 
     fetched = client.get(f"/jobs/{job_id}").get_json()
     listed = client.get("/jobs").get_json()["jobs"][0]
@@ -453,7 +534,6 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
     assert "scratchpad" not in fetched
     assert listed["active_task"] == final_job["active_task"]
 
-
 def test_respond_to_running_job_queues_and_processes_steering(
     app_client, wait_for_status, monkeypatch
 ) -> None:
@@ -464,15 +544,18 @@ def test_respond_to_running_job_queues_and_processes_steering(
     app, client = app_client
     completion_started = Event()
     release_completion = Event()
-    observed_messages = []
+    observed_messages: list = []
 
-    def fake_completion(**kwargs):
+    def fake_completion(**kwargs) -> dict:
+        """Fake completion function."""
         observed_messages.append(deepcopy(kwargs["messages"]))
         if len(observed_messages) == 1:
             completion_started.set()
             if not release_completion.wait(timeout=5):
                 raise TimeoutError("test did not release the first completion")
-        return {"choices": [{"message": {"content": f"answer-{len(observed_messages)}"}}]}
+        return {
+            "choices": [{"message": {"content": f"answer-{len(observed_messages)}"}}]
+        }
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
     monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
@@ -491,10 +574,15 @@ def test_respond_to_running_job_queues_and_processes_steering(
         assert steering_response.get_json()["active_task"]["objective"] == "first turn"
         # Simulate an in-flight context save restoring fields from the previous turn.
         from agent_backend.app.database import get_job, update_task_context
-        stale = get_job(app.extensions["agent_backend"]["db_path"], job_id)["task_context"]
+
+        stale = get_job(app.extensions["agent_backend"]["db_path"], job_id)[
+            "task_context"
+        ]
         stale["goal"] = "stale goal"
         stale["acceptance_criteria"] = ["stale criterion"]
-        update_task_context(app.extensions["agent_backend"]["db_path"], job_id, stale, 9)
+        update_task_context(
+            app.extensions["agent_backend"]["db_path"], job_id, stale, 9
+        )
     finally:
         release_completion.set()
 
@@ -508,8 +596,10 @@ def test_respond_to_running_job_queues_and_processes_steering(
         "content": "steer this turn",
     }
     import re
-    task_context_messages = [
-        message["content"] for message in observed_messages[1]
+
+    task_context_messages: list = [
+        message["content"]
+        for message in observed_messages[1]
         if message.get("role") == "system"
         and message.get("content", "").startswith("Structured task context")
     ]
@@ -519,11 +609,14 @@ def test_respond_to_running_job_queues_and_processes_steering(
     model_context = json.loads(serialized_context.group(0))
     assert model_context["goal"] == "steer this turn"
     assert model_context["acceptance_criteria"] == ["steer this turn"]
-    assert [message["content"] for message in final_job["history"] if message["role"] == "user"] == [
+    assert [
+        message["content"]
+        for message in final_job["history"]
+        if message["role"] == "user"
+    ] == [
         "first turn",
         "steer this turn",
     ]
-
 
 def test_hitl_resume_flow(app_client, wait_for_status) -> None:
     """Test hitl resume flow function."""
@@ -550,14 +643,21 @@ def test_hitl_resume_flow(app_client, wait_for_status) -> None:
     assert resumed_job["goal"]["status"] == "completed"
     assert "the detail is 42" in resumed_job["output"]
 
-
-def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch) -> None:
+def test_response_ingress_switches_task_before_queueing(
+    app_client, monkeypatch
+) -> None:
+    """Test response ingress switches task before queueing function."""
     app, client = app_client
-    monkeypatch.setattr(app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_args: None)
+    monkeypatch.setattr(
+        app.extensions["agent_backend"]["worker_manager"],
+        "enqueue",
+        lambda *_args: None,
+    )
     monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
     created = client.post("/jobs", json={"prompt": "first objective"})
     job_id = created.get_json()["job_id"]
     from agent_backend.app.database import update_job
+
     update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
     initial = client.get(f"/jobs/{job_id}").get_json()
     initial["active_task"]["task_context"]["decisions"] = ["old decision"]
@@ -567,7 +667,9 @@ def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch)
         json={"context": initial["active_task"]["task_context"]},
     )
     assert app_context.status_code == 200
-    response = client.post(f"/jobs/{job_id}/respond", json={"response": "second objective"})
+    response = client.post(
+        f"/jobs/{job_id}/respond", json={"response": "second objective"}
+    )
     assert response.status_code == 200
     active = response.get_json()["active_task"]
     assert active["objective"] == "second objective"
@@ -575,31 +677,57 @@ def test_response_ingress_switches_task_before_queueing(app_client, monkeypatch)
     assert active["task_context"]["decisions"] == []
     assert active["task_context"]["files_changed"] == []
 
-
-@pytest.mark.parametrize(("prompt", "criteria"), [
-    ("Can you clarify the last detail?", ["Can you clarify the last detail?"]),
-    ("Please implement this follow-up", ["Please implement this follow-up"]),
-    ("- Add the endpoint\n- Preserve session facts", ["Add the endpoint", "Preserve session facts"]),
-    ("1. Handle plain text\n2) Clear old criteria", ["Handle plain text", "Clear old criteria"]),
-])
+@pytest.mark.parametrize(
+    ("prompt", "criteria"),
+    [
+        ("Can you clarify the last detail?", ["Can you clarify the last detail?"]),
+        ("Please implement this follow-up", ["Please implement this follow-up"]),
+        (
+            "- Add the endpoint\n- Preserve session facts",
+            ["Add the endpoint", "Preserve session facts"],
+        ),
+        (
+            "1. Handle plain text\n2) Clear old criteria",
+            ["Handle plain text", "Clear old criteria"],
+        ),
+    ],
+)
 def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
     app_client, monkeypatch, prompt, criteria
 ) -> None:
+    """Test each response refreshes prompt context and preserves other fields function."""
     app, client = app_client
-    monkeypatch.setattr(app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_args: None)
+    monkeypatch.setattr(
+        app.extensions["agent_backend"]["worker_manager"],
+        "enqueue",
+        lambda *_args: None,
+    )
     monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
     created = client.post("/jobs", json={"prompt": "initial objective"})
     job_id = created.get_json()["job_id"]
     from agent_backend.app.database import update_job
+
     update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
 
     before = client.get(f"/jobs/{job_id}").get_json()
     context = dict(before["active_task"]["task_context"])
-    context.update({"goal": "old goal", "acceptance_criteria": ["old criterion"],
-                    "decisions": ["keep decision"], "project_facts": ["keep fact"]})
-    assert client.patch(f"/jobs/{job_id}/context/task", json={"context": context}).status_code == 200
+    context.update(
+        {
+            "goal": "old goal",
+            "acceptance_criteria": ["old criterion"],
+            "decisions": ["keep decision"],
+            "project_facts": ["keep fact"],
+        }
+    )
+    assert (
+        client.patch(
+            f"/jobs/{job_id}/context/task", json={"context": context}
+        ).status_code
+        == 200
+    )
     session_response = client.patch(
-        f"/jobs/{job_id}/context/session", json={"context": {"project_facts": ["session fact"]}}
+        f"/jobs/{job_id}/context/session",
+        json={"context": {"project_facts": ["session fact"]}},
     )
     assert session_response.status_code == 200
 
@@ -610,6 +738,7 @@ def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
     assert refreshed["acceptance_criteria"] == criteria
     assert refreshed["decisions"] == ["keep decision"]
     from agent_backend.app.database import get_job
+
     stored = get_job(app.extensions["agent_backend"]["db_path"], job_id)
     assert stored["task_context"]["project_facts"] == ["keep fact"]
     assert refreshed.get("project_facts", []) == []
@@ -617,30 +746,44 @@ def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
         "project_facts": ["session fact"]
     }
 
-
-def test_response_ingress_classification_failure_keeps_response_and_episode(app_client, monkeypatch) -> None:
+def test_response_ingress_classification_failure_keeps_response_and_episode(
+    app_client, monkeypatch
+) -> None:
+    """Test response ingress classification failure keeps response and episode function."""
     app, client = app_client
-    monkeypatch.setattr(app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_args: None)
+    monkeypatch.setattr(
+        app.extensions["agent_backend"]["worker_manager"],
+        "enqueue",
+        lambda *_args: None,
+    )
 
-    def unavailable(**_kwargs):
+    def unavailable(**_kwargs) -> None:
+        """Unavailable function."""
         raise RuntimeError("classifier unavailable")
 
     monkeypatch.setattr(goals_module, "classify_task_turn", unavailable)
     created = client.post("/jobs", json={"prompt": "keep this task"})
     job_id = created.get_json()["job_id"]
     from agent_backend.app.database import update_job
+
     update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
     original = client.get(f"/jobs/{job_id}").get_json()
-    response = client.post(f"/jobs/{job_id}/respond", json={"response": "continue with details"})
+    response = client.post(
+        f"/jobs/{job_id}/respond", json={"response": "continue with details"}
+    )
 
     assert response.status_code == 200
     resumed = response.get_json()
     assert resumed["active_task"]["id"] == original["active_task"]["id"]
     assert resumed["active_task"]["objective"] == "keep this task"
-    assert resumed["history"][-1] == {"role": "user", "content": "continue with details"}
+    assert resumed["history"][-1] == {
+        "role": "user",
+        "content": "continue with details",
+    }
 
-
-def test_llm_models_endpoint_returns_configured_entries(app_client, monkeypatch) -> None:
+def test_llm_models_endpoint_returns_configured_entries(
+    app_client, monkeypatch
+) -> None:
     """It should return configured choices and selected ID."""
     app, client = app_client
     worker_manager = app.extensions["agent_backend"]["worker_manager"]
@@ -669,8 +812,9 @@ def test_llm_models_endpoint_returns_configured_entries(app_client, monkeypatch)
         "selected_model": "test-model",
     }
 
-
-def test_llm_model_endpoint_updates_selection_without_mutating_entry(app_client) -> None:
+def test_llm_model_endpoint_updates_selection_without_mutating_entry(
+    app_client,
+) -> None:
     """It should persist selected ID without editing provider/model values."""
     app, client = app_client
 
@@ -687,7 +831,6 @@ def test_llm_model_endpoint_updates_selection_without_mutating_entry(app_client)
     assert updated["llm"][1]["model"] == "claude-test"
     assert updated["selected_model"] == "test-alt"
 
-
 def test_llm_model_endpoint_accepts_utf8_bom(app_client) -> None:
     """It should accept a UTF-8 BOM before a valid JSON model selection."""
     _, client = app_client
@@ -700,7 +843,6 @@ def test_llm_model_endpoint_accepts_utf8_bom(app_client) -> None:
 
     assert response.status_code == 200
     assert response.get_json() == {"selected_model": "test-alt"}
-
 
 def test_llm_model_endpoint_reports_malformed_json(app_client) -> None:
     """It should distinguish malformed JSON from a missing model ID."""
@@ -715,7 +857,6 @@ def test_llm_model_endpoint_reports_malformed_json(app_client) -> None:
     assert response.status_code == 400
     assert response.get_json() == {"error": "Request body must contain valid JSON."}
 
-
 def test_llm_model_endpoint_rejects_non_object_json(app_client) -> None:
     """It should reject valid JSON values that cannot contain a model ID."""
     _, client = app_client
@@ -725,11 +866,10 @@ def test_llm_model_endpoint_rejects_non_object_json(app_client) -> None:
     assert response.status_code == 400
     assert response.get_json() == {"error": "Request body must be a JSON object."}
 
-
 def test_failed_responses_are_logged_without_request_body(app_client, caplog) -> None:
     """It should log failed requests without recording submitted request data."""
     _, client = app_client
-    secret_body = '{"id":"secret-model"}'
+    secret_body: str = '{"id":"secret-model"}'
 
     invalid_response = client.post(
         "/llm/model",
@@ -740,32 +880,31 @@ def test_failed_responses_are_logged_without_request_body(app_client, caplog) ->
 
     assert invalid_response.status_code == 400
     assert missing_response.status_code == 404
-    messages = [
+    messages: list = [
         record.getMessage()
         for record in caplog.records
         if record.name == "nexus.backend"
     ]
     assert any("POST /llm/model returned 400" in message for message in messages)
     assert any(
-        "GET /route-that-does-not-exist returned 404" in message
-        for message in messages
+        "GET /route-that-does-not-exist returned 404" in message for message in messages
     )
     assert all(secret_body not in message for message in messages)
-
 
 def test_unhandled_request_exceptions_are_logged(app_client, caplog) -> None:
     """It should log the exception type and failed response, not request data."""
     app, client = app_client
     app.config["PROPAGATE_EXCEPTIONS"] = False
 
-    def raise_error():
+    def raise_error() -> None:
+        """Raise error function."""
         raise RuntimeError("private request detail")
 
     app.add_url_rule("/test-unhandled-error", view_func=raise_error)
     response = client.get("/test-unhandled-error")
 
     assert response.status_code == 500
-    messages = [
+    messages: list = [
         record.getMessage()
         for record in caplog.records
         if record.name == "nexus.backend"
@@ -775,9 +914,10 @@ def test_unhandled_request_exceptions_are_logged(app_client, caplog) -> None:
         in message
         for message in messages
     )
-    assert any("GET /test-unhandled-error returned 500" in message for message in messages)
+    assert any(
+        "GET /test-unhandled-error returned 500" in message for message in messages
+    )
     assert all("private request detail" not in message for message in messages)
-
 
 def test_respond_endpoint_allows_continuing_completed_job(
     app_client, wait_for_status
@@ -806,7 +946,6 @@ def test_respond_endpoint_allows_continuing_completed_job(
     ]
     assert user_turns == ["first turn", "second turn"]
 
-
 def test_endpoint_validation_and_not_found(app_client) -> None:
     """Test endpoint validation and not found function."""
     _, client = app_client
@@ -818,16 +957,18 @@ def test_endpoint_validation_and_not_found(app_client) -> None:
         == 404
     )
 
-
-def test_create_job_accepts_thinking_levels_and_defaults_to_provider(app_client) -> None:
+def test_create_job_accepts_thinking_levels_and_defaults_to_provider(
+    app_client,
+) -> None:
+    """Test create job accepts thinking levels and defaults to provider function."""
     app, client = app_client
     from agent_backend.app.database import get_job
 
     manager = app.extensions["agent_backend"]["worker_manager"]
-    enqueued = []
+    enqueued: list = []
     manager.enqueue = enqueued.append
     for level in ("none", "low", "medium", "high", None):
-        body = {"prompt": "test"}
+        body: dict = {"prompt": "test"}
         if level is not None:
             body["thinking_level"] = level
         response = client.post("/jobs", json=body)
@@ -835,42 +976,60 @@ def test_create_job_accepts_thinking_levels_and_defaults_to_provider(app_client)
         job_id = response.get_json()["job_id"]
         fetched = client.get(f"/jobs/{job_id}").get_json()
         assert fetched["thinking_level"] == level
-        assert get_job(app.extensions["agent_backend"]["db_path"], job_id)["thinking_level"] == level
+        assert (
+            get_job(app.extensions["agent_backend"]["db_path"], job_id)[
+                "thinking_level"
+            ]
+            == level
+        )
     assert len(enqueued) == 5
 
-
-def test_create_job_persists_api_default_and_requested_workspace_root(app_client, tmp_path) -> None:
+def test_create_job_persists_api_default_and_requested_workspace_root(
+    app_client, tmp_path
+) -> None:
+    """Test create job persists api default and requested workspace root function."""
     app, client = app_client
     manager = app.extensions["agent_backend"]["worker_manager"]
     manager.enqueue = lambda _job_id: None
 
     default_response = client.post("/jobs", json={"prompt": "API default"})
     assert default_response.status_code == 202
-    default_job = client.get(f"/jobs/{default_response.get_json()['job_id']}").get_json()
+    default_job = client.get(
+        f"/jobs/{default_response.get_json()['job_id']}"
+    ).get_json()
     assert default_job["working_directory"] == "/"
 
     requested_response = client.post(
         "/jobs", json={"prompt": "requested", "working_directory": str(tmp_path)}
     )
     assert requested_response.status_code == 202
-    requested_job = client.get(f"/jobs/{requested_response.get_json()['job_id']}").get_json()
+    requested_job = client.get(
+        f"/jobs/{requested_response.get_json()['job_id']}"
+    ).get_json()
     assert requested_job["working_directory"] == str(tmp_path.resolve())
 
-    assert client.post(
-        "/jobs", json={"prompt": "bad", "working_directory": str(tmp_path / "missing")}
-    ).status_code == 400
-
+    assert (
+        client.post(
+            "/jobs",
+            json={"prompt": "bad", "working_directory": str(tmp_path / "missing")},
+        ).status_code
+        == 400
+    )
 
 def test_deleting_conversation_closes_its_handy_session(app_client) -> None:
+    """Test deleting conversation closes its handy session function."""
     app, client = app_client
     manager = app.extensions["agent_backend"]["worker_manager"]
     manager.enqueue = lambda _job_id: None
     created = client.post("/jobs", json={"prompt": "delete"}).get_json()
 
     class Session:
+        """Session class."""
+
         closed = False
 
-        def close(self):
+        def close(self) -> None:
+            """Close function."""
             self.closed = True
 
     session = Session()
@@ -880,8 +1039,10 @@ def test_deleting_conversation_closes_its_handy_session(app_client) -> None:
     assert response.status_code == 200
     assert session.closed
 
-
-def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(app_client) -> None:
+def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(
+    app_client,
+) -> None:
+    """Test mcp endpoint lists handy proxies before and tools after session function."""
     app, client = app_client
     manager = app.extensions["agent_backend"]["worker_manager"]
     configured = app.extensions["agent_backend"]["mcp_client"]
@@ -890,14 +1051,27 @@ def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(app_cli
     assert before["tools"] == ["get_capabilities", "get_tool_details", "invoke_tool"]
 
     class ConversationSession:
-        def list_server_configs(self):
-            return [{"name": "handy-coder", "tools": ["invoke_tool"], "discovery": "live"}]
+        """ConversationSession class."""
 
-        def list_tools(self):
+        def list_server_configs(self) -> list:
+            """List server configs function."""
+            return [
+                {"name": "handy-coder", "tools": ["invoke_tool"], "discovery": "live"}
+            ]
+
+        def list_tools(self) -> list:
+            """List tools function."""
             return ["invoke_tool"]
 
-        def tool_schemas(self):
-            return [{"server": "handy-coder", "name": "invoke_tool", "inputSchema": {"type": "object"}}]
+        def tool_schemas(self) -> list:
+            """Tool schemas function."""
+            return [
+                {
+                    "server": "handy-coder",
+                    "name": "invoke_tool",
+                    "inputSchema": {"type": "object"},
+                }
+            ]
 
     manager._conversation_mcp["session-id"] = ConversationSession()
     after = client.get("/mcp?job_id=session-id").get_json()
@@ -905,9 +1079,102 @@ def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(app_cli
     assert after["servers"][0]["discovery"] == "live"
     assert after["schemas"][0]["inputSchema"] == {"type": "object"}
 
-
 @pytest.mark.parametrize("level", ["invalid", "", 1, [], {}])
 def test_create_job_rejects_invalid_thinking_level(app_client, level) -> None:
+    """Test create job rejects invalid thinking level function."""
     _, client = app_client
     response = client.post("/jobs", json={"prompt": "test", "thinking_level": level})
     assert response.status_code == 400
+
+def test_non_substantive_respond_does_not_overwrite_objective(
+    app_client, monkeypatch
+) -> None:
+    """A social/ack /respond turn must not replace goal contract or task context goal."""
+    app, client = app_client
+    monkeypatch.setattr(
+        app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_: None
+    )
+
+    # Create a job with a meaningful objective.
+    created = client.post("/jobs", json={"prompt": "implement the payment module"})
+    assert created.status_code == 202
+    job_id = created.get_json()["job_id"]
+
+    from agent_backend.app.database import get_job, update_job
+
+    db_path = app.extensions["agent_backend"]["db_path"]
+    # Mark the job completed so /respond transitions it back to queued.
+    update_job(db_path, job_id, status="completed")
+
+    original_job = get_job(db_path, job_id)
+    original_objective = original_job["active_task"]["objective"]
+    original_goal = original_job["task_context"]["goal"]
+    original_criteria = original_job["goal_contract"].get("criteria", [])
+
+    # Monkeypatch the classifier to classify "continue" as non-substantive.
+    monkeypatch.setattr(
+        goals_module,
+        "classify_task_turn",
+        lambda **_kwargs: {"new_task": False, "requires_verification": False},
+    )
+
+    response = client.post(f"/jobs/{job_id}/respond", json={"response": "continue"})
+    assert response.status_code == 200
+    payload = response.get_json()
+
+    # The ack message is still appended to history.
+    user_messages: list = [
+        m["content"] for m in payload["history"] if m.get("role") == "user"
+    ]
+    assert "continue" in user_messages
+
+    # Objective must not have been replaced by the ack.
+    assert payload["active_task"]["objective"] == original_objective
+    # task_context.goal must not be reset to "continue".
+    assert payload["active_task"]["task_context"]["goal"] == original_goal
+    # Criteria must be unchanged (not overwritten with an "continue" criterion).
+    result_criteria = payload["goal"].get("criteria", [])
+    result_descriptions: list = [c.get("description", "") for c in result_criteria]
+    assert "continue" not in result_descriptions
+    # The original meaningful criteria description must still be present.
+    if original_criteria:
+        original_descriptions: list = [
+            c.get("description", "") for c in original_criteria
+        ]
+        assert any(desc in result_descriptions for desc in original_descriptions), (
+            f"Original criteria lost. Got: {result_descriptions}, expected: {original_descriptions}"
+        )
+
+def test_substantive_respond_does_update_objective(app_client, monkeypatch) -> None:
+    """A substantive /respond turn with requires_verification=True must update the goal."""
+    app, client = app_client
+    monkeypatch.setattr(
+        app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_: None
+    )
+
+    created = client.post("/jobs", json={"prompt": "old objective"})
+    assert created.status_code == 202
+    job_id = created.get_json()["job_id"]
+
+    from agent_backend.app.database import update_job
+
+    db_path = app.extensions["agent_backend"]["db_path"]
+    update_job(db_path, job_id, status="completed")
+
+    # Monkeypatch classifier to return substantive.
+    monkeypatch.setattr(
+        goals_module,
+        "classify_task_turn",
+        lambda **_kwargs: {"new_task": False, "requires_verification": True},
+    )
+
+    response = client.post(
+        f"/jobs/{job_id}/respond", json={"response": "now implement the payment module"}
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    # The goal must be updated to the new instruction.
+    assert (
+        payload["active_task"]["task_context"]["goal"]
+        == "now implement the payment module"
+    )

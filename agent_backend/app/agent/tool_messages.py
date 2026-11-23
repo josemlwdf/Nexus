@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 from typing import Any
+
 from rich.markup import escape
+
 from nexus_tui.palette import palette_color
+
 from .native_tool_registry import NATIVE_TOOL_REGISTRY
 
 MAX_PARAM_LENGTH = 150
@@ -45,17 +48,16 @@ def _truncate(text: str, max_length: int = MAX_PARAM_LENGTH) -> str:
         return text[:max_length] + "..."
     return text
 
-
 PARAM_HIGHLIGHT_COLOR = palette_color("status")
 TOOL_HIGHLIGHT_COLOR = palette_color("accent")
 BRAND_COLOR = palette_color("status")
 
-
-def _highlight(text: str, truncate: bool = False, max_length: int = MAX_PARAM_LENGTH) -> str:
+def _highlight(
+    text: str, truncate: bool = False, max_length: int = MAX_PARAM_LENGTH
+) -> str:
     """Safely escape and format a highlighted parameter for Rich markup."""
     cleaned = _truncate(text, max_length) if truncate else text
     return f"[bold {PARAM_HIGHLIGHT_COLOR}]{escape(cleaned)}[/]"
-
 
 def format_tool_usage_system_message(
     raw_tool_name: str,
@@ -70,11 +72,18 @@ def format_tool_usage_system_message(
         try:
             legacy_names = json.loads(tool_name)
             if isinstance(legacy_names, list) and len(legacy_names) != 2:
-                tool_name = next((name.strip() for name in legacy_names if isinstance(name, str) and name.strip()), tool_name)
+                tool_name = next(
+                    (
+                        name.strip()
+                        for name in legacy_names
+                        if isinstance(name, str) and name.strip()
+                    ),
+                    tool_name,
+                )
         except (TypeError, ValueError):
             pass
     # MCP client tool IDs are serialized server/name pairs.
-    mcp_server = None
+    mcp_server: None = None
     try:
         tool_id = json.loads(tool_name)
         if isinstance(tool_id, list) and len(tool_id) == 2:
@@ -90,7 +99,7 @@ def format_tool_usage_system_message(
 
     # Check if this is a nested invocation via invoke_tool
     is_nested_invoke = tool_name == "invoke_tool"
-    nested_tool_name = None
+    nested_tool_name: None = None
     if is_nested_invoke:
         nested_tool_name = str(args.get("tool_name") or "").strip()
         nested_args = args.get("arguments")
@@ -98,7 +107,7 @@ def format_tool_usage_system_message(
             try:
                 nested_args = json.loads(nested_args)
             except Exception:
-                nested_args = {}
+                nested_args: dict = {}
         if isinstance(nested_args, dict):
             args = nested_args
         if nested_tool_name:
@@ -107,15 +116,35 @@ def format_tool_usage_system_message(
     if is_nested_invoke:
         if tool_name not in NATIVE_TOOL_REGISTRY:
             mcp_server = mcp_server or "handy-coder"
-    elif not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
-        mcp_server = "handy-coder"
-    source = mcp_server or ("native-tool" if tool_name in NATIVE_TOOL_REGISTRY or tool_name == "update_scratchpad" else "nativetool")
+    elif (
+        not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS
+    ):
+        mcp_server: str = "handy-coder"
+    source = mcp_server or (
+        "native-tool"
+        if tool_name in NATIVE_TOOL_REGISTRY or tool_name == "update_scratchpad"
+        else "nativetool"
+    )
 
     # Select the most useful identifying argument for the called operation.
-    candidates = [
-        "paths", "path", "file_path", "filePath", "command", "cmd",
-        "query", "pattern", "url", "target", "tool_name", "action", "name",
-        "question", "message", "content", "kwargs",
+    candidates: list = [
+        "paths",
+        "path",
+        "file_path",
+        "filePath",
+        "command",
+        "cmd",
+        "query",
+        "pattern",
+        "url",
+        "target",
+        "tool_name",
+        "action",
+        "name",
+        "question",
+        "message",
+        "content",
+        "kwargs",
     ]
     main_key = next((key for key in candidates if args.get(key)), None)
     if main_key is None and args:
@@ -128,7 +157,7 @@ def format_tool_usage_system_message(
             value = value[:97] + "..."
         parameter = value or "empty context patch"
     elif main_key is None:
-        parameter = "no parameters"
+        parameter: str = "no parameters"
     else:
         value = args[main_key]
         if isinstance(value, (dict, list, tuple)):

@@ -13,8 +13,8 @@ from nexus_tui.app.config import TUISettings
 from nexus_tui.app.shared import HIGHLIGHT, STATUS_COLOR, TEXT_COLOR
 from nexus_tui.app.ui.widgets import ConfirmationPanel, PromptTextArea, SelectablePanel
 
-
 def _settings() -> TUISettings:
+    """Settings function."""
     return TUISettings(
         api_base_url="http://127.0.0.1:8000",
         poll_seconds=3600,
@@ -25,8 +25,8 @@ def _settings() -> TUISettings:
         config_file=Path("nexus_tui/tui.json"),
     )
 
-
 def _label_text(label) -> str:
+    """Label text function."""
     button_label = getattr(label, "label", None)
     if isinstance(button_label, str):
         return button_label
@@ -40,29 +40,36 @@ def _label_text(label) -> str:
     content = getattr(label, "renderable", getattr(label, "_content", ""))
     return content.plain if hasattr(content, "plain") else str(content)
 
-
 def _disable_startup_requests(app: NexusTUI, monkeypatch) -> None:
+    """Disable startup requests function."""
+
     async def check_health() -> None:
-        return None
+        """Check health function."""
+        return
 
     async def fetch_available_models() -> dict:
+        """Fetch available models function."""
         return {"selected_model": None, "models": []}
 
     monkeypatch.setattr(app, "_check_health", check_health)
     monkeypatch.setattr(app, "_fetch_available_models", fetch_available_models)
 
-
 def test_startup_renders_before_backend_requests_finish(monkeypatch) -> None:
+    """Test startup renders before backend requests finish function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         health_finished = asyncio.Event()
         models_finished = asyncio.Event()
 
         async def check_health() -> None:
+            """Check health function."""
             await asyncio.sleep(0.1)
             health_finished.set()
 
         async def fetch_available_models() -> dict:
+            """Fetch available models function."""
             await asyncio.sleep(0.1)
             models_finished.set()
             return {"selected_model": None, "models": []}
@@ -81,22 +88,32 @@ def test_startup_renders_before_backend_requests_finish(monkeypatch) -> None:
 
     asyncio.run(run_test())
 
-
 def test_mode_slash_command_updates_selected_and_pending_modes(monkeypatch) -> None:
+    """Test mode slash command updates selected and pending modes function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
-        job = app._to_job_state({
-            "id": "mode-session", "status": "completed", "prompt": "old",
-            "history": [], "mode": "agent",
-        })
+        job = app._to_job_state(
+            {
+                "id": "mode-session",
+                "status": "completed",
+                "prompt": "old",
+                "history": [],
+                "mode": "agent",
+            }
+        )
         app.jobs[job.id] = job
         app.active_job_id = job.id
-        calls = []
+        calls: list = []
+
         async def set_mode(job_id: str, mode: str):
+            """Set mode function."""
             calls.append((job_id, mode))
             job.mode = mode
             return job
+
         monkeypatch.setattr(app, "_set_job_mode", set_mode)
         async with app.run_test() as pilot:
             await app._submit_text("/mode multiagent")
@@ -107,24 +124,36 @@ def test_mode_slash_command_updates_selected_and_pending_modes(monkeypatch) -> N
             await app._submit_text("/mode plan")
             await pilot.pause()
             assert app.pending_mode == "plan"
-            assert ("/mode", "Change the conversation mode: agent, multiagent, plan") in app._slash_commands
-            other_job = app._to_job_state({
-                "id": "other-session", "status": "completed", "prompt": "other",
-                "history": [], "mode": "agent",
-            })
+            assert (
+                "/mode",
+                "Change the conversation mode: agent, multiagent, plan",
+            ) in app._slash_commands
+            other_job = app._to_job_state(
+                {
+                    "id": "other-session",
+                    "status": "completed",
+                    "prompt": "other",
+                    "history": [],
+                    "mode": "agent",
+                }
+            )
             app._render_job(other_job)
             await pilot.pause()
             assert app.pending_mode == "agent"
+
     asyncio.run(run_test())
 
-
 def test_models_slash_command_is_not_routed_as_mode(monkeypatch) -> None:
+    """Test models slash command is not routed as mode function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
-        calls = []
+        calls: list = []
 
         async def show_models() -> None:
+            """Show models function."""
             calls.append("models")
 
         monkeypatch.setattr(app, "_show_available_models", show_models)
@@ -134,62 +163,84 @@ def test_models_slash_command_is_not_routed_as_mode(monkeypatch) -> None:
 
     asyncio.run(run_test())
 
-
 def test_mode_slash_command_requires_a_valid_mode(monkeypatch) -> None:
+    """Test mode slash command requires a valid mode function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         async with app.run_test():
             log = app.query_one("#log-output", RichLog)
-            messages = []
-            monkeypatch.setattr(log, "write", lambda message, **kwargs: messages.append(str(message)))
+            messages: list = []
+            monkeypatch.setattr(
+                log, "write", lambda message, **kwargs: messages.append(str(message))
+            )
 
             for command in ("/mode", "/mode invalid"):
                 await app._submit_text(command)
 
-            usage = "Usage: /mode agent|multiagent|plan"
+            usage: str = "Usage: /mode agent|multiagent|plan"
             assert len(messages) == 2
             assert all(usage in message for message in messages)
 
     asyncio.run(run_test())
 
-
 def test_pending_mode_is_sent_when_creating_new_session(monkeypatch) -> None:
+    """Test pending mode is sent when creating new session function."""
+
     class Response:
+        """Response class."""
+
         status_code = 202
         text = ""
-        def json(self):
+
+        def json(self) -> dict:
+            """Json function."""
             return {"job_id": "new-id"}
+
     class Client:
-        def __init__(self):
+        """Client class."""
+
+        def __init__(self) -> None:
+            """Init function."""
             self.payload = None
+
         async def post(self, path, *, json):
+            """Post function."""
             assert path == "/jobs"
             self.payload = json
             return Response()
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         client = Client()
         app.client = client
         app.pending_mode = "plan"
         assert await app._create_job("new task") == "new-id"
         assert client.payload["mode"] == "plan"
-    asyncio.run(run_test())
 
+    asyncio.run(run_test())
 
 def test_selected_model_appears_before_first_prompt_after_startup_retry(
     monkeypatch,
 ) -> None:
+    """Test selected model appears before first prompt after startup retry function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
-        health_checks = 0
-        model_requests = 0
+        health_checks: int = 0
+        model_requests: int = 0
 
         async def check_health() -> None:
+            """Check health function."""
             nonlocal health_checks
             health_checks += 1
 
         async def fetch_available_models() -> dict:
+            """Fetch available models function."""
             nonlocal model_requests
             model_requests += 1
             if model_requests == 1:
@@ -223,9 +274,11 @@ def test_selected_model_appears_before_first_prompt_after_startup_retry(
 
     asyncio.run(run_test())
 
-
 def test_copy_picker_uses_inline_panel_and_returns_focus_to_prompt(monkeypatch) -> None:
+    """Test copy picker uses inline panel and returns focus to prompt function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         job = app._to_job_state(
@@ -260,9 +313,11 @@ def test_copy_picker_uses_inline_panel_and_returns_focus_to_prompt(monkeypatch) 
 
     asyncio.run(run_test())
 
-
 def test_escape_from_copy_picker_returns_focus_to_prompt(monkeypatch) -> None:
+    """Test escape from copy picker returns focus to prompt function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         job = app._to_job_state(
@@ -288,12 +343,16 @@ def test_escape_from_copy_picker_returns_focus_to_prompt(monkeypatch) -> None:
 
     asyncio.run(run_test())
 
+def test_transcript_refresh_preserves_position_until_message_is_added(
+    monkeypatch,
+) -> None:
+    """Test transcript refresh preserves position until message is added function."""
 
-def test_transcript_refresh_preserves_position_until_message_is_added(monkeypatch) -> None:
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
-        history = [
+        history: list = [
             {"role": "assistant", "content": f"Message {index}: " + "content " * 70}
             for index in range(12)
         ]
@@ -355,9 +414,13 @@ def test_transcript_refresh_preserves_position_until_message_is_added(monkeypatc
 
     asyncio.run(run_test())
 
+def test_command_output_survives_refresh_and_clears_on_next_message(
+    monkeypatch,
+) -> None:
+    """Test command output survives refresh and clears on next message function."""
 
-def test_command_output_survives_refresh_and_clears_on_next_message(monkeypatch) -> None:
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         job = app._to_job_state(
@@ -377,7 +440,10 @@ def test_command_output_survives_refresh_and_clears_on_next_message(monkeypatch)
         write_log_message = app._write_log_message
 
         def capture_log_message(log, message, **kwargs) -> None:
-            rendered.append(message.plain if isinstance(message, Text) else str(message))
+            """Capture log message function."""
+            rendered.append(
+                message.plain if isinstance(message, Text) else str(message)
+            )
             write_log_message(log, message, **kwargs)
 
         monkeypatch.setattr(app, "_write_log_message", capture_log_message)
@@ -435,7 +501,8 @@ def test_command_output_survives_refresh_and_clears_on_next_message(monkeypatch)
             app._write_system_message(Text("Another command output"))
 
             async def steer(_job_id: str, _text: str) -> None:
-                return None
+                """Steer function."""
+                return
 
             monkeypatch.setattr(app, "_steer_active_job", steer)
             await app._submit_text("Next user prompt")
@@ -444,24 +511,32 @@ def test_command_output_survives_refresh_and_clears_on_next_message(monkeypatch)
 
     asyncio.run(run_test())
 
-
 def test_mcp_output_is_shown_without_existing_conversation(monkeypatch) -> None:
+    """Test mcp output is shown without existing conversation function."""
     from agent_backend.app.agent.native_tool_registry import NATIVE_TOOL_REGISTRY
 
     native_tools = sorted(NATIVE_TOOL_REGISTRY)
 
     class Response:
+        """Response class."""
+
         def raise_for_status(self) -> None:
-            return None
+            """Raise for status function."""
+            return
 
         def json(self) -> dict:
+            """Json function."""
             return {"servers": [], "native_tools": native_tools}
 
     class Client:
+        """Client class."""
+
         async def get(self, *_args, **_kwargs) -> Response:
+            """Get function."""
             return Response()
 
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
 
@@ -479,9 +554,11 @@ def test_mcp_output_is_shown_without_existing_conversation(monkeypatch) -> None:
 
     asyncio.run(run_test())
 
-
 def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None:
+    """Test submitting prompt scrolls new transcript to bottom function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         job = app._to_job_state(
@@ -490,19 +567,25 @@ def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None
                 "status": "completed",
                 "prompt": "Hello again",
                 "history": [
-                    {"role": "assistant", "content": f"Message {index}: " + "content " * 70}
+                    {
+                        "role": "assistant",
+                        "content": f"Message {index}: " + "content " * 70,
+                    }
                     for index in range(12)
                 ],
             }
         )
 
         async def create_job(_text: str) -> str:
+            """Create job function."""
             return job.id
 
         async def fetch_job(_job_id: str) -> None:
-            return None
+            """Fetch job function."""
+            return
 
         async def wait_for_job(_job_id: str):
+            """Wait for job function."""
             return job
 
         monkeypatch.setattr(app, "_create_job", create_job)
@@ -520,13 +603,22 @@ def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None
 
     asyncio.run(run_test())
 
+def test_prompt_submitted_after_wait_routes_to_selected_running_job(
+    monkeypatch,
+) -> None:
+    """Test prompt submitted after wait routes to selected running job function."""
 
-def test_prompt_submitted_after_wait_routes_to_selected_running_job(monkeypatch) -> None:
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         job = app._to_job_state(
-            {"id": "running-selected", "status": "running", "prompt": "First", "history": []}
+            {
+                "id": "running-selected",
+                "status": "running",
+                "prompt": "First",
+                "history": [],
+            }
         )
         app.active_job_id = job.id
         app.jobs[job.id] = job
@@ -534,10 +626,12 @@ def test_prompt_submitted_after_wait_routes_to_selected_running_job(monkeypatch)
         created: list[str] = []
 
         async def respond(job_id: str, text: str):
+            """Respond function."""
             responded.append((job_id, text))
             return app.jobs[job_id]
 
         async def create(text: str) -> str:
+            """Create function."""
             created.append(text)
             return "unexpected"
 
@@ -555,13 +649,20 @@ def test_prompt_submitted_after_wait_routes_to_selected_running_job(monkeypatch)
 
     asyncio.run(run_test())
 
-
 def test_prompt_submitted_to_queued_job_waits_then_steers_same_job(monkeypatch) -> None:
+    """Test prompt submitted to queued job waits then steers same job function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         job = app._to_job_state(
-            {"id": "queued-selected", "status": "queued", "prompt": "First", "history": []}
+            {
+                "id": "queued-selected",
+                "status": "queued",
+                "prompt": "First",
+                "history": [],
+            }
         )
         running = app._to_job_state(
             {"id": job.id, "status": "running", "prompt": "First", "history": []}
@@ -573,14 +674,17 @@ def test_prompt_submitted_to_queued_job_waits_then_steers_same_job(monkeypatch) 
         created: list[str] = []
 
         async def get_job(job_id: str):
+            """Get job function."""
             statuses.append(job_id)
             return running
 
         async def respond(job_id: str, text: str):
+            """Respond function."""
             responded.append((job_id, text))
             return running
 
         async def create(text: str) -> str:
+            """Create function."""
             created.append(text)
             return "unexpected"
 
@@ -599,11 +703,13 @@ def test_prompt_submitted_to_queued_job_waits_then_steers_same_job(monkeypatch) 
 
     asyncio.run(run_test())
 
-
 def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
     monkeypatch,
 ) -> None:
+    """Test transcript displays recorded model and leaves legacy unlabeled function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         app._selected_model_name = "current-model"
@@ -629,7 +735,10 @@ def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
         rendered_text: list[Text] = []
 
         def capture_message(_log, message, **_kwargs) -> None:
-            rendered.append(message.plain if isinstance(message, Text) else str(message))
+            """Capture message function."""
+            rendered.append(
+                message.plain if isinstance(message, Text) else str(message)
+            )
             if isinstance(message, Text):
                 rendered_text.append(message)
 
@@ -643,10 +752,11 @@ def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
             assert "NEXUS (current-model)" not in rendered
             assert "NEXUS (claude-3)\nTagged reply" in rendered
             tagged_message = next(
-                message for message in rendered_text
+                message
+                for message in rendered_text
                 if message.plain.startswith("NEXUS (claude-3)")
             )
-            header_spans = {
+            header_spans: dict = {
                 span.start: str(span.style)
                 for span in tagged_message.spans
                 if span.end <= len("NEXUS (claude-3)")
@@ -659,9 +769,11 @@ def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
 
     asyncio.run(run_test())
 
-
 def test_slash_command_action_returns_focus_to_prompt(monkeypatch) -> None:
+    """Test slash command action returns focus to prompt function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
 
@@ -672,9 +784,11 @@ def test_slash_command_action_returns_focus_to_prompt(monkeypatch) -> None:
 
     asyncio.run(run_test())
 
-
 def test_enter_autocomplete_places_cursor_after_completed_command(monkeypatch) -> None:
+    """Test enter autocomplete places cursor after completed command function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
 
@@ -690,9 +804,11 @@ def test_enter_autocomplete_places_cursor_after_completed_command(monkeypatch) -
 
     asyncio.run(run_test())
 
-
 def test_confirmation_panel_uses_configured_message_and_actions(monkeypatch) -> None:
+    """Test confirmation panel uses configured message and actions function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         decisions: list[bool | None] = []
@@ -727,14 +843,17 @@ def test_confirmation_panel_uses_configured_message_and_actions(monkeypatch) -> 
 
     asyncio.run(run_test())
 
-
 def test_delete_session_uses_reusable_confirmation_panel(monkeypatch) -> None:
+    """Test delete session uses reusable confirmation panel function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         deleted: list[dict] = []
 
         async def delete_conversations(result: dict) -> None:
+            """Delete conversations function."""
             deleted.append(result)
 
         monkeypatch.setattr(app, "_delete_conversations", delete_conversations)
@@ -796,14 +915,148 @@ def test_delete_session_uses_reusable_confirmation_panel(monkeypatch) -> None:
 
     asyncio.run(run_test())
 
+def test_confirmation_panel_enter_on_cancel_button_does_not_confirm(
+    monkeypatch,
+) -> None:
+    """Pressing Enter while the Cancel button has focus must cancel, not confirm."""
+
+    async def run_test() -> None:
+        """Run test function."""
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        deleted: list[dict] = []
+
+        async def delete_conversations(result: dict) -> None:
+            """Delete conversations function."""
+            deleted.append(result)
+
+        monkeypatch.setattr(app, "_delete_conversations", delete_conversations)
+        job = app._to_job_state(
+            {
+                "id": "enter-cancel-job",
+                "status": "completed",
+                "prompt": "Hi",
+                "history": [],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+
+        async with app.run_test() as pilot:
+            app.action_delete_selected_job()
+            await pilot.pause()
+
+            panel = app.query_one("#confirmation-panel", ConfirmationPanel)
+            assert panel.display
+            # OK is focused by default; navigate to Cancel
+            assert panel.query_one("#confirmation-ok").has_focus
+            await pilot.press("right")
+            assert panel.query_one("#confirmation-cancel").has_focus
+
+            # Enter on the Cancel button must cancel, not confirm
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert not panel.display, "panel should be hidden after cancellation"
+            assert not deleted, "no deletion should have been issued to the backend"
+            assert job.id in app.jobs, "job should still exist after cancellation"
+            app.client = None
+
+    asyncio.run(run_test())
+
+def test_confirmation_panel_escape_does_not_delete(monkeypatch) -> None:
+    """Pressing Escape while the confirmation panel is open must cancel deletion."""
+
+    async def run_test() -> None:
+        """Run test function."""
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        deleted: list[dict] = []
+
+        async def delete_conversations(result: dict) -> None:
+            """Delete conversations function."""
+            deleted.append(result)
+
+        monkeypatch.setattr(app, "_delete_conversations", delete_conversations)
+        job = app._to_job_state(
+            {
+                "id": "escape-cancel-job",
+                "status": "completed",
+                "prompt": "Hi",
+                "history": [],
+            }
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+
+        async with app.run_test() as pilot:
+            app.action_delete_selected_job()
+            await pilot.pause()
+
+            panel = app.query_one("#confirmation-panel", ConfirmationPanel)
+            assert panel.display
+
+            await pilot.press("escape")
+            await pilot.pause()
+
+            assert not panel.display, "panel should be hidden after Escape"
+            assert not deleted, "no deletion should have been issued to the backend"
+            assert job.id in app.jobs, "job should still exist after Escape cancel"
+            app.client = None
+
+    asyncio.run(run_test())
+
+def test_confirmation_panel_enter_on_ok_button_confirms(monkeypatch) -> None:
+    """Pressing Enter while the OK button has focus must confirm deletion."""
+
+    async def run_test() -> None:
+        """Run test function."""
+        app = NexusTUI(_settings())
+        _disable_startup_requests(app, monkeypatch)
+        deleted: list[dict] = []
+
+        async def delete_conversations(result: dict) -> None:
+            """Delete conversations function."""
+            deleted.append(result)
+
+        monkeypatch.setattr(app, "_delete_conversations", delete_conversations)
+        job = app._to_job_state(
+            {"id": "enter-ok-job", "status": "completed", "prompt": "Hi", "history": []}
+        )
+        app.active_job_id = job.id
+        app.jobs[job.id] = job
+
+        async with app.run_test() as pilot:
+            app.action_delete_selected_job()
+            await pilot.pause()
+
+            panel = app.query_one("#confirmation-panel", ConfirmationPanel)
+            assert panel.display
+            # OK is focused by default
+            assert panel.query_one("#confirmation-ok").has_focus
+
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert not panel.display, "panel should be hidden after confirmation"
+            assert deleted == [{"job_ids": [job.id]}], (
+                "deletion should have been issued"
+            )
+            app.client = None
+
+    asyncio.run(run_test())
 
 def test_refresh_action_returns_focus_to_prompt(monkeypatch) -> None:
+    """Test refresh action returns focus to prompt function."""
+
     async def run_test() -> None:
+        """Run test function."""
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
 
         async def refresh_known_jobs() -> None:
-            return None
+            """Refresh known jobs function."""
+            return
 
         monkeypatch.setattr(app, "_refresh_known_jobs", refresh_known_jobs)
         async with app.run_test() as pilot:

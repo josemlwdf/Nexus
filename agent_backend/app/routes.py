@@ -10,12 +10,10 @@ from flask import Blueprint, Response, jsonify, request, stream_with_context
 from .agent.mcp_client import MCPClientManager
 from .agent.native_tool_registry import NATIVE_TOOL_REGISTRY
 from .config import RuntimeConfig
-from .provider_logging import sanitize_provider_error
-from .worker import BACKEND_LOG
 from .database import (
+    cancel_pending_question,
     classify_and_maybe_start_task,
     create_job,
-    cancel_pending_question,
     delete_all_jobs,
     delete_job,
     get_job,
@@ -25,8 +23,8 @@ from .database import (
     update_session_context,
     update_task_context,
 )
-from .worker import JobWorkerManager
-
+from .provider_logging import sanitize_provider_error
+from .worker import BACKEND_LOG, JobWorkerManager
 
 def _serialize_job(job: dict) -> dict:
     """Serialize job function."""
@@ -35,7 +33,7 @@ def _serialize_job(job: dict) -> dict:
         try:
             goal = json.loads(goal)
         except (TypeError, ValueError):
-            goal = {}
+            goal: dict = {}
     return {
         "id": job["id"],
         "status": job["status"],
@@ -61,7 +59,6 @@ def _serialize_job(job: dict) -> dict:
         "usage_estimated": job.get("usage_estimated"),
     }
 
-
 def create_blueprint(
     db_path: str,
     worker_manager: JobWorkerManager,
@@ -76,9 +73,11 @@ def create_blueprint(
     def get_mcp_endpoint() -> tuple:
         """Return configured MCP servers and available MCP/native tools."""
         job_id = request.args.get("job_id")
-        conversation_mcp = worker_manager.get_conversation_mcp(job_id) if job_id else None
+        conversation_mcp = (
+            worker_manager.get_conversation_mcp(job_id) if job_id else None
+        )
         client = conversation_mcp or mcp_client
-        payload = {
+        payload: dict = {
             "servers": client.list_server_configs(),
             "tools": client.list_tools(),
             "native_tools": sorted(NATIVE_TOOL_REGISTRY),
@@ -112,17 +111,24 @@ def create_blueprint(
             return jsonify({"error": "'id' (string) is required."}), 400
 
         cleaned_id = model_id.strip()
-        if not any(entry.get("id") == cleaned_id for entry in runtime_config.llm_providers):
+        if not any(
+            entry.get("id") == cleaned_id for entry in runtime_config.llm_providers
+        ):
             return jsonify({"error": "unknown model ID"}), 400
 
         secrets = tuple(
-            entry.get("api_key") for entry in runtime_config.llm_providers
+            entry.get("api_key")
+            for entry in runtime_config.llm_providers
             if isinstance(entry.get("api_key"), str) and entry.get("api_key")
         )
         try:
             worker_manager.set_model_id(cleaned_id)
             runtime_config.selected_model = cleaned_id
-            selected = next(entry for entry in runtime_config.llm_providers if entry["id"] == cleaned_id)
+            selected = next(
+                entry
+                for entry in runtime_config.llm_providers
+                if entry["id"] == cleaned_id
+            )
             runtime_config.llm_model = selected["model"]
             runtime_config.llm_provider = selected["provider"]
             return jsonify({"selected_model": cleaned_id}), 200
@@ -140,7 +146,11 @@ def create_blueprint(
                 details = f"line={exc.lineno} column={exc.colno}"
             else:
                 details = sanitize_provider_error(exc, secrets)
-            BACKEND_LOG.error("POST /llm/model failed to persist selected model (%s: %s)", type(exc).__name__, details)
+            BACKEND_LOG.error(
+                "POST /llm/model failed to persist selected model (%s: %s)",
+                type(exc).__name__,
+                details,
+            )
             return jsonify({"error": "Failed to update model configuration."}), 500
 
     @bp.get("/jobs")
@@ -166,7 +176,7 @@ def create_blueprint(
         """Create job endpoint function."""
         body = request.get_json(silent=True)
         if body is None:
-            body = {}
+            body: dict = {}
         if not isinstance(body, dict):
             return jsonify({"error": "Request body must be a JSON object."}), 400
         prompt = body.get("prompt")
@@ -178,22 +188,41 @@ def create_blueprint(
             not isinstance(thinking_level, str)
             or thinking_level not in {"none", "low", "medium", "high"}
         ):
-            return jsonify({"error": "'thinking_level' must be one of: none, low, medium, high."}), 400
+            return jsonify(
+                {"error": "'thinking_level' must be one of: none, low, medium, high."}
+            ), 400
 
         mode = body.get("mode", "agent")
         if not isinstance(mode, str) or mode not in {"agent", "multiagent", "plan"}:
-            return jsonify({"error": "'mode' must be one of: agent, multiagent, plan."}), 400
+            return jsonify(
+                {"error": "'mode' must be one of: agent, multiagent, plan."}
+            ), 400
 
         workspace_root = body.get("working_directory", "/")
-        if not isinstance(workspace_root, str) or not Path(workspace_root).is_absolute():
-            return jsonify({"error": "'working_directory' must be an absolute path."}), 400
+        if (
+            not isinstance(workspace_root, str)
+            or not Path(workspace_root).is_absolute()
+        ):
+            return jsonify(
+                {"error": "'working_directory' must be an absolute path."}
+            ), 400
         if not Path(workspace_root).is_dir():
-            return jsonify({"error": "'working_directory' must be an existing directory."}), 400
+            return jsonify(
+                {"error": "'working_directory' must be an existing directory."}
+            ), 400
         workspace_root = str(Path(workspace_root).resolve())
-        job = create_job(db_path, prompt=prompt, thinking_level=thinking_level, workspace_root=workspace_root, mode=mode)
+        job = create_job(
+            db_path,
+            prompt=prompt,
+            thinking_level=thinking_level,
+            workspace_root=workspace_root,
+            mode=mode,
+        )
         worker_manager.enqueue(job["id"])
 
-        return jsonify({"job_id": job["id"], "status": job["status"], "mode": job["mode"]}), 202
+        return jsonify(
+            {"job_id": job["id"], "status": job["status"], "mode": job["mode"]}
+        ), 202
 
     @bp.get("/jobs/<job_id>")
     def get_job_endpoint(job_id: str) -> tuple:
@@ -206,12 +235,15 @@ def create_blueprint(
 
     @bp.post("/jobs/<job_id>/mode")
     def set_job_mode_endpoint(job_id: str) -> tuple:
+        """Set job mode endpoint function."""
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "Request body must be a JSON object."}), 400
         mode = body.get("mode")
         if not isinstance(mode, str) or mode not in {"agent", "multiagent", "plan"}:
-            return jsonify({"error": "'mode' must be one of: agent, multiagent, plan."}), 400
+            return jsonify(
+                {"error": "'mode' must be one of: agent, multiagent, plan."}
+            ), 400
         job = update_job_mode(db_path, job_id, mode)
         if not job:
             return jsonify({"error": "job_not_found"}), 404
@@ -235,7 +267,8 @@ def create_blueprint(
         channel = worker_manager.subscribe_progress(job_id)
 
         @stream_with_context
-        def events():
+        def events() -> None:
+            """Events function."""
             try:
                 while True:
                     try:
@@ -250,7 +283,11 @@ def create_blueprint(
             finally:
                 worker_manager.unsubscribe_progress(job_id, channel)
 
-        return Response(events(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        return Response(
+            events(),
+            mimetype="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @bp.delete("/jobs/<job_id>")
     def delete_job_endpoint(job_id: str) -> tuple:
@@ -273,20 +310,43 @@ def create_blueprint(
         # preserves the active task and the response is still queued below.
         from .agent.goals import classify_task_turn
 
+        # Capture the classification result once so both new_task and
+        # requires_verification can be used consistently in this loop.
+        # Default requires_verification=True (safe: don't silently drop requirements).
+        _classification: dict = {"new_task": False, "requires_verification": True}
+
         while True:
             current = get_job(db_path, job_id)
             if not current:
                 return jsonify({"error": "job_not_found"}), 404
             classified_task_id = (current.get("active_task") or {}).get("id")
             history_start = len(current.get("history") or [])
-            switched = False
+            switched: bool = False
             try:
-                switched = classify_and_maybe_start_task(
-                    db_path, job_id, response_text,
-                    lambda objective, message: classify_task_turn(
+
+                def _classifier(objective: str, message: str) -> dict:
+                    """Classifier function."""
+                    result = classify_task_turn(
                         model=worker_manager.llm_model,
                         provider=worker_manager.llm_provider,
-                        objective=objective, message=message),
+                        objective=objective,
+                        message=message,
+                    )
+                    # Capture the full result for use below.
+                    # Handle both dict (new classifier) and bool (monkeypatched tests).
+                    if isinstance(result, dict):
+                        _classification.update(result)
+                    else:
+                        _classification["new_task"] = bool(result)
+                        # Legacy bool classifier: assume substantive.
+                        _classification["requires_verification"] = True
+                    return result
+
+                switched = classify_and_maybe_start_task(
+                    db_path,
+                    job_id,
+                    response_text,
+                    _classifier,
                     history_start_index=history_start,
                 )
             except Exception:
@@ -298,11 +358,18 @@ def create_blueprint(
             task_id = (current.get("active_task") or {}).get("id")
             if task_id != classified_task_id and not switched:
                 continue
-            if switched and (current.get("active_task") or {}).get("objective") != response_text:
+            if (
+                switched
+                and (current.get("active_task") or {}).get("objective") != response_text
+            ):
                 continue
             try:
                 updated_job = submit_human_response(
-                    db_path, job_id, response_text, expected_task_id=task_id
+                    db_path,
+                    job_id,
+                    response_text,
+                    expected_task_id=task_id,
+                    requires_verification=_classification["requires_verification"],
                 )
                 break
             except ValueError as exc:
@@ -327,6 +394,7 @@ def create_blueprint(
 
     @bp.post("/jobs/<job_id>/cancel-question")
     def cancel_question_endpoint(job_id: str) -> tuple:
+        """Cancel question endpoint function."""
         try:
             updated_job = cancel_pending_question(db_path, job_id)
         except ValueError:
@@ -338,6 +406,7 @@ def create_blueprint(
 
     @bp.patch("/jobs/<job_id>/context/session")
     def update_session_context_endpoint(job_id: str) -> tuple:
+        """Update session context endpoint function."""
         body = request.get_json(silent=True) or {}
         context = body.get("context")
         if not isinstance(context, dict):
@@ -350,6 +419,7 @@ def create_blueprint(
 
     @bp.patch("/jobs/<job_id>/context/task")
     def update_task_context_endpoint(job_id: str) -> tuple:
+        """Update task context endpoint function."""
         body = request.get_json(silent=True) or {}
         context = body.get("context")
         if not isinstance(context, dict):

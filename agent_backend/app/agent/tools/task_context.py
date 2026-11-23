@@ -3,8 +3,7 @@
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 TASK_CONTEXT_TOOL_NAME = "update_task_context"
 TASK_CONTEXT_TOOL_DESCRIPTION = (
@@ -19,30 +18,62 @@ TASK_CONTEXT_TOOL_DESCRIPTION = (
 )
 MAX_CONTEXT_PATCH_CHARS = 12_000
 
-
 class TaskContextContent(BaseModel):
     """Content fields for task context patch."""
 
     model_config = ConfigDict(extra="allow")
 
-    goal: str | None = Field(default=None, description="Current primary objective or user goal")
-    plan: list[str] | str | None = Field(default=None, description="Planned steps or approach to achieve the goal")
-    acceptance_criteria: list[str] | str | None = Field(default=None, description="Specific conditions required for completion")
-    constraints: list[str] | str | None = Field(default=None, description="Technical, operational, or design boundaries")
-    decisions: list[str] | str | None = Field(default=None, description="Key architectural or implementation decisions")
-    project_facts: list[str] | str | None = Field(default=None, description="Important facts learned about the project/codebase")
-    files_changed: list[str] | str | None = Field(default=None, description="Paths of files created, modified, or removed")
-    interfaces: list[str] | str | None = Field(default=None, description="API endpoints, CLI commands, or contracts added or changed")
-    completed_work: list[str] | str | None = Field(default=None, description="Verified steps and milestones completed")
-    verification: list[str] | str | None = Field(default=None, description="Test results, checks performed, and verification evidence")
-    pending_work: list[str] | str | None = Field(default=None, description="Remaining tasks or next steps")
-    blockers: list[str] | str | None = Field(default=None, description="Current blockers, issues, or blockers resolved")
-    subagents: list[str] | str | None = Field(default=None, description="Subagent references, assignments, and summary results")
-    kwargs: Any = Field(default=None, description="Arbitrary additional context, unstructured notes, or fallback payload")
+    goal: str | None = Field(
+        default=None, description="Current primary objective or user goal"
+    )
+    plan: list[str] | str | None = Field(
+        default=None, description="Planned steps or approach to achieve the goal"
+    )
+    acceptance_criteria: list[str] | str | None = Field(
+        default=None, description="Specific conditions required for completion"
+    )
+    constraints: list[str] | str | None = Field(
+        default=None, description="Technical, operational, or design boundaries"
+    )
+    decisions: list[str] | str | None = Field(
+        default=None, description="Key architectural or implementation decisions"
+    )
+    project_facts: list[str] | str | None = Field(
+        default=None, description="Important facts learned about the project/codebase"
+    )
+    files_changed: list[str] | str | None = Field(
+        default=None, description="Paths of files created, modified, or removed"
+    )
+    interfaces: list[str] | str | None = Field(
+        default=None,
+        description="API endpoints, CLI commands, or contracts added or changed",
+    )
+    completed_work: list[str] | str | None = Field(
+        default=None, description="Verified steps and milestones completed"
+    )
+    verification: list[str] | str | None = Field(
+        default=None,
+        description="Test results, checks performed, and verification evidence",
+    )
+    pending_work: list[str] | str | None = Field(
+        default=None, description="Remaining tasks or next steps"
+    )
+    blockers: list[str] | str | None = Field(
+        default=None, description="Current blockers, issues, or blockers resolved"
+    )
+    subagents: list[str] | str | None = Field(
+        default=None,
+        description="Subagent references, assignments, and summary results",
+    )
+    kwargs: Any = Field(
+        default=None,
+        description="Arbitrary additional context, unstructured notes, or fallback payload",
+    )
 
     @field_validator("goal", mode="before")
     @classmethod
     def _coerce_str_fields(cls, v: Any) -> Any:
+        """Coerce str fields function."""
         if v is None:
             return None
         if not isinstance(v, str):
@@ -68,10 +99,16 @@ class TaskContextContent(BaseModel):
     )
     @classmethod
     def _coerce_list_fields(cls, v: Any) -> Any:
+        """Coerce list fields function."""
         if v is None:
             return None
         if isinstance(v, (list, set, tuple)):
-            return [str(x) if not isinstance(x, (dict, list)) else json.dumps(x, ensure_ascii=False) for x in v]
+            return [
+                str(x)
+                if not isinstance(x, (dict, list))
+                else json.dumps(x, ensure_ascii=False)
+                for x in v
+            ]
         if isinstance(v, dict):
             return [f"{k}: {val}" for k, val in v.items()]
         if isinstance(v, (int, float, bool)):
@@ -79,7 +116,6 @@ class TaskContextContent(BaseModel):
         if isinstance(v, str):
             return v
         return str(v)
-
 
 TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -177,7 +213,6 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-
 def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
     """Validate a partial structured context patch while preserving flat arguments."""
     if arguments is None:
@@ -198,15 +233,15 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
 
     if "content" in arguments:
         content = arguments["content"]
-        if isinstance(content, str):
-            raise ValueError("content must be a JSON object")
-        elif not isinstance(content, (dict, TaskContextContent)):
+        if isinstance(content, str) or not isinstance(
+            content, (dict, TaskContextContent)
+        ):
             raise ValueError("content must be a JSON object")
 
         if isinstance(content, dict):
-            sibling_keys = {k: v for k, v in arguments.items() if k != "content"}
+            sibling_keys: dict = {k: v for k, v in arguments.items() if k != "content"}
             if sibling_keys:
-                content = {**sibling_keys, **content}
+                content: dict = {**sibling_keys, **content}
     else:
         content = arguments
 
@@ -217,14 +252,19 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
             # This field is used only in redacted model history. Treat it as
             # metadata so replaying a summary cannot patch canonical context.
             if isinstance(content, dict):
-                content = {key: value for key, value in content.items() if key != "updated_fields"}
+                content: dict = {
+                    key: value
+                    for key, value in content.items()
+                    if key != "updated_fields"
+                }
             model = TaskContextContent.model_validate(content)
         return {"content": model.model_dump(exclude_unset=True)}
     except Exception:
         return {"content": {"kwargs": content}}
 
-
-def apply_task_context_patch(context: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+def apply_task_context_patch(
+    context: dict[str, Any], patch: dict[str, Any]
+) -> dict[str, Any]:
     """Apply a validated field patch while preserving unrelated context fields."""
     from ..context import FIELDS, normalize_context
 

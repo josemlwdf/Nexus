@@ -10,12 +10,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 from rich.markup import escape
 from textual import on
-from textual.binding import Binding
 from textual.widgets import (
     Button,
     Label,
@@ -25,31 +24,36 @@ from textual.widgets import (
 )
 
 from .config import TUISettings, load_tui_settings
+from .http.client import NexusHttpMixin
 from .shared import (
     ERROR_COLOR,
+    HIGHLIGHT,
+    STATUS_COLOR,
     ConversationEntry,
     JobState,
-    format_model_display_name,
-    HIGHLIGHT,
-    GOLD_COLOR,
-    STATUS_COLOR,
-    SYSTEM_MESSAGE_BACKGROUND_COLOR,
     # Backward-compat re-exports consumed by existing tests
-    filter_conversation_entries,
-    filter_slash_commands,
+    format_model_display_name,
     is_slash_command,
 )
-from .ui.widgets import ConfirmationPanel, CopyMessageItem, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, QuestionItem, QuestionPanel, SelectablePanel, SlashCommandItem
+from .ui.handlers import NexusHandlersMixin
+from .ui.presentation import NexusPresentation
 from .ui.screens import (
     ConversationBrowserScreen,
-    ModelSwitchRetryScreen,
 )
-from .ui.presentation import NexusPresentation
-from .ui.handlers import NexusHandlersMixin
-from .http.client import NexusHttpMixin
+from .ui.widgets import (
+    ConfirmationPanel,
+    CopyMessageItem,
+    InlineTextInputPanel,
+    JobItem,
+    ModelItem,
+    PromptTextArea,
+    QuestionItem,
+    QuestionPanel,
+    SelectablePanel,
+    SlashCommandItem,
+)
 
 MODEL_NOT_FOUND_ERROR_PREFIX = "llm_model_not_found:"
-
 
 def _resolve_username() -> str:
     """Return the local user name (same result as `whoami`)."""
@@ -58,7 +62,6 @@ def _resolve_username() -> str:
     except Exception:  # pragma: no cover - environment fallback
         return "user"
 
-
 class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     """Main Textual app for interacting with backend sessions."""
 
@@ -66,7 +69,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     SUB_TITLE = ""
     ENABLE_COMMAND_PALETTE = True
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list] = [
         ("ctrl+c", "quit", "Quit"),
         ("r", "refresh", "Refresh"),
         ("ctrl+delete", "delete_selected_job", "Delete session"),
@@ -107,9 +110,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._pending_question_job_id: str | None = None
         self._custom_answer_job_id: str | None = None
         self._pending_confirmation_job_id: str | None = None
-        self._rendered_question_signature: (
-            tuple[str, tuple[str, ...], Any] | None
-        ) = None
+        self._rendered_question_signature: tuple[str, tuple[str, ...], Any] | None = (
+            None
+        )
         self._model_update_in_progress = False
         self.pending_mode = "agent"
 
@@ -145,16 +148,19 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             return None
 
     def _refresh_mode_label(self) -> None:
+        """Refresh mode label function."""
         label = self._safe_query_one("#prompt-mode", Label)
         if label is not None:
             label.update(f"{self.pending_mode.upper()} MODE")
 
     @staticmethod
     def _service_path() -> Path:
+        """Service path function."""
         return Path(__file__).resolve().parents[2] / "service.py"
 
     @staticmethod
     def _systemd_unit_path() -> Path:
+        """Systemd unit path function."""
         return Path.home() / ".config" / "systemd" / "user" / "nexus.service"
 
     @staticmethod
@@ -168,20 +174,28 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         return Path(sys.executable).resolve()
 
     def _run_systemctl(self, *args: str) -> None:
+        """Run systemctl function."""
         if platform.system() != "Linux":
             raise RuntimeError("Backend service commands require Linux with systemd.")
         systemctl = shutil.which("systemctl")
         if not systemctl:
-            raise RuntimeError("systemctl was not found; a systemd user manager is required.")
+            raise RuntimeError(
+                "systemctl was not found; a systemd user manager is required."
+            )
         try:
             result = subprocess.run(
-                [systemctl, "--user", *args], capture_output=True, text=True, check=False
+                [systemctl, "--user", *args],
+                capture_output=True,
+                text=True,
+                check=False,
             )
         except OSError as exc:
             raise RuntimeError(f"Could not run systemctl: {exc}") from exc
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
-            raise RuntimeError(detail or f"systemctl exited with status {result.returncode}")
+            raise RuntimeError(
+                detail or f"systemctl exited with status {result.returncode}"
+            )
 
     def _manage_service(self, action: str) -> str:
         """Perform a user-level systemd service operation."""
@@ -191,9 +205,13 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         if action == "install":
             service_path = self._service_path().resolve()
             if not service_path.is_file():
-                raise RuntimeError(f"Could not find backend entry point: {service_path}")
+                raise RuntimeError(
+                    f"Could not find backend entry point: {service_path}"
+                )
             python = self._service_python(service_path)
-            quote = lambda value: '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+            quote = lambda value: (
+                '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+            )
             contents = (
                 "[Unit]\nDescription=Nexus Agent Backend\nAfter=default.target\n\n"
                 "[Service]\nType=simple\n"
@@ -252,7 +270,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             selected_id = payload.get("selected_model")
             models = payload.get("models", [])
             if not isinstance(models, list):
-                raise RuntimeError("invalid /llm/models payload")
+                raise TypeError("invalid /llm/models payload")
             self._selected_model_name = next(
                 (
                     format_model_display_name(
@@ -320,7 +338,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._reset_prompt_history_navigation()
         prompt.clear()
         self._hide_slash_overlay()
-        if text and self._busy and not is_slash_command(text) and not self.active_job_id:
+        if (
+            text
+            and self._busy
+            and not is_slash_command(text)
+            and not self.active_job_id
+        ):
             self._deferred_steering.append(text)
             return
         if text and not is_slash_command(text) and self.active_job_id:
@@ -374,6 +397,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def on_confirmation_panel_confirmed(
         self, _event: ConfirmationPanel.Confirmed
     ) -> None:
+        """On confirmation panel confirmed function."""
         panel = self.query_one("#confirmation-panel", ConfirmationPanel)
         panel.hide()
         job_id = self._pending_confirmation_job_id
@@ -386,6 +410,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def on_confirmation_panel_cancelled(
         self, _event: ConfirmationPanel.Cancelled
     ) -> None:
+        """On confirmation panel cancelled function."""
         self.query_one("#confirmation-panel", ConfirmationPanel).hide()
         self._pending_confirmation_job_id = None
         self._focus_prompt()
@@ -418,7 +443,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         if question_panel is not None and question_panel.display:
             if self._pending_question_job_id:
                 if not self._busy:
-                    asyncio.create_task(self._cancel_pending_question(self._pending_question_job_id))
+                    asyncio.create_task(
+                        self._cancel_pending_question(self._pending_question_job_id)
+                    )
             else:
                 question_panel.display = False
                 self._focus_prompt()
@@ -444,12 +471,14 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             return
         row, _ = prompt.cursor_location
         final_row = prompt.document.line_count - 1
-        if row == (0 if event.key == "up" else final_row):
-            if self._navigate_prompt_history(-1 if event.key == "up" else 1):
-                event.prevent_default()
-                event.stop()
+        if row == (
+            0 if event.key == "up" else final_row
+        ) and self._navigate_prompt_history(-1 if event.key == "up" else 1):
+            event.prevent_default()
+            event.stop()
 
     def _navigate_prompt_history(self, offset: int) -> bool:
+        """Navigate prompt history function."""
         if not self._prompt_history:
             return False
         if self._prompt_history_index is None:
@@ -462,8 +491,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         if next_index < 0 or next_index > len(self._prompt_history):
             return True
         self._prompt_history_index = next_index
-        value = (self._prompt_history[next_index] if next_index < len(self._prompt_history)
-                 else self._prompt_history_draft)
+        value = (
+            self._prompt_history[next_index]
+            if next_index < len(self._prompt_history)
+            else self._prompt_history_draft
+        )
         prompt = self.query_one("#command-input", PromptTextArea)
         self._history_navigation_update = True
         prompt.text = value
@@ -471,6 +503,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         return True
 
     def _reset_prompt_history_navigation(self) -> None:
+        """Reset prompt history navigation function."""
         self._prompt_history_index = None
         self._prompt_history_draft = ""
 
@@ -514,6 +547,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def on_inline_text_input_submitted(
         self, event: InlineTextInputPanel.Submitted
     ) -> None:
+        """On inline text input submitted function."""
         job_id = self._custom_answer_job_id
         answer = event.value.strip()
         if not job_id or not answer:
@@ -530,6 +564,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def on_inline_text_input_cancelled(
         self, _event: InlineTextInputPanel.Cancelled
     ) -> None:
+        """On inline text input cancelled function."""
         job_id = self._custom_answer_job_id
         if job_id:
             self._restore_custom_answer_question(job_id)
@@ -572,7 +607,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             if text == "/mode" or text.startswith("/mode "):
                 parts = text.split()
                 if len(parts) != 2 or parts[1] not in {"agent", "multiagent", "plan"}:
-                    log.write(f"[{ERROR_COLOR}]Usage: /mode agent|multiagent|plan[/{ERROR_COLOR}]", scroll_end=False)
+                    log.write(
+                        f"[{ERROR_COLOR}]Usage: /mode agent|multiagent|plan[/{ERROR_COLOR}]",
+                        scroll_end=False,
+                    )
                     return
                 mode = parts[1]
                 selected = self.jobs.get(self.active_job_id or "")
@@ -583,7 +621,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 else:
                     self.pending_mode = mode
                 self._refresh_mode_label()
-                log.write(f"[{STATUS_COLOR}]Mode set to {mode}.[/{STATUS_COLOR}]", scroll_end=False)
+                log.write(
+                    f"[{STATUS_COLOR}]Mode set to {mode}.[/{STATUS_COLOR}]",
+                    scroll_end=False,
+                )
                 return
             if text == "/models":
                 await self._show_available_models()
@@ -597,8 +638,15 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             if text.startswith("/service"):
                 try:
                     parts = text.split()
-                    if len(parts) != 2 or parts[1] not in {"install", "uninstall", "start", "restart"}:
-                        raise RuntimeError("Usage: /service install|uninstall|start|restart")
+                    if len(parts) != 2 or parts[1] not in {
+                        "install",
+                        "uninstall",
+                        "start",
+                        "restart",
+                    }:
+                        raise RuntimeError(
+                            "Usage: /service install|uninstall|start|restart"
+                        )
                     message = await asyncio.to_thread(self._manage_service, parts[1])
                 except (OSError, RuntimeError) as exc:
                     log.write(
@@ -606,7 +654,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                         scroll_end=False,
                     )
                     return
-                log.write(f"[{STATUS_COLOR}]{message}[/{STATUS_COLOR}]", scroll_end=False)
+                log.write(
+                    f"[{STATUS_COLOR}]{message}[/{STATUS_COLOR}]", scroll_end=False
+                )
                 return
             if text == "/refresh":
                 await self._refresh_known_jobs()
@@ -668,9 +718,13 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._deferred_steering = []
             for queued_text in deferred:
                 asyncio.create_task(self._steer_active_job(job_id, queued_text))
-            pending_system_messages = self._system_messages.pop("__new_conversation__", [])
+            pending_system_messages = self._system_messages.pop(
+                "__new_conversation__", []
+            )
             if pending_system_messages:
-                self._system_messages.setdefault(job_id, []).extend(pending_system_messages)
+                self._system_messages.setdefault(job_id, []).extend(
+                    pending_system_messages
+                )
             log.write(
                 f"[bold {HIGHLIGHT}]Started session[/bold {HIGHLIGHT}] {job_id}",
                 scroll_end=False,
@@ -931,7 +985,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             pass
         self._update_status_hints()
         self._update_context_indicator(None)
-
 
 def main() -> None:
     """Run the TUI app."""

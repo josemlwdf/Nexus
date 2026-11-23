@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import queue
-import threading
+import json
 import logging
+import multiprocessing
 import os
+import queue
 import re
 import sys
-import multiprocessing
+import threading
 import time
-from pathlib import Path
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from .agent.mcp_client import MCPClientManager
@@ -21,58 +22,79 @@ from .agent.tool_names import (
     normalize_handy_coder_tool_name,
 )
 from .database import (
+    append_subagent_summary,
     consume_steering_messages,
+    create_subagent_job,
     finalize_job_or_continue,
     get_job,
     has_main_agent_model_request,
-    record_model_request,
-    update_model_request_usage,
-    update_job,
-    update_job_mode,
-    update_task_context,
-    append_subagent_summary,
-    create_subagent_job,
     link_child_execution,
-    manage_execution_registry_for_agent,
-    registry_agent_id,
-    mark_interrupted_subagents_failed,
     list_jobs_by_status,
     list_subagent_jobs,
+    manage_execution_registry_for_agent,
+    mark_interrupted_subagents_failed,
+    record_active_task_result,
+    record_model_request,
+    registry_agent_id,
     set_parent_coordination_status,
+    stale_goal_warning_cleared,
     update_goal_contract,
     update_goal_contract_for_task,
-    record_active_task_result,
-    stale_goal_warning_cleared,
+    update_job,
+    update_job_mode,
+    update_model_request_usage,
+    update_task_context,
 )
 from .llm import update_configured_model
-from .provider_logging import provider_exception_chain, provider_request_context, sanitize_provider_error, suppress_provider_output
+from .provider_logging import (
+    provider_exception_chain,
+    provider_request_context,
+    sanitize_provider_error,
+    suppress_provider_output,
+)
 
 BACKEND_LOG = logging.getLogger("nexus.backend")
 MODEL_LOG = logging.getLogger("nexus.models")
-_ACTION_VERBS = frozenset({
-    "commit", "push", "modify", "change", "update", "refactor",
-    "implement", "fix", "investigate", "check", "run", "test",
-    "revert", "delete", "remove", "add", "create", "move",
-})
-
+_ACTION_VERBS = frozenset(
+    {
+        "commit",
+        "push",
+        "modify",
+        "change",
+        "update",
+        "refactor",
+        "implement",
+        "fix",
+        "investigate",
+        "check",
+        "run",
+        "test",
+        "revert",
+        "delete",
+        "remove",
+        "add",
+        "create",
+        "move",
+    }
+)
 
 def _is_actionable_followup(text: str) -> bool:
     """True when the message looks like a concrete action goal, not a question."""
     tokens = set(re.findall(r"[a-z]+", text.casefold()))
     return bool(tokens & _ACTION_VERBS)
 
-
-PLAN_MODE_READ_ONLY_HANDY_TOOLS = frozenset({
-    # These operations carry readOnlyHint=True in Handy Coder's registered
-    # MCP tool annotations. Unknown names remain denied by default.
-    "find_files",
-    "get_capabilities",
-    "get_tool_details",
-    "list_dir",
-    "read_files",
-    "search_text",
-})
-
+PLAN_MODE_READ_ONLY_HANDY_TOOLS = frozenset(
+    {
+        # These operations carry readOnlyHint=True in Handy Coder's registered
+        # MCP tool annotations. Unknown names remain denied by default.
+        "find_files",
+        "get_capabilities",
+        "get_tool_details",
+        "list_dir",
+        "read_files",
+        "search_text",
+    }
+)
 
 def _deny_plan_mode_tool(_name: str, _arguments: dict[str, Any]) -> dict[str, str]:
     """Fail closed on all Handy Coder operations in Plan mode."""
@@ -81,14 +103,14 @@ def _deny_plan_mode_tool(_name: str, _arguments: dict[str, Any]) -> dict[str, st
         "error_code": "plan_mode_read_only",
     }
 
-
 def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) -> Any:
     """Allow only Handy Coder operations verified read-only by its annotations."""
     try:
         import json
+
         parsed = json.loads(name)
     except (TypeError, ValueError):
-        parsed = None
+        parsed: None = None
     if isinstance(parsed, list) and len(parsed) == 2:
         server, proxy = parsed
     else:
@@ -104,33 +126,43 @@ def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) 
             try:
                 nested_arguments = json.loads(nested_arguments)
             except (TypeError, ValueError):
-                nested_arguments = None
+                nested_arguments: None = None
         if not isinstance(nested_arguments, dict):
-            return {"error": "Handy Coder arguments must be an object", "error_code": "plan_mode_read_only"}
+            return {
+                "error": "Handy Coder arguments must be an object",
+                "error_code": "plan_mode_read_only",
+            }
     if is_capability_category(operation):
         return category_tool_rejection(str(operation).strip())
     if operation not in PLAN_MODE_READ_ONLY_HANDY_TOOLS:
         return _deny_plan_mode_tool(name, arguments)
     return client.call_tool(name, arguments)
 
-
 def _subagent_process_entry(target: Any, kwargs: dict[str, Any]) -> None:
     """Apply the requested working directory before invoking a child target."""
     os.chdir(kwargs["working_path"])
     target(**kwargs)
 
-
 def configure_logging(config_path: str | None) -> None:
     """Write backend and model failures beside the active configuration."""
-    directory = Path(config_path).resolve().parent / "logs" if config_path else Path.cwd() / "logs"
+    directory = (
+        Path(config_path).resolve().parent / "logs"
+        if config_path
+        else Path.cwd() / "logs"
+    )
     directory.mkdir(parents=True, exist_ok=True)
     for logger, filename in ((BACKEND_LOG, "backend.log"), (MODEL_LOG, "models.log")):
-        if not any(getattr(handler, "baseFilename", None) == str((directory / filename).resolve()) for handler in logger.handlers):
+        if not any(
+            getattr(handler, "baseFilename", None)
+            == str((directory / filename).resolve())
+            for handler in logger.handlers
+        ):
             handler = logging.FileHandler(directory / filename, encoding="utf-8")
-            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+            )
             logger.addHandler(handler)
         logger.setLevel(logging.ERROR)
-
 
 class JobWorkerManager:
     """Owns worker threads and a shared in-memory queue of job IDs."""
@@ -161,11 +193,15 @@ class JobWorkerManager:
         self.worker_count = max(1, worker_count)
         self.llm_model = llm_model
         self.llm_provider = llm_provider
-        self.llm_providers = llm_providers or [{"provider": llm_provider, "model": llm_model}]
+        self.llm_providers = llm_providers or [
+            {"provider": llm_provider, "model": llm_model}
+        ]
         self.selected_model = selected_model
         self.config_path = config_path
         self.context_budget_tokens = context_budget_tokens
-        self.model_request_budget_tokens = model_request_budget_tokens or context_budget_tokens
+        self.model_request_budget_tokens = (
+            model_request_budget_tokens or context_budget_tokens
+        )
         self.compaction_request_budget_tokens = compaction_request_budget_tokens
         self.task_context_budget_tokens = task_context_budget_tokens
         self.session_context_budget_tokens = session_context_budget_tokens
@@ -176,7 +212,7 @@ class JobWorkerManager:
             from .prompts import load_agent_prompts
 
             agent_prompts = load_agent_prompts(config_path)
-        prompts = {"agent": "", "multiagent": "", "plan": "", "subagent": ""}
+        prompts: dict = {"agent": "", "multiagent": "", "plan": "", "subagent": ""}
         if agent_prompts is not None:
             prompts.update(agent_prompts)
             legacy_main = agent_prompts.get("main_agent")
@@ -211,18 +247,21 @@ class JobWorkerManager:
         self._conversation_mcp_lock = threading.Lock()
 
     def close_conversation_mcp(self, job_id: str) -> None:
+        """Close conversation mcp function."""
         with self._conversation_mcp_lock:
             client = self._conversation_mcp.pop(job_id, None)
         if client is not None and hasattr(client, "close"):
             client.close()
 
     def close_all_conversation_mcp(self) -> None:
+        """Close all conversation mcp function."""
         with self._conversation_mcp_lock:
             job_ids = list(self._conversation_mcp)
         for job_id in job_ids:
             self.close_conversation_mcp(job_id)
 
     def _conversation_client(self, job: dict[str, Any]) -> Any:
+        """Conversation client function."""
         with self._conversation_mcp_lock:
             client = self._conversation_mcp.get(job["id"])
             if client is None:
@@ -234,6 +273,7 @@ class JobWorkerManager:
         return client
 
     def get_conversation_mcp(self, job_id: str) -> Any | None:
+        """Get conversation mcp function."""
         with self._conversation_mcp_lock:
             return self._conversation_mcp.get(job_id)
 
@@ -248,12 +288,16 @@ class JobWorkerManager:
             self._cancel_subagents(job_id)
             return True
         if job["status"] == "queued":
-            update_job(self.db_path, job_id, status="cancelled", history=job["history"],
-                       output="Stopped by user.", error=None)
+            update_job(
+                self.db_path,
+                job_id,
+                status="cancelled",
+                history=job["history"],
+                output="Stopped by user.",
+                error=None,
+            )
             return True
-        if job["status"] != "running":
-            return True
-        return False
+        return job["status"] != "running"
 
     def start(self) -> None:
         """Start worker threads for jobs submitted during this session."""
@@ -285,7 +329,9 @@ class JobWorkerManager:
                         self.db_path,
                         parent_id,
                         child["id"],
-                        child.get("output") or child.get("error") or "No summary returned.",
+                        child.get("output")
+                        or child.get("error")
+                        or "No summary returned.",
                     )
             parent = get_job(self.db_path, parent_id)
             if not parent:
@@ -317,7 +363,9 @@ class JobWorkerManager:
                 return
             if self._stop_event.is_set():
                 return
-            self._probe_thread = threading.Thread(target=self._probe_loop, name="model-probe", daemon=True)
+            self._probe_thread = threading.Thread(
+                target=self._probe_loop, name="model-probe", daemon=True
+            )
             self._probe_thread.start()
 
     def stop(self) -> None:
@@ -349,12 +397,16 @@ class JobWorkerManager:
         self._queue.put(job_id)
 
     def subscribe_progress(self, job_id: str) -> queue.Queue[dict[str, Any]]:
+        """Subscribe progress function."""
         channel: queue.Queue[dict[str, Any]] = queue.Queue()
         with self._progress_lock:
             self._progress_queues.setdefault(job_id, []).append(channel)
         return channel
 
-    def unsubscribe_progress(self, job_id: str, channel: queue.Queue[dict[str, Any]]) -> None:
+    def unsubscribe_progress(
+        self, job_id: str, channel: queue.Queue[dict[str, Any]]
+    ) -> None:
+        """Unsubscribe progress function."""
         with self._progress_lock:
             channels = self._progress_queues.get(job_id, [])
             if channel in channels:
@@ -363,17 +415,23 @@ class JobWorkerManager:
                 self._progress_queues.pop(job_id, None)
 
     def publish_progress(self, job_id: str, event: dict[str, Any]) -> None:
+        """Publish progress function."""
         with self._progress_lock:
             channels = list(self._progress_queues.get(job_id, []))
         for channel in channels:
             channel.put(event)
 
-    def set_model_id(self, model_id: str, *, expected_current: str | None = None) -> bool:
+    def set_model_id(
+        self, model_id: str, *, expected_current: str | None = None
+    ) -> bool:
         """Update the configured entry used for future jobs."""
         with self._model_lock:
             if expected_current is not None and self.selected_model != expected_current:
                 return False
-            selected = next((item for item in self.llm_providers if item.get("id") == model_id), None)
+            selected = next(
+                (item for item in self.llm_providers if item.get("id") == model_id),
+                None,
+            )
             if selected is None:
                 raise ValueError("unknown model ID")
             if self.config_path:
@@ -395,9 +453,9 @@ class JobWorkerManager:
         they should not hide models that are present in the user's configuration.
         """
         with self._model_lock:
-            models = []
+            models: list = []
             for entry in self.llm_providers:
-                item = {
+                item: dict = {
                     "id": entry["id"],
                     "provider": entry["provider"],
                     "model": entry["model"],
@@ -410,29 +468,46 @@ class JobWorkerManager:
             return models, self.selected_model
 
     def is_model_responsive(self, model_id: str) -> bool:
+        """Is model responsive function."""
         with self._model_lock:
             return model_id in self._responsive
 
     def _probe_model(self, entry: dict[str, Any]) -> bool:
+        """Probe model function."""
         try:
             import litellm
+
             litellm.drop_params = True
             from litellm import completion
-            kwargs: dict[str, Any] = {"model": f"{entry['provider']}/{entry['model']}",
-                "messages": [{"role": "user", "content": "Answer Literally with `OK`"}], "timeout": 10}
+
+            kwargs: dict[str, Any] = {
+                "model": f"{entry['provider']}/{entry['model']}",
+                "messages": [{"role": "user", "content": "Answer Literally with `OK`"}],
+                "timeout": 10,
+            }
             if entry.get("api_key") or entry.get("api_key_env"):
-                kwargs["api_key"] = entry.get("api_key") or os.getenv(entry["api_key_env"])
+                kwargs["api_key"] = entry.get("api_key") or os.getenv(
+                    entry["api_key_env"]
+                )
             if entry.get("base_url"):
                 kwargs["api_base"] = entry["base_url"]
             with suppress_provider_output():
                 completion(**kwargs)
             return True
         except Exception as exc:
-            key = entry.get("api_key") or (os.getenv(entry["api_key_env"]) if entry.get("api_key_env") else None)
+            key = entry.get("api_key") or (
+                os.getenv(entry["api_key_env"]) if entry.get("api_key_env") else None
+            )
             secrets = (key,) if key else ()
-            MODEL_LOG.error("model=%s provider=%s probe failed: %s: %s; request={%s}; exception_chain=%s",
-                entry.get("id"), entry.get("provider"), type(exc).__name__, sanitize_provider_error(exc, secrets),
-                provider_request_context(entry, 10, secrets), provider_exception_chain(exc, secrets))
+            MODEL_LOG.error(
+                "model=%s provider=%s probe failed: %s: %s; request={%s}; exception_chain=%s",
+                entry.get("id"),
+                entry.get("provider"),
+                type(exc).__name__,
+                sanitize_provider_error(exc, secrets),
+                provider_request_context(entry, 10, secrets),
+                provider_exception_chain(exc, secrets),
+            )
             return False
 
     def _probe_loop(self) -> None:
@@ -471,10 +546,21 @@ class JobWorkerManager:
                     if job and job.get("status") == "running":
                         try:
                             if job.get("parent_job_id") is None:
-                                set_parent_coordination_status(self.db_path, job_id, "active")
-                            update_job(self.db_path, job_id, status="failed", history=job["history"], output=None, error="backend_worker_error")
+                                set_parent_coordination_status(
+                                    self.db_path, job_id, "active"
+                                )
+                            update_job(
+                                self.db_path,
+                                job_id,
+                                status="failed",
+                                history=job["history"],
+                                output=None,
+                                error="backend_worker_error",
+                            )
                         except Exception:
-                            BACKEND_LOG.error("failed to record worker error job_id=%s", job_id)
+                            BACKEND_LOG.error(
+                                "failed to record worker error job_id=%s", job_id
+                            )
             finally:
                 self._cancel_events.pop(job_id, None)
                 with self._scheduled_lock:
@@ -523,25 +609,37 @@ class JobWorkerManager:
         context_checkpoint = job.get("context_checkpoint", 0)
         active_task_id = (job.get("active_task") or {}).get("id")
         from .agent.context import normalize_context
+
         task_context = normalize_context(task_context)
         if not task_context["goal"]:
             task_context["goal"] = job.get("prompt", "")
-        update_task_context(self.db_path, job_id, task_context, context_checkpoint,
-                            expected_task_id=active_task_id)
+        update_task_context(
+            self.db_path,
+            job_id,
+            task_context,
+            context_checkpoint,
+            expected_task_id=active_task_id,
+        )
 
         def persist_context(value: dict[str, Any], checkpoint: int) -> None:
+            """Persist context function."""
             nonlocal task_context, context_checkpoint, active_task_id
-            update_task_context(self.db_path, job_id, value, checkpoint,
-                                expected_task_id=active_task_id)
+            update_task_context(
+                self.db_path, job_id, value, checkpoint, expected_task_id=active_task_id
+            )
             task_context, context_checkpoint = value, checkpoint
 
         def reload_task_context() -> tuple[dict[str, Any], int]:
+            """Reload task context function."""
             nonlocal active_task_id
             fresh = get_job(self.db_path, job_id) or {}
             active_task_id = (fresh.get("active_task") or {}).get("id")
             return (fresh.get("task_context") or {}, fresh.get("context_checkpoint", 0))
 
-        def consume_and_classify(current_history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def consume_and_classify(
+            current_history: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            """Consume and classify function."""
             return consume_steering_messages(self.db_path, job_id, current_history)
 
         coordinator_working_path = os.getcwd()
@@ -590,31 +688,38 @@ class JobWorkerManager:
                         )
                         break
                 if cancel_event.is_set():
-                    raise RuntimeError("parent_job_cancelled_while_waiting_for_subagent")
+                    raise RuntimeError(
+                        "parent_job_cancelled_while_waiting_for_subagent"
+                    )
                 # Wait for this dependency specifically; unrelated children may
                 # continue running in parallel.
                 time.sleep(0.05)
-            rid = link_child_execution(self.db_path, job_id, child["id"], arguments["goal"])
+            rid = link_child_execution(
+                self.db_path, job_id, child["id"], arguments["goal"]
+            )
             context = multiprocessing.get_context("spawn")
             receiver, sender = context.Pipe(duplex=True)
-            child_kwargs = {
-                    "result_pipe": sender,
-                    "db_path": self.db_path,
-                    "child_job_id": child["id"],
-                    "working_path": working_path,
-                    "selected_categories": categories,
-                    "mcp_tools": conversation_mcp.list_tools(),
-                    "mcp_tool_schemas": conversation_mcp.tool_schemas(),
-                    "model": model,
-                    "provider": provider,
-                    "llm_providers": providers,
-                    "context_budget_tokens": self.context_budget_tokens,
-                    "agent_prompt": self.agent_prompts["subagent"],
-                    "conversation_id": job_id,
-                }
+            child_kwargs: dict = {
+                "result_pipe": sender,
+                "db_path": self.db_path,
+                "child_job_id": child["id"],
+                "working_path": working_path,
+                "selected_categories": categories,
+                "mcp_tools": conversation_mcp.list_tools(),
+                "mcp_tool_schemas": conversation_mcp.tool_schemas(),
+                "model": model,
+                "provider": provider,
+                "llm_providers": providers,
+                "context_budget_tokens": self.context_budget_tokens,
+                "agent_prompt": self.agent_prompts["subagent"],
+                "conversation_id": job_id,
+            }
             process = context.Process(
                 target=_subagent_process_entry,
-                args=(self.subagent_process_target or run_subagent_process, child_kwargs),
+                args=(
+                    self.subagent_process_target or run_subagent_process,
+                    child_kwargs,
+                ),
                 name=f"subagent-{child['id'][:8]}",
                 daemon=True,
             )
@@ -623,7 +728,12 @@ class JobWorkerManager:
             except Exception as exc:
                 receiver.close()
                 sender.close()
-                update_job(self.db_path, child["id"], status="failed", error="subagent_process_start_failed")
+                update_job(
+                    self.db_path,
+                    child["id"],
+                    status="failed",
+                    error="subagent_process_start_failed",
+                )
                 append_subagent_summary(self.db_path, job_id, child["id"], str(exc))
                 raise
             sender.close()
@@ -635,7 +745,11 @@ class JobWorkerManager:
             )
             rpc_thread.start()
             with self._subagents_lock:
-                self._subagents.setdefault(job_id, {})[child["id"]] = (process, receiver, rpc_thread)
+                self._subagents.setdefault(job_id, {})[child["id"]] = (
+                    process,
+                    receiver,
+                    rpc_thread,
+                )
                 if arguments.get("defer_user_messages", False):
                     self._deferred_subagents.setdefault(job_id, set()).add(child["id"])
                 if arguments.get("wait_for_result", True):
@@ -682,8 +796,14 @@ class JobWorkerManager:
                             )
                             child = get_job(self.db_path, child_id)
                         if child:
-                            summary = child.get("output") or child.get("error") or f"Child exited with code {process.exitcode}."
-                            append_subagent_summary(self.db_path, job_id, child_id, summary)
+                            summary = (
+                                child.get("output")
+                                or child.get("error")
+                                or f"Child exited with code {process.exitcode}."
+                            )
+                            append_subagent_summary(
+                                self.db_path, job_id, child_id, summary
+                            )
                             # Keep the persisted worker row for registry views.
                     with self._subagents_lock:
                         if not self._subagents.get(job_id):
@@ -696,6 +816,7 @@ class JobWorkerManager:
                 time.sleep(0.05)
 
         def cancel_subagents_if_requested() -> None:
+            """Cancel subagents if requested function."""
             if cancel_event.is_set():
                 self._cancel_subagents(job_id)
 
@@ -726,7 +847,13 @@ class JobWorkerManager:
                 llm_providers=providers,
                 mcp_tools=conversation_mcp.list_tools(),
                 mcp_tool_schemas=conversation_mcp.tool_schemas(),
-                tool_executor=(lambda name, args: _plan_mode_tool_executor(conversation_mcp, name, args)) if mode == "plan" else conversation_mcp.call_tool,
+                tool_executor=(
+                    lambda name, args: _plan_mode_tool_executor(
+                        conversation_mcp, name, args
+                    )
+                )
+                if mode == "plan"
+                else conversation_mcp.call_tool,
                 task_context=task_context,
                 session_context=job.get("session_context") or {},
                 task_context_provider=reload_task_context,
@@ -747,41 +874,94 @@ class JobWorkerManager:
                 task_context_budget_tokens=self.task_context_budget_tokens,
                 session_context_budget_tokens=self.session_context_budget_tokens,
                 tool_result_preview_chars=self.tool_result_preview_chars,
-                agent_prompt=self.agent_prompts.get(job.get("mode", "agent"), self.agent_prompts["agent"]),
+                agent_prompt=self.agent_prompts.get(
+                    job.get("mode", "agent"), self.agent_prompts["agent"]
+                ),
                 mode=mode,
-                plan_path=str(Path(job.get("workspace_root") or os.getcwd()) / "plan.md"),
-                mode_change_callback=lambda selected_mode: update_job_mode(self.db_path, job_id, selected_mode),
-                mode_provider=lambda: (get_job(self.db_path, job_id) or {}).get("mode", "agent"),
-                thinking_level_updater=(lambda level: update_job(
-                    self.db_path, job_id, status="running", thinking_level=level,
-                    update_thinking_level=True, error=None,
-                )) if job.get("parent_job_id") is None else None,
+                plan_path=str(
+                    Path(job.get("workspace_root") or os.getcwd()) / "plan.md"
+                ),
+                mode_change_callback=lambda selected_mode: update_job_mode(
+                    self.db_path, job_id, selected_mode
+                ),
+                mode_provider=lambda: (get_job(self.db_path, job_id) or {}).get(
+                    "mode", "agent"
+                ),
+                thinking_level_updater=(
+                    lambda level: update_job(
+                        self.db_path,
+                        job_id,
+                        status="running",
+                        thinking_level=level,
+                        update_thinking_level=True,
+                        error=None,
+                    )
+                )
+                if job.get("parent_job_id") is None
+                else None,
                 allow_subagents=False,
                 context_updater=persist_context,
                 cancellation_checker=cancel_event.is_set,
                 steering_message_consumer=consume_and_classify,
                 stale_goal_warning_state_provider=lambda: stale_goal_warning_cleared(
-                    self.db_path, job_id),
+                    self.db_path, job_id
+                ),
                 model_request_recorder=lambda request: record_model_request(
-                    self.db_path, job_id, request["model"],
-                    {key: value for key, value in request.items() if key != "request_type"},
-                    input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
+                    self.db_path,
+                    job_id,
+                    request["model"],
+                    {
+                        key: value
+                        for key, value in request.items()
+                        if key != "request_type"
+                    },
+                    input_tokens=max(
+                        1,
+                        len(
+                            __import__("json").dumps(
+                                request.get("messages", []), ensure_ascii=False
+                            )
+                        )
+                        // 4,
+                    ),
                     request_type=request.get("request_type"),
                 ),
-                model_usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(
-                    self.db_path, request_id, input_tokens=input_tokens, output_tokens=output_tokens
+                model_usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                    update_model_request_usage(
+                        self.db_path,
+                        request_id,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                    )
                 ),
                 history_updater=lambda current: update_job(
                     self.db_path, job_id, status="running", history=current, error=None
                 ),
                 progress_publisher=lambda event: self.publish_progress(job_id, event),
-                is_parent_agent=job.get("parent_job_id") is None and mode == "multiagent",
-                spawn_subagent_callback=spawn_subagent if job.get("parent_job_id") is None and mode == "multiagent" else None,
-                defer_user_messages_pending=lambda: self._has_deferred_subagents(job_id),
+                is_parent_agent=job.get("parent_job_id") is None
+                and mode == "multiagent",
+                spawn_subagent_callback=spawn_subagent
+                if job.get("parent_job_id") is None and mode == "multiagent"
+                else None,
+                defer_user_messages_pending=lambda: self._has_deferred_subagents(
+                    job_id
+                ),
                 wait_for_result_pending=lambda: self._has_waiting_subagents(job_id),
-                coordinator_working_path=coordinator_working_path if job.get("parent_job_id") is None else None,
-                execution_registry_callback=lambda args: manage_execution_registry_for_agent(
-                    self.db_path, job.get("parent_job_id") or job_id, args["action"], owner=job_id, **{k:v for k,v in args.items() if k not in {"action","conversation_id"}}
+                coordinator_working_path=coordinator_working_path
+                if job.get("parent_job_id") is None
+                else None,
+                execution_registry_callback=lambda args: (
+                    manage_execution_registry_for_agent(
+                        self.db_path,
+                        job.get("parent_job_id") or job_id,
+                        args["action"],
+                        owner=job_id,
+                        **{
+                            k: v
+                            for k, v in args.items()
+                            if k not in {"action", "conversation_id"}
+                        },
+                    )
                 ),
                 execution_registry_conversation_id=job.get("parent_job_id") or job_id,
             )
@@ -800,7 +980,9 @@ class JobWorkerManager:
                 if not cancel_event.is_set():
                     continue
             if job.get("parent_job_id") is None and self._has_waiting_subagents(job_id):
-                set_parent_coordination_status(self.db_path, job_id, "waiting_for_children")
+                set_parent_coordination_status(
+                    self.db_path, job_id, "waiting_for_children"
+                )
                 while self._has_waiting_subagents(job_id) and not cancel_event.is_set():
                     if not collect_finished_subagents(wait_for_one=True):
                         break
@@ -812,7 +994,9 @@ class JobWorkerManager:
                     history = refreshed["history"]
                 continue
             if job.get("parent_job_id") is None and self._has_subagents(job_id):
-                set_parent_coordination_status(self.db_path, job_id, "waiting_for_children")
+                set_parent_coordination_status(
+                    self.db_path, job_id, "waiting_for_children"
+                )
                 collect_finished_subagents(wait_for_one=True)
                 refreshed = get_job(self.db_path, job_id)
                 if refreshed:
@@ -821,7 +1005,8 @@ class JobWorkerManager:
 
             successful_id = (
                 result.get("selected_model")
-                if result.get("status") == "completed" and result.get("selected_model_fallback")
+                if result.get("status") == "completed"
+                and result.get("selected_model_fallback")
                 else None
             )
             if successful_id and successful_id != selected_model:
@@ -830,12 +1015,14 @@ class JobWorkerManager:
             status = result.get("status", "failed")
             if status == "mode_changed":
                 history = result.get("history", history)
-                update_job(self.db_path, job_id, status="running", history=history, error=None)
+                update_job(
+                    self.db_path, job_id, status="running", history=history, error=None
+                )
                 continue
             if job.get("parent_job_id") is None:
                 set_parent_coordination_status(self.db_path, job_id, "active")
             if cancel_event.is_set():
-                status = "cancelled"
+                status: str = "cancelled"
                 result["output"] = "Stopped by user."
             evaluation_job = get_job(self.db_path, job_id) or {}
             if (evaluation_job.get("active_task") or {}).get("id") != result_task_id:
@@ -844,44 +1031,79 @@ class JobWorkerManager:
             contract = evaluation_job.get("goal_contract") or {}
             evaluation_task_id = result_task_id
             if status == "completed" and contract and mode == "agent":
-                from .agent.goals import evaluate_goal, configured_evaluation_entry
+                from .agent.goals import configured_evaluation_entry, evaluate_goal
+
                 try:
-                    record_active_task_result(self.db_path, job_id, evaluation_task_id,
-                                               result.get("output"))
-                    evaluation_entry = configured_evaluation_entry(providers, result.get("selected_model"))
+                    record_active_task_result(
+                        self.db_path, job_id, evaluation_task_id, result.get("output")
+                    )
+                    evaluation_entry = configured_evaluation_entry(
+                        providers, result.get("selected_model")
+                    )
                     evaluation_api_key = evaluation_entry.get("api_key")
                     if not evaluation_api_key and evaluation_entry.get("api_key_env"):
                         evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
-                    evaluation = evaluate_goal(model=evaluation_entry["model"],
-                                               provider=evaluation_entry["provider"],
-                                               contract=contract,
-                                               task_context=evaluation_job.get("task_context"),
-                                               history=(result.get("history", history)[(evaluation_job.get("active_task") or {}).get("history_start_index", 0):]),
-                                               request_recorder=lambda request: record_model_request(
-                                                   self.db_path, job_id, request["model"], request,
-                                                   input_tokens=max(1, len(__import__("json").dumps(request.get("messages", []), ensure_ascii=False)) // 4),
-                                                   request_type="goal_evaluator"),
-                                               usage_recorder=lambda request_id, input_tokens, output_tokens: update_model_request_usage(
-                                                   self.db_path, request_id, input_tokens=input_tokens,
-                                                   output_tokens=output_tokens),
-                                               api_key=evaluation_api_key,
-                                               api_base=evaluation_entry.get("base_url"))
+                    evaluation = evaluate_goal(
+                        model=evaluation_entry["model"],
+                        provider=evaluation_entry["provider"],
+                        contract=contract,
+                        task_context=evaluation_job.get("task_context"),
+                        history=(
+                            result.get("history", history)[
+                                (evaluation_job.get("active_task") or {}).get(
+                                    "history_start_index", 0
+                                ) :
+                            ]
+                        ),
+                        request_recorder=lambda request: record_model_request(
+                            self.db_path,
+                            job_id,
+                            request["model"],
+                            request,
+                            input_tokens=max(
+                                1,
+                                len(
+                                    __import__("json").dumps(
+                                        request.get("messages", []), ensure_ascii=False
+                                    )
+                                )
+                                // 4,
+                            ),
+                            request_type="goal_evaluator",
+                        ),
+                        usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                            update_model_request_usage(
+                                self.db_path,
+                                request_id,
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                            )
+                        ),
+                        api_key=evaluation_api_key,
+                        api_base=evaluation_entry.get("base_url"),
+                    )
                 except Exception as exc:
                     latest_job = get_job(self.db_path, job_id) or {}
-                    if (latest_job.get("active_task") or {}).get("id") != evaluation_task_id:
+                    if (latest_job.get("active_task") or {}).get(
+                        "id"
+                    ) != evaluation_task_id:
                         history = latest_job.get("history", history)
                         continue
-                    status = "failed"
+                    status: str = "failed"
                     result["output"] = None
                     result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
                     contract["stop_reason"] = "goal_evaluation_failed"
-                    if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                    if not update_goal_contract_for_task(
+                        self.db_path, job_id, evaluation_task_id, contract
+                    ):
                         latest_job = get_job(self.db_path, job_id) or {}
                         history = latest_job.get("history", history)
                         continue
                 else:
                     latest_job = get_job(self.db_path, job_id) or {}
-                    if (latest_job.get("active_task") or {}).get("id") != evaluation_task_id:
+                    if (latest_job.get("active_task") or {}).get(
+                        "id"
+                    ) != evaluation_task_id:
                         history = latest_job.get("history", history)
                         continue
                     contract["criteria"] = evaluation["criteria"]
@@ -890,7 +1112,9 @@ class JobWorkerManager:
                     if evaluation["complete"]:
                         contract["status"] = "completed"
                         contract["stop_reason"] = None
-                        if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                        if not update_goal_contract_for_task(
+                            self.db_path, job_id, evaluation_task_id, contract
+                        ):
                             latest_job = get_job(self.db_path, job_id) or {}
                             history = latest_job.get("history", history)
                             continue
@@ -898,36 +1122,72 @@ class JobWorkerManager:
                         blockers = evaluation.get("blockers") or []
                         if blockers:
                             first_blocker = blockers[0]
-                            question = (first_blocker.get("question") if isinstance(first_blocker, dict)
-                                        else str(first_blocker))
+                            question = (
+                                first_blocker.get("question")
+                                if isinstance(first_blocker, dict)
+                                else str(first_blocker)
+                            )
                             question = question or "I need your input to continue."
-                            contract.update(status="blocked", stop_reason="decision_required", blockers=blockers)
-                            result["pending_question"] = {"question": question, "options": []}
+                            contract.update(
+                                status="blocked",
+                                stop_reason="decision_required",
+                                blockers=blockers,
+                            )
+                            result["pending_question"] = {
+                                "question": question,
+                                "options": [],
+                            }
                             result["output"] = question
-                            status = "awaiting_input"
-                            if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                            status: str = "awaiting_input"
+                            if not update_goal_contract_for_task(
+                                self.db_path, job_id, evaluation_task_id, contract
+                            ):
                                 latest_job = get_job(self.db_path, job_id) or {}
                                 history = latest_job.get("history", history)
                                 continue
                         else:
                             contract["status"] = "active"
-                            if not update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract):
+                            if not update_goal_contract_for_task(
+                                self.db_path, job_id, evaluation_task_id, contract
+                            ):
                                 latest_job = get_job(self.db_path, job_id) or {}
                                 history = latest_job.get("history", history)
                                 continue
                             history = result.get("history", history)
-                            pending = "; ".join(str(item) for item in contract["pending_work"] if item)
+                            pending = "; ".join(
+                                str(item) for item in contract["pending_work"] if item
+                            )
                             if not pending:
-                                pending = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
-                            history.append({"role": "system", "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion."})
-                            update_job(self.db_path, job_id, status="running", history=history, error=None)
+                                pending: str = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
+                            history.append(
+                                {
+                                    "role": "system",
+                                    "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion.",
+                                }
+                            )
+                            update_job(
+                                self.db_path,
+                                job_id,
+                                status="running",
+                                history=history,
+                                error=None,
+                            )
                             continue
             elif status == "awaiting_input" and contract:
-                contract.update(status="blocked", stop_reason="awaiting_input",
-                                blockers=[(result.get("pending_question") or {}).get("question", "User input required")])
-                update_goal_contract_for_task(self.db_path, job_id, evaluation_task_id, contract)
+                contract.update(
+                    status="blocked",
+                    stop_reason="awaiting_input",
+                    blockers=[
+                        (result.get("pending_question") or {}).get(
+                            "question", "User input required"
+                        )
+                    ],
+                )
+                update_goal_contract_for_task(
+                    self.db_path, job_id, evaluation_task_id, contract
+                )
             if status not in {"awaiting_input", "completed", "failed", "cancelled"}:
-                status = "failed"
+                status: str = "failed"
 
             should_continue, history = finalize_job_or_continue(
                 self.db_path,
@@ -955,19 +1215,27 @@ class JobWorkerManager:
             return
 
     def _has_subagents(self, parent_job_id: str) -> bool:
+        """Has subagents function."""
         with self._subagents_lock:
             return bool(self._subagents.get(parent_job_id))
 
     def _has_deferred_subagents(self, parent_job_id: str) -> bool:
+        """Has deferred subagents function."""
         with self._subagents_lock:
             return bool(self._deferred_subagents.get(parent_job_id))
 
     def _has_waiting_subagents(self, parent_job_id: str) -> bool:
+        """Has waiting subagents function."""
         with self._subagents_lock:
             return bool(self._waiting_subagents.get(parent_job_id))
 
     @staticmethod
-    def _serve_subagent_mcp(connection: Any, client: Any, db_path: str | None = None, conversation_id: str | None = None) -> None:
+    def _serve_subagent_mcp(
+        connection: Any,
+        client: Any,
+        db_path: str | None = None,
+        conversation_id: str | None = None,
+    ) -> None:
         """Serve child tool calls through its parent conversation's MCP session."""
         if not callable(getattr(connection, "recv", None)):
             return
@@ -981,8 +1249,12 @@ class JobWorkerManager:
                 try:
                     tool_name = message.get("name")
                     arguments = message.get("arguments", {})
-                    if normalize_handy_coder_tool_name(tool_name) == "invoke_tool" and isinstance(arguments, dict) and arguments.get("tool_name") == "manage_execution_registry":
-                        tool_name = "manage_execution_registry"
+                    if (
+                        normalize_handy_coder_tool_name(tool_name) == "invoke_tool"
+                        and isinstance(arguments, dict)
+                        and arguments.get("tool_name") == "manage_execution_registry"
+                    ):
+                        tool_name: str = "manage_execution_registry"
                         nested_args = arguments.get("arguments")
                         if isinstance(nested_args, dict):
                             arguments = nested_args
@@ -993,15 +1265,35 @@ class JobWorkerManager:
                                     arguments = parsed
                             except Exception:
                                 pass
-                    if tool_name == "manage_execution_registry" and db_path and conversation_id:
+                    if (
+                        tool_name == "manage_execution_registry"
+                        and db_path
+                        and conversation_id
+                    ):
                         from .database import manage_execution_registry_for_agent
+
                         child_id = message.get("agent_id")
-                        result = manage_execution_registry_for_agent(db_path, conversation_id, arguments["action"], owner=child_id, **{k:v for k,v in arguments.items() if k not in {"action", "conversation_id"}})
+                        result = manage_execution_registry_for_agent(
+                            db_path,
+                            conversation_id,
+                            arguments["action"],
+                            owner=child_id,
+                            **{
+                                k: v
+                                for k, v in arguments.items()
+                                if k not in {"action", "conversation_id"}
+                            },
+                        )
                     else:
-                        result = client.call_tool(message["name"], message.get("arguments", {}))
-                    response = {"id": message.get("id"), "result": result}
+                        result = client.call_tool(
+                            message["name"], message.get("arguments", {})
+                        )
+                    response: dict = {"id": message.get("id"), "result": result}
                 except Exception as exc:
-                    response = {"id": message.get("id"), "error": f"{type(exc).__name__}: {exc}"}
+                    response: dict = {
+                        "id": message.get("id"),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
                 connection.send(response)
         except (EOFError, OSError):
             return
@@ -1023,9 +1315,17 @@ class JobWorkerManager:
             rpc_thread.join(timeout=1)
             child = get_job(self.db_path, child_id)
             if child and child.get("status") in {"queued", "running"}:
-                update_job(self.db_path, child_id, status="cancelled", output="Stopped by parent.", error=None)
+                update_job(
+                    self.db_path,
+                    child_id,
+                    status="cancelled",
+                    output="Stopped by parent.",
+                    error=None,
+                )
             if child:
                 append_subagent_summary(
-                    self.db_path, parent_job_id, child_id,
+                    self.db_path,
+                    parent_job_id,
+                    child_id,
                     child.get("output") or child.get("error") or "Stopped by parent.",
                 )

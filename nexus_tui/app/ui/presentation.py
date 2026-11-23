@@ -1,10 +1,12 @@
 """Layout and rendering base class for Nexus TUI."""
 
 from __future__ import annotations
-import asyncio
+
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+
 from rich import box
 from rich.markup import escape
 from rich.panel import Panel
@@ -12,31 +14,39 @@ from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import Button, Label, ListView, RichLog
+from textual.widgets import Label, ListView, RichLog
+
 from agent_backend.app.agent.tool_messages import format_tool_usage_system_message
+
+from ...goal_progress import goal_progress_lines
 from ..shared import (
-    BACKGROUND_COLOR,
     CARD_BACKGROUND_COLOR,
     ERROR_COLOR,
     GOLD_COLOR,
+    MUTED_COLOR,
     STATUS_COLOR,
     SYSTEM_MESSAGE_BACKGROUND_COLOR,
-    MUTED_COLOR,
     TEXT_COLOR,
     USER_MESSAGE_BACKGROUND_COLOR,
-    ConversationEntry,
     JobState,
     filter_slash_commands,
     format_model_display_name,
     highlight,
 )
-from ...goal_progress import goal_progress_lines
 from .markdown import render_markdown_to_text
-from .widgets import ConfirmationPanel, InlineTextInputPanel, JobItem, ModelItem, PromptTextArea, QuestionPanel, SelectablePanel, SlashCommandItem
-
+from .widgets import (
+    ConfirmationPanel,
+    InlineTextInputPanel,
+    JobItem,
+    PromptTextArea,
+    QuestionPanel,
+    SelectablePanel,
+    SlashCommandItem,
+)
 
 class NexusPresentation(App):
     """Layout and rendering layer for Nexus TUI."""
+
     TITLE = "Nexus Agent Control"
     SUB_TITLE = ""
     ENABLE_COMMAND_PALETTE = True
@@ -50,7 +60,6 @@ class NexusPresentation(App):
 
     def action_change_theme(self) -> None:
         """Disabled: only configured colors are used."""
-        pass
 
     def _write_log_message(
         self,
@@ -136,7 +145,6 @@ class NexusPresentation(App):
                     )
                 yield Label("", id="status-hints")
 
-
     def _render_job_list(self) -> None:
         """Render sidebar list of known jobs."""
         list_view = self.query_one("#job-list", ListView)
@@ -158,8 +166,11 @@ class NexusPresentation(App):
             }.get(job.status, ("·", MUTED_COLOR, job.status.title()))
             summary = (
                 "Waiting for children"
-                if job.status == "running" and job.parent_status == "waiting_for_children"
-                else "Active session" if job.status in {"running", "awaiting_input"} else ""
+                if job.status == "running"
+                and job.parent_status == "waiting_for_children"
+                else "Active session"
+                if job.status in {"running", "awaiting_input"}
+                else ""
             )
             label = (
                 f"{marker}  {escape(job.id[:8])}\n"
@@ -170,7 +181,6 @@ class NexusPresentation(App):
         if self.active_job_id in self.job_order:
             list_view.index = self.job_order.index(self.active_job_id)
 
-
     def _display_role(self, role: str) -> str:
         """Map backend message roles to display names."""
         if role == "user":
@@ -178,7 +188,6 @@ class NexusPresentation(App):
         if role == "assistant":
             return "nexus"
         return role
-
 
     def _render_job(self, job: JobState) -> None:
         """Render selected job details in log panel."""
@@ -193,7 +202,8 @@ class NexusPresentation(App):
             f" {escape(job.status.replace('_', ' ').upper())}[/]"
             + (
                 f"    [{STATUS_COLOR}]WAITING FOR CHILDREN[/]"
-                if job.status == "running" and job.parent_status == "waiting_for_children"
+                if job.status == "running"
+                and job.parent_status == "waiting_for_children"
                 else ""
             )
         )
@@ -216,7 +226,7 @@ class NexusPresentation(App):
             model_label.styles.display = "none"
         previous_scroll_y = log.scroll_y
         is_new_displayed_job = job.id != self._displayed_job_id
-        scroll_messages = [
+        scroll_messages: list = [
             (role, str(item.get("content") or ""))
             for item in job.history
             if (role := str(item.get("role", "unknown"))) in {"user", "assistant"}
@@ -239,13 +249,11 @@ class NexusPresentation(App):
             for index, message in enumerate(scroll_messages)
         )
 
-        visible_messages = [
+        visible_messages: list = [
             (
                 role,
                 str(item.get("content") or ""),
-                str(item.get("reasoning_content") or "")
-                if role == "assistant"
-                else "",
+                str(item.get("reasoning_content") or "") if role == "assistant" else "",
                 json.dumps(item.get("tool_calls") or [], sort_keys=True)
                 if role == "assistant"
                 else "",
@@ -290,7 +298,10 @@ class NexusPresentation(App):
         tool_calls: dict[str, dict[str, Any]] = {}
         tool_events: dict[str, dict[str, Any]] = {}
         for entry in history:
-            if entry.get("role") == "system" and entry.get("system_type") == "tool_usage":
+            if (
+                entry.get("role") == "system"
+                and entry.get("system_type") == "tool_usage"
+            ):
                 for event in entry.get("events") or []:
                     if isinstance(event, dict) and event.get("tool_call_id"):
                         tool_events[str(event["tool_call_id"])] = event
@@ -302,6 +313,7 @@ class NexusPresentation(App):
         tool_group: list[Text] = []
 
         def flush_tool_group() -> None:
+            """Flush tool group function."""
             if not tool_group:
                 return
             grouped = Text()
@@ -311,7 +323,9 @@ class NexusPresentation(App):
                     grouped.append("\n")
                 grouped.append_text(line)
             self._write_log_message(
-                log, grouped, scroll_end=False,
+                log,
+                grouped,
+                scroll_end=False,
                 style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
             )
             tool_group.clear()
@@ -339,7 +353,7 @@ class NexusPresentation(App):
                             else raw_arguments
                         )
                     except (TypeError, ValueError):
-                        question_args = {}
+                        question_args: dict = {}
                     question_text = (
                         question_args.get("question")
                         if isinstance(question_args, dict)
@@ -362,7 +376,7 @@ class NexusPresentation(App):
             if role == "tool":
                 call_id = str(item.get("tool_call_id") or "")
                 raw_result = str(content)
-                failed = False
+                failed: bool = False
                 result_data: Any = {}
                 try:
                     result_data = json.loads(raw_result)
@@ -373,34 +387,57 @@ class NexusPresentation(App):
                         or bool(result_data.get("error"))
                         or str(result_data.get("status", "")).lower()
                         in {"error", "failed", "timeout", "timed_out"}
-                        or (result_data.get("exit_code") is not None and result_data.get("exit_code") != 0)
-                        or (result_data.get("returncode") is not None and result_data.get("returncode") != 0)
+                        or (
+                            result_data.get("exit_code") is not None
+                            and result_data.get("exit_code") != 0
+                        )
+                        or (
+                            result_data.get("returncode") is not None
+                            and result_data.get("returncode") != 0
+                        )
                         or result_data.get("success") is False
                         or result_data.get("ok") is False
                     )
                 except Exception:
-                    failed = raw_result.strip().lower().startswith(
-                        ("error:", "error ", "failed:", "exception:", "traceback")
-                    ) or "timed out" in raw_result.lower()
+                    failed = (
+                        raw_result.strip()
+                        .lower()
+                        .startswith(
+                            ("error:", "error ", "failed:", "exception:", "traceback")
+                        )
+                        or "timed out" in raw_result.lower()
+                    )
                 event = tool_events.get(call_id, {})
                 if event.get("status") in {"ERROR", "SUCCESS"}:
                     failed = event["status"] == "ERROR"
-                error_count = result_data.get("error_count") if failed and isinstance(result_data, dict) else None
+                error_count = (
+                    result_data.get("error_count")
+                    if failed and isinstance(result_data, dict)
+                    else None
+                )
                 marker = (
                     f"✗ ERROR ({error_count})"
                     if failed and error_count is not None
-                    else "✗ ERROR" if failed else "✓ SUCCESS"
+                    else "✗ ERROR"
+                    if failed
+                    else "✓ SUCCESS"
                 )
                 call = tool_calls.get(call_id, {})
                 function = call.get("function") or {}
                 function_name = str(event.get("name") or function.get("name") or "tool")
                 raw_arguments = function.get("arguments") or {}
                 try:
-                    arguments = event.get("arguments") if event else (
-                        json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+                    arguments = (
+                        event.get("arguments")
+                        if event
+                        else (
+                            json.loads(raw_arguments)
+                            if isinstance(raw_arguments, str)
+                            else raw_arguments
+                        )
                     )
                 except (TypeError, ValueError):
-                    arguments = {}
+                    arguments: dict = {}
                 message = Text()
                 usage = format_tool_usage_system_message(
                     function_name,
@@ -429,7 +466,9 @@ class NexusPresentation(App):
             if role == "system" and str(content).startswith("Agent used "):
                 continue
 
-            if role in {"user", "assistant"} and (content or item.get("reasoning_content")):
+            if role in {"user", "assistant"} and (
+                content or item.get("reasoning_content")
+            ):
                 flush_tool_group()
 
             reasoning = item.get("reasoning_content") if role == "assistant" else None
@@ -498,13 +537,15 @@ class NexusPresentation(App):
         if transient_output is not None:
             self._render_system_message(transient_output, scroll_to_bottom=False)
         if job.status in {"queued", "running"}:
-            generating_model = format_model_display_name(self._selected_model_name) or "model"
+            generating_model = (
+                format_model_display_name(self._selected_model_name) or "model"
+            )
             dots = "." * (self._generating_frame + 1)
             message = Text()
             message.append("NEXUS", style=f"{STATUS_COLOR} bold")
-            message.append(f" (", style=TEXT_COLOR)
+            message.append(" (", style=TEXT_COLOR)
             message.append(f"{generating_model}", style=highlight)
-            message.append(f")\n\n", style=TEXT_COLOR)
+            message.append(")\n\n", style=TEXT_COLOR)
             message.append(f"Generating{dots}", style=TEXT_COLOR)
             self._write_log_message(
                 log,
@@ -526,12 +567,9 @@ class NexusPresentation(App):
         if should_scroll_to_bottom:
             log.call_after_refresh(self._scroll_log_to_bottom, log)
         else:
-            log.call_after_refresh(
-                self._restore_log_scroll, log, previous_scroll_y
-            )
+            log.call_after_refresh(self._restore_log_scroll, log, previous_scroll_y)
         self._update_status_hints()
         self._update_context_indicator(job)
-
 
     def _show_inline_text_input(
         self, title: str, placeholder: str, value: str = ""
@@ -542,13 +580,13 @@ class NexusPresentation(App):
         panel.styles.display = "block"
         panel.query_one("#inline-input").focus()
 
-
     def _hide_inline_text_input(self, *, restore_focus: bool) -> None:
         """Hide inline text entry and optionally return focus to the prompt."""
-        self.query_one("#inline-text-input", InlineTextInputPanel).styles.display = "none"
+        self.query_one(
+            "#inline-text-input", InlineTextInputPanel
+        ).styles.display = "none"
         if restore_focus:
             self._focus_prompt()
-
 
     @staticmethod
     def _scroll_log_to_bottom(log: RichLog) -> None:
@@ -559,7 +597,6 @@ class NexusPresentation(App):
     def _restore_log_scroll(log: RichLog, scroll_y: int) -> None:
         """Preserve the reader's position after rebuilding an unchanged transcript."""
         log.scroll_to(y=scroll_y, animate=False, force=True)
-
 
     @staticmethod
     def _job_status_color(status: str) -> str:
@@ -572,7 +609,6 @@ class NexusPresentation(App):
             "failed": ERROR_COLOR,
             "cancelled": MUTED_COLOR,
         }.get(status, MUTED_COLOR)
-
 
     @staticmethod
     def _estimate_request_tokens(
@@ -589,12 +625,14 @@ class NexusPresentation(App):
             return 0
         try:
             from litellm import token_counter as _tc
+
             if _tc is not None and model:
                 return int(_tc(model=model, messages=history))
         except Exception:
             pass
         try:
             import json as _json
+
             return max(1, len(_json.dumps(history, ensure_ascii=False)) // 4)
         except Exception:
             return 0
@@ -627,10 +665,10 @@ class NexusPresentation(App):
                 tokens = self._estimate_request_tokens(
                     job.history, model=getattr(self, "_selected_model_name", None)
                 )
-                estimated_tokens = True
+                estimated_tokens: bool = True
             else:
-                tokens = 0
-                estimated_tokens = False
+                tokens: int = 0
+                estimated_tokens: bool = False
         limit: int | None = getattr(self, "_selected_model_context_window", None)
 
         if limit:
@@ -650,11 +688,15 @@ class NexusPresentation(App):
         indicator.styles.display = "block"
         self._update_session_token_label(session_indicator, job, color)
 
-    def _update_session_token_label(self, indicator, job: JobState | None, color: str) -> None:
+    def _update_session_token_label(
+        self, indicator, job: JobState | None, color: str
+    ) -> None:
+        """Update session token label function."""
         if indicator is None or job is None:
             return
 
         def _fmt_total(n: int) -> str:
+            """Fmt total function."""
             if n < 1000:
                 return f"{n:,}"
             return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k"
@@ -666,30 +708,30 @@ class NexusPresentation(App):
                 )
                 value = f"~{_fmt_total(total)}"
             else:
-                value = "0"
+                value: str = "0"
         else:
-            value = f"{'~' if job.usage_estimated else ''}{_fmt_total(job.total_tokens)}"
+            value = (
+                f"{'~' if job.usage_estimated else ''}{_fmt_total(job.total_tokens)}"
+            )
         indicator.update(f"[{color}]Total: {value} tokens[/]")
 
     def _update_slash_overlay(self, input_text: str) -> None:
         """Filter and display command suggestions for slash-prefixed input."""
         commands = self._slash_commands
         if input_text.strip().lower().startswith("/service "):
-            commands = [
+            commands: list = [
                 ("/service install", "Install, enable, and start the user service"),
                 ("/service uninstall", "Stop, disable, and remove the user service"),
                 ("/service start", "Start the user service"),
                 ("/service restart", "Restart the user service"),
             ]
         elif input_text.strip().lower().startswith("/mode "):
-            commands = [
+            commands: list = [
                 ("/mode agent", "Switch to agent mode"),
                 ("/mode multiagent", "Switch to multiagent mode"),
                 ("/mode plan", "Switch to plan mode"),
             ]
-        self._filtered_slash_commands = filter_slash_commands(
-            commands, input_text
-        )
+        self._filtered_slash_commands = filter_slash_commands(commands, input_text)
         if not self._filtered_slash_commands:
             self._hide_slash_overlay()
             return
@@ -698,7 +740,6 @@ class NexusPresentation(App):
         )
         self._render_slash_overlay()
         self.query_one("#slash-overlay", SelectablePanel).styles.display = "block"
-
 
     def _hide_slash_overlay(self) -> None:
         """Hide and clear slash command suggestions."""
@@ -709,11 +750,11 @@ class NexusPresentation(App):
             return
         self._slash_selected_index = 0
 
-
     def _is_slash_overlay_visible(self) -> bool:
         """Return whether command suggestions are currently visible."""
-        return self.query_one("#slash-overlay", SelectablePanel).styles.display != "none"
-
+        return (
+            self.query_one("#slash-overlay", SelectablePanel).styles.display != "none"
+        )
 
     def _render_slash_overlay(self) -> None:
         """Render the filtered slash command list."""
@@ -728,7 +769,6 @@ class NexusPresentation(App):
                 )
             )
         list_view.index = self._slash_selected_index
-
 
     def _update_status_hints(self) -> None:
         """Refresh persistent action/status hints text."""

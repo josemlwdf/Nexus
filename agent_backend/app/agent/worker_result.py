@@ -7,10 +7,11 @@ import re
 from typing import Any
 
 VALID_STATUSES = frozenset({"completed", "partially_completed", "failed", "blocked"})
-REQUIRED_KEYS = frozenset({"status", "objective", "result", "verification", "remaining_work", "blockers"})
+REQUIRED_KEYS = frozenset(
+    {"status", "objective", "result", "verification", "remaining_work", "blockers"}
+)
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
-
 
 def extract_json_candidate(text: str) -> str:
     """Extract a candidate JSON string from text, checking fenced blocks first."""
@@ -24,7 +25,6 @@ def extract_json_candidate(text: str) -> str:
     if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
         return text[first_brace : last_brace + 1].strip()
     return text
-
 
 def parse_worker_result(raw_output: str | None) -> dict[str, Any] | None:
     """Parse raw worker output into a standardized worker result dict if conforming.
@@ -48,7 +48,6 @@ def parse_worker_result(raw_output: str | None) -> dict[str, Any] | None:
         return None
 
     return normalize_worker_result(data)
-
 
 def is_structured_worker_result(data: Any) -> bool:
     """Check whether a dictionary adheres to the standardized worker result schema."""
@@ -75,11 +74,7 @@ def is_structured_worker_result(data: Any) -> bool:
     if not isinstance(data.get("remaining_work"), list):
         return False
 
-    if not isinstance(data.get("blockers"), list):
-        return False
-
-    return True
-
+    return isinstance(data.get("blockers"), list)
 
 def normalize_worker_result(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize fields of a validated worker result."""

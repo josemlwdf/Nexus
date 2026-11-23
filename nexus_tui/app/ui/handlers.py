@@ -24,14 +24,12 @@ from ..shared import (
 )
 from .widgets import (
     CopyMessageItem,
-    InlineTextInputPanel,
     ModelItem,
     PromptTextArea,
     QuestionItem,
     QuestionPanel,
     SelectablePanel,
 )
-
 
 class NexusHandlersMixin:
     """UI event handlers and interactive-panel helpers.
@@ -85,7 +83,9 @@ class NexusHandlersMixin:
                 if str(item.get("role")) == "assistant":
                     for call in item.get("tool_calls") or []:
                         if isinstance(call, dict) and call.get("id"):
-                            tool_names[str(call["id"])] = str((call.get("function") or {}).get("name") or "tool")
+                            tool_names[str(call["id"])] = str(
+                                (call.get("function") or {}).get("name") or "tool"
+                            )
             for item in job.history:
                 if item.get("is_question_answer"):
                     continue
@@ -93,19 +93,24 @@ class NexusHandlersMixin:
                 role = str(item.get("role", "unknown"))
                 if role == "tool":
                     call_id = str(item.get("tool_call_id") or "")
-                    failed = False
+                    failed: bool = False
                     try:
                         result = json.loads(str(raw_content or ""))
                         failed = isinstance(result, dict) and (
-                            bool(result.get("error")) or
-                            str(result.get("status", "")).lower() in {"error", "failed"}
+                            bool(result.get("error"))
+                            or str(result.get("status", "")).lower()
+                            in {"error", "failed"}
                         )
                     except Exception:
                         pass
                     status = "ERROR" if failed else "SUCCESS"
-                    messages.append(("tool", f"{tool_names.get(call_id, 'result')} {status}"))
+                    messages.append(
+                        ("tool", f"{tool_names.get(call_id, 'result')} {status}")
+                    )
                     continue
-                if not raw_content and not (role == "assistant" and item.get("reasoning_content")):
+                if not raw_content and not (
+                    role == "assistant" and item.get("reasoning_content")
+                ):
                     continue
                 text_content = str(raw_content)
                 if role == "system":
@@ -113,9 +118,13 @@ class NexusHandlersMixin:
                         text_content = Text.from_markup(text_content).plain
                     except Exception:
                         pass
-                reasoning = item.get("reasoning_content") if role == "assistant" else None
+                reasoning = (
+                    item.get("reasoning_content") if role == "assistant" else None
+                )
                 if not raw_content and isinstance(reasoning, str) and reasoning:
-                    text_content = f"NEXUS\n\n{reasoning}" + (f"\n\n{text_content}" if text_content else "")
+                    text_content = f"NEXUS\n\n{reasoning}" + (
+                        f"\n\n{text_content}" if text_content else ""
+                    )
                 messages.append((role, text_content))
         list_view = self.query_one("#copy-message-list", ListView)
         list_view.clear()
@@ -158,7 +167,7 @@ class NexusHandlersMixin:
             payload = await self._fetch_available_models()
             models = payload.get("models", [])
             if not isinstance(models, list):
-                raise RuntimeError("invalid /llm/models payload")
+                raise TypeError("invalid /llm/models payload")
             if not models:
                 log.write(
                     f"[{STATUS_COLOR}]No models are currently available."
@@ -170,8 +179,7 @@ class NexusHandlersMixin:
             await self._show_model_picker(models=models, selected_model=selected_model)
         except Exception as exc:
             log.write(
-                f"[{ERROR_COLOR}]Failed to load model choices:"
-                f"[/{ERROR_COLOR}] {exc}",
+                f"[{ERROR_COLOR}]Failed to load model choices:[/{ERROR_COLOR}] {exc}",
                 scroll_end=False,
             )
 
@@ -187,7 +195,7 @@ class NexusHandlersMixin:
             models = payload.get("models", [])
             if not isinstance(models, list):
                 return
-            availability = {
+            availability: dict = {
                 model["id"]: model.get("available") is True
                 for model in models
                 if isinstance(model, dict) and isinstance(model.get("id"), str)
@@ -211,7 +219,7 @@ class NexusHandlersMixin:
         self.query_one("#model-picker-heading", Label).update(header_text)
         model_list = self.query_one("#model-list", ListView)
         model_list.clear()
-        rendered = 0
+        rendered: int = 0
 
         for index, model in enumerate(models):
             if not isinstance(model, dict) or not isinstance(model.get("id"), str):
@@ -220,7 +228,10 @@ class NexusHandlersMixin:
             provider = str(model.get("provider", ""))
             model_name = str(model.get("model", ""))
             raw_label = str(model.get("label") or f"{provider} / {model_name}")
-            label = format_model_display_name(model_name or raw_label, provider=provider) or model_id
+            label = (
+                format_model_display_name(model_name or raw_label, provider=provider)
+                or model_id
+            )
             model_list.append(
                 ModelItem(
                     model_id,
@@ -272,14 +283,14 @@ class NexusHandlersMixin:
             )
         except Exception as exc:  # pragma: no cover - UI fallback path
             log.write(
-                f"[{ERROR_COLOR}]Failed to load model choices:"
-                f"[/{ERROR_COLOR}] {exc}",
+                f"[{ERROR_COLOR}]Failed to load model choices:[/{ERROR_COLOR}] {exc}",
                 scroll_end=False,
             )
 
     def _job_requires_model_selection(self, job: JobState) -> bool:
         """True when the backend reports a model-not-found error."""
         from ..app import MODEL_NOT_FOUND_ERROR_PREFIX
+
         return bool(job.error and job.error.startswith(MODEL_NOT_FOUND_ERROR_PREFIX))
 
     def _on_retry_last_prompt_decision(self, should_retry: bool) -> None:
@@ -310,7 +321,7 @@ class NexusHandlersMixin:
 
     def _focus_prompt_if_no_interactive_panel(self) -> None:
         """Focus the prompt unless an interactive inline panel is active."""
-        panel_ids = (
+        panel_ids: tuple = (
             "#slash-overlay",
             "#model-picker",
             "#copy-message-panel",
@@ -329,6 +340,7 @@ class NexusHandlersMixin:
     # ------------------------------------------------------------------
 
     def _render_question_panel(self, job: JobState) -> None:
+        """Render question panel function."""
         panel = self.query_one("#question-panel", QuestionPanel)
         choices = self.query_one("#question-list", ListView)
         if self._custom_answer_job_id == job.id:
@@ -350,7 +362,7 @@ class NexusHandlersMixin:
             self._rendered_question_signature = None
             return
         option_values = tuple(option for option in options if isinstance(option, str))
-        signature = (text, option_values, recommended)
+        signature: tuple = (text, option_values, recommended)
         if (
             panel.display
             and self._pending_question_job_id == job.id
@@ -360,8 +372,8 @@ class NexusHandlersMixin:
 
         choices.clear()
         self.query_one("#question-heading", Label).update(Text(text))
-        selected_index = 0
-        option_index = 0
+        selected_index: int = 0
+        option_index: int = 0
         for option in options:
             if not isinstance(option, str):
                 continue
@@ -379,6 +391,7 @@ class NexusHandlersMixin:
             choices.focus()
 
     async def _submit_question_choice(self, item: QuestionItem) -> None:
+        """Submit question choice function."""
         job_id = self._pending_question_job_id
         if not job_id or self._busy:
             return
@@ -393,6 +406,7 @@ class NexusHandlersMixin:
         await self._send_question_answer(job_id, item.value)
 
     async def _cancel_pending_question(self, job_id: str) -> None:
+        """Cancel pending question function."""
         self._busy = True
         try:
             updated = await self._cancel_question(job_id)
@@ -419,12 +433,14 @@ class NexusHandlersMixin:
             self._busy = False
 
     def _focus_question_choices(self) -> None:
+        """Focus question choices function."""
         panel = self._safe_query_one("#question-panel", QuestionPanel)
         choices = self._safe_query_one("#question-list", ListView)
         if panel is not None and panel.display and choices is not None:
             choices.focus()
 
     async def _send_question_answer(self, job_id: str, answer: str) -> None:
+        """Send question answer function."""
         self._busy = True
         self._pending_prompt_scroll = True
         log = self.query_one("#log-output", RichLog)
@@ -448,6 +464,7 @@ class NexusHandlersMixin:
             self._focus_prompt()
 
     def _restore_custom_answer_question(self, job_id: str) -> None:
+        """Restore custom answer question function."""
         self._custom_answer_job_id = None
         job = self.jobs.get(job_id)
         if job is not None and job.status == "awaiting_input":

@@ -1,4 +1,7 @@
+"""Module documentation."""
+
 from __future__ import annotations
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,7 +43,6 @@ class JobState:
     mode: str = "agent"
     goal: dict[str, Any] = field(default_factory=dict)
 
-
 @dataclass(slots=True)
 class ConversationEntry:
     """Local conversation-browser entry backed by known jobs."""
@@ -52,7 +54,6 @@ class ConversationEntry:
     tab: str
     total_tokens: int | None = None
     usage_estimated: bool | None = None
-
 
 def filter_slash_commands(
     commands: list[tuple[str, str]],
@@ -82,12 +83,10 @@ def filter_slash_commands(
         if needle in description.lower()
     ]
 
-
 def is_slash_command(text: str) -> bool:
     """Return whether text starts with a slash command name."""
     stripped = text.lstrip()
     return len(stripped) > 1 and stripped[0] == "/" and stripped[1].isalpha()
-
 
 def filter_conversation_entries(
     entries: list[ConversationEntry],
@@ -108,7 +107,6 @@ def filter_conversation_entries(
         or lowered in entry.prompt.lower()
     ]
 
-
 COMMON_PROVIDERS = (
     "openai",
     "anthropic",
@@ -125,7 +123,6 @@ COMMON_PROVIDERS = (
     "cohere",
 )
 
-
 def format_model_display_name(name: str | None, provider: str | None = None) -> str:
     """Format a model name for display on the TUI without provider prefix."""
     if not name:
@@ -134,7 +131,7 @@ def format_model_display_name(name: str | None, provider: str | None = None) -> 
     if not cleaned:
         return ""
 
-    inferred_provider = None
+    inferred_provider: None = None
     if " / " in cleaned:
         inferred_provider, cleaned = cleaned.split(" / ", 1)
         inferred_provider = inferred_provider.strip().lower()
@@ -142,14 +139,14 @@ def format_model_display_name(name: str | None, provider: str | None = None) -> 
 
     prov = (provider or inferred_provider or "").strip().lower().rstrip("/")
     if prov:
-        if cleaned.lower().startswith(f"{prov}/"):
-            cleaned = cleaned[len(prov) + 1:].strip()
-        elif cleaned.lower().startswith(f"{prov}:"):
-            cleaned = cleaned[len(prov) + 1:].strip()
+        if cleaned.lower().startswith(f"{prov}/") or cleaned.lower().startswith(
+            f"{prov}:"
+        ):
+            cleaned = cleaned[len(prov) + 1 :].strip()
     else:
         for common in COMMON_PROVIDERS:
             if cleaned.lower().startswith(f"{common}/"):
-                cleaned = cleaned[len(common) + 1:].strip()
+                cleaned = cleaned[len(common) + 1 :].strip()
                 break
 
     return cleaned
