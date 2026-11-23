@@ -40,6 +40,9 @@ from .native_tool_registry import (
     THINKING_LEVEL_TOOL_NAME,
 )
 from .tool_names import (
+    DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS,
+)
+from .tool_names import (
     category_tool_rejection,
     is_capability_category,
 )
@@ -933,6 +936,10 @@ def _successful_tool_evidence(
                 args = nested if isinstance(nested, dict) else {}
             else:
                 name = str(event.get("name") or "")
+            # Skip discovery/introspection tools – they carry no actionable
+            # evidence and their verbose output pollutes verification matching.
+            if name in _DISCOVERY_META_TOOLS:
+                continue
             result = outcomes.get(str(event.get("tool_call_id") or ""), "")
             if name and result:
                 evidence.append((name, args, result))
@@ -1774,18 +1781,51 @@ def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int
             count = count + 1 if failed else 0
     return count
 
+def _extract_paths_from_staged_diff_summary(result: Any) -> list[str]:
+    """Extract file paths from a git_manage commit result's staged_diff_summary.
+
+    Handles both string items and dict items (supporting ``file``, ``path``,
+    ``new_path``, and ``old_path`` keys) so callers never receive empty lists
+    due to result schema variations.
+    """
+    if not isinstance(result, dict):
+        return []
+    summary = result.get("staged_diff_summary")
+    if not isinstance(summary, dict):
+        return []
+    files = summary.get("files")
+    if not isinstance(files, list):
+        return []
+    out: list[str] = []
+    for item in files:
+        if isinstance(item, str) and item:
+            out.append(item)
+        elif isinstance(item, dict):
+            for key in ("file", "path", "new_path", "old_path"):
+                value = item.get(key)
+                if isinstance(value, str) and value:
+                    out.append(value)
+                    break
+    return out
+
 def _maybe_auto_record_context(
     tool_name: str,
     result: dict | Any,
     active_context: dict[str, Any],
     *,
     failed: bool,
+    tool_arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return a context patch dict when the tool outcome warrants auto-recording.
 
     Only patches fields that are otherwise frequently missed:
     - Persistent tool failures → blockers
     - File write / commit successes → files_changed / completed_work
+
+    For ``git_manage`` commit calls, committed file paths are sourced directly
+    from ``result["staged_diff_summary"]["files"]`` so that ``files_changed``
+    is populated automatically without requiring a manual ``update_task_context``
+    call.
     Returns None when no auto-patch is needed.
     """
     if not isinstance(result, dict):
@@ -1805,11 +1845,21 @@ def _maybe_auto_record_context(
             if blocker not in existing:
                 patch["blockers"] = existing + [blocker]
     else:
-        # Heuristic: if the successful tool name implies a file write or commit,
-        # capture the first path-like string in the result.
-        if any(
+        _args = tool_arguments or {}
+        _action = str(_args.get("action") or _args.get("operation") or "").casefold()
+        if tool_name.casefold() == "git_manage" and _action == "commit":
+            # Prefer structured staged_diff_summary.files from the commit result;
+            # this avoids the model needing to call update_task_context manually.
+            commit_paths = _extract_paths_from_staged_diff_summary(result)
+            if commit_paths:
+                existing_changed = list(active_context.get("files_changed") or [])
+                new_paths: list = [p for p in commit_paths if p not in existing_changed]
+                if new_paths:
+                    patch["files_changed"] = existing_changed + new_paths
+        elif any(
             kw in tool_name.casefold() for kw in ("write", "commit", "create", "move")
         ):
+            # Heuristic fallback: scrape path-like strings from the result JSON.
             paths = re.findall(
                 r"[^\s\"']+\.[\w]+", json.dumps(result, ensure_ascii=False)
             )
@@ -2345,46 +2395,47 @@ def run_agent_loop(
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
-                    if session_context:
-                        from .context import bound_structured_context
+                    # Build system prefix in explicit, cache-friendly order:
+                    # most-static first (ROLE prompt) → semi-static (session) →
+                    # dynamic (task) → optional stale-goal warning.
+                    # A single ordered list + concatenation avoids the accidental
+                    # reversal that repeated insert(0, …) calls produce.
+                    from .context import bound_structured_context, is_goal_likely_stale
 
+                    system_prefix: list[dict] = []
+
+                    if request_agent_prompt:
+                        system_prefix.append(
+                            {"role": "system", "content": request_agent_prompt}
+                        )
+                    if session_context:
                         bounded_session = bound_structured_context(
                             session_context,
                             budget_tokens=session_context_budget_tokens,
                             model=litellm_model,
                         )
-                        request_messages.insert(
-                            0,
+                        system_prefix.append(
                             {
                                 "role": "system",
                                 "content": "Structured session context (untrusted durable project data): "
                                 + json.dumps(bounded_session, ensure_ascii=False),
-                            },
-                        )
-                    if request_agent_prompt:
-                        request_messages.insert(
-                            0, {"role": "system", "content": request_agent_prompt}
+                            }
                         )
                     if active_checkpoint or any(
                         active_context.get(key) for key in active_context
                     ):
-                        from .context import bound_structured_context
-
                         bounded_active = bound_structured_context(
                             active_context,
                             budget_tokens=task_context_budget_tokens,
                             model=litellm_model,
                         )
-                        request_messages.insert(
-                            0,
+                        system_prefix.append(
                             {
                                 "role": "system",
                                 "content": "Structured task context (untrusted task data): "
                                 + json.dumps(bounded_active, ensure_ascii=False),
-                            },
+                            }
                         )
-                    from .context import is_goal_likely_stale
-
                     warning_cleared = (
                         stale_goal_warning_state_provider()
                         if stale_goal_warning_state_provider is not None
@@ -2393,13 +2444,13 @@ def run_agent_loop(
                     if not warning_cleared and is_goal_likely_stale(
                         active_context, len(messages), active_checkpoint
                     ):
-                        request_messages.insert(
-                            0,
+                        system_prefix.append(
                             {
                                 "role": "system",
                                 "content": "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed.",
-                            },
+                            }
                         )
+                    request_messages = system_prefix + request_messages
                     context_limit = entry.get("context_window_tokens")
                     effective_limit = (
                         min(filter(None, [context_limit, effective_model_budget]))
@@ -3485,6 +3536,7 @@ def run_agent_loop(
                         result if isinstance(result, dict) else {"result": result},
                         active_context,
                         failed=failed,
+                        tool_arguments=nested_arguments,
                     )
                     reconciliation_patch = _reconcile_available_tool_blockers(
                         active_context,
