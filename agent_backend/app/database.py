@@ -217,6 +217,25 @@ def _event_histories_equivalent(left: Any, right: Any) -> bool:
         return left.get("tool_calls") == right.get("tool_calls")
     return False
 
+def _tool_usage_new_events_only(
+    message: dict[str, Any], already_seen_ids: set[str]
+) -> dict[str, Any]:
+    """Return a copy of a tool_usage message with only events not yet persisted.
+
+    The in-memory tool_usage entry is cumulative (every new tool call appends
+    to the same list), so persisting it verbatim on each history sync produces
+    O(N^2) event-stream growth.  This helper strips out any event whose
+    ``tool_call_id`` already appears in the execution-events table so that each
+    sync only records the *new* batch.
+    """
+    new_events = [
+        ev
+        for ev in message.get("events", [])
+        if str(ev.get("tool_call_id") or "") not in already_seen_ids
+    ]
+    return {**message, "events": new_events}
+
+
 def _sync_history_events_conn(
     conn: sqlite3.Connection, job_id: str, history: list[Any], source: str = "runtime"
 ) -> list[int]:
@@ -243,14 +262,54 @@ def _sync_history_events_conn(
     # append-only stream and only add a suffix that is genuinely new.
     if common < len(existing):
         common = len(history) if existing == history else len(existing)
+
+    # Collect the tool_call_ids already persisted in tool_usage system events
+    # so we can emit only the incremental batch for each sync pass.
+    persisted_tool_call_ids: set[str] = set()
+    for row in existing_rows:
+        parsed = _json_object_or_none(row["payload"])
+        if not isinstance(parsed, dict):
+            continue
+        msg = parsed.get("message") or {}
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") == "system"
+            and msg.get("system_type") == "tool_usage"
+        ):
+            for ev in msg.get("events", []):
+                cid = str(ev.get("tool_call_id") or "")
+                if cid:
+                    persisted_tool_call_ids.add(cid)
+
     ids: list[int] = []
     for index, message in enumerate(history[common:], common):
+        # For tool_usage system messages emit only the new events (the
+        # in-memory list is cumulative; persisting it in full every sync
+        # would produce O(N^2) growth in the event stream).
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "system"
+            and message.get("system_type") == "tool_usage"
+        ):
+            incremental = _tool_usage_new_events_only(message, persisted_tool_call_ids)
+            if not incremental["events"]:
+                # Every event in this group was already persisted; skip.
+                continue
+            # Register the new IDs immediately so a second tool_usage entry
+            # in the same sync pass (same history slice) is also deduplicated.
+            for ev in incremental["events"]:
+                cid = str(ev.get("tool_call_id") or "")
+                if cid:
+                    persisted_tool_call_ids.add(cid)
+            payload_message = incremental
+        else:
+            payload_message = message
         ids.append(
             _append_execution_event_conn(
                 conn,
                 job_id,
                 _event_type_for_message(message),
-                {"message": message},
+                {"message": payload_message},
                 source,
                 event_key=f"history:{index}:{json.dumps(message, sort_keys=True, ensure_ascii=False)}",
             )
@@ -1862,6 +1921,39 @@ def delete_all_jobs(db_path: str) -> int:
         cursor = conn.execute("DELETE FROM jobs")
     return cursor.rowcount
 
+def _coerce_json_safe(obj: Any) -> Any:
+    """Recursively coerce a value to be JSON-serialisable.
+
+    LiteLLM responses can contain non-serialisable objects (e.g. Pydantic
+    models, custom message types) inside ``messages``.  A straight
+    ``json.dumps`` on such values raises ``TypeError``, which the loop catches
+    and silently drops the entire row — leaving a gap in the model-input
+    export.  This helper converts to plain Python data first so the INSERT
+    never fails due to serialisation errors.
+    """
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, dict):
+        return {k: _coerce_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_coerce_json_safe(v) for v in obj]
+    # Pydantic v2 / v1 models
+    if hasattr(obj, "model_dump"):
+        try:
+            return _coerce_json_safe(obj.model_dump(mode="json"))
+        except Exception:
+            pass
+    if hasattr(obj, "dict") and callable(obj.dict):
+        try:
+            return _coerce_json_safe(obj.dict())
+        except Exception:
+            pass
+    try:
+        return str(obj)
+    except Exception:
+        return None
+
+
 def record_model_request(
     db_path: str,
     job_id: str,
@@ -1871,6 +1963,13 @@ def record_model_request(
     request_type: str | None = None,
 ) -> int | None:
     """Persist the exact non-credential request payload sent to the model."""
+    # Coerce the payload to plain JSON-safe data before serialising so that
+    # non-serialisable SDK objects never cause a silent loss of the row in
+    # the caller's exception handler.
+    try:
+        request_json = json.dumps(_coerce_json_safe(request))
+    except Exception:
+        request_json = "{}"
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute(
             """
@@ -1880,7 +1979,7 @@ def record_model_request(
             (
                 job_id,
                 model,
-                json.dumps(request),
+                request_json,
                 request_type,
                 input_tokens,
                 input_tokens,
@@ -2104,10 +2203,20 @@ def update_task_context(
     """Update task context function."""
     with _DB_LOCK, db_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT active_task FROM jobs WHERE id=?", (job_id,)
+            "SELECT active_task, task_context, context_checkpoint FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
         active = json.loads(row["active_task"] or "{}") if row else {}
         if expected_task_id is not None and active.get("id") != expected_task_id:
+            return
+        # Skip the DB write and event when nothing has actually changed.
+        # This eliminates the redundant no-op context_update events that
+        # were emitted on every loop turn even when context was unchanged.
+        previous_checkpoint = int(row["context_checkpoint"]) if row else -1
+        try:
+            previous_context_stored = json.loads(row["task_context"] or "{}") if row else {}
+        except (TypeError, ValueError):
+            previous_context_stored = {}
+        if checkpoint == previous_checkpoint and context == previous_context_stored:
             return
         episode_context = dict(context)
         episode_context["project_facts"] = []
