@@ -6,6 +6,7 @@ import json
 import logging
 from typing import Any
 
+from .tool_names import DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS
 from .tool_names import normalize_handy_coder_tool_name
 
 _GENERIC_CRITERIA_PHRASES = frozenset(
@@ -18,6 +19,8 @@ _GENERIC_CRITERIA_PHRASES = frozenset(
 )
 
 _INTERNAL_META_TOOLS = frozenset({"update_task_context"})
+
+# _DISCOVERY_META_TOOLS imported from tool_names (canonical, shared with loop.py)
 
 _MAX_TOOL_OUTPUT_CHARS = 1_000
 _LEGACY_PENDING_PLACEHOLDER = "complete the request and verify each success criterion"
@@ -221,6 +224,12 @@ def _extract_relevant_tool_results(
 
             # Skip internal meta-tools whose state is captured in task_context
             if tool_name in _INTERNAL_META_TOOLS:
+                continue
+
+            # Skip discovery/introspection calls: they carry no actionable
+            # evidence and their verbose output causes evaluator payload
+            # truncation (get_tool_details alone can be thousands of chars).
+            if tool_name in _DISCOVERY_META_TOOLS:
                 continue
 
             tool_call_id = tc.get("id")
@@ -1206,15 +1215,171 @@ def _extract_verification_evidence(
         {"claim": item, "source": "task_context.verification"} for item in verification
     ]
 
+# ---------------------------------------------------------------------------
+# Claim-to-tool-family mapping used by _attach_verification_provenance.
+# Each entry maps a set of claim keywords to the (tool_suffix, action) pairs
+# that are valid evidence sources for that claim type.  A record must match
+# at least one entry whose keywords appear in the claim text.
+# ---------------------------------------------------------------------------
+_CLAIM_TOOL_FAMILIES: list[tuple[frozenset[str], frozenset[tuple[str, str | None]]]] = [
+    # git status claims – require an actual status call, not inferred from commit
+    (
+        frozenset(
+            {
+                "git status",
+                "working tree",
+                "worktree",
+                "nothing to commit",
+                "clean tree",
+            }
+        ),
+        frozenset({("git_manage", "status"), ("git_status", None)}),
+    ),
+    # git commit claims
+    (
+        frozenset(
+            {
+                "commit",
+                "committed",
+                "commit hash",
+                "commit sha",
+                "new commit",
+                "create commit",
+            }
+        ),
+        frozenset(
+            {
+                ("git_manage", "commit"),
+                ("git_manage", "create_commit"),
+                ("git_commit", None),
+                ("git_manage", "log"),
+            }
+        ),
+    ),
+    # git push claims
+    (
+        frozenset({"push", "pushed", "remote", "origin"}),
+        frozenset({("git_manage", "push")}),
+    ),
+    # file write/edit claims
+    (
+        frozenset({"file", "created", "written", "edited", "saved", "updated"}),
+        frozenset(
+            {
+                ("create_file", None),
+                ("apply_edits", None),
+                ("write_file", None),
+                ("edit_file", None),
+            }
+        ),
+    ),
+    # test claims
+    (
+        frozenset({"test", "tests", "pytest", "passed", "passing"}),
+        frozenset(
+            {("run_tests", None), ("pytest", None), ("code_get_diagnostics", None)}
+        ),
+    ),
+]
+
+# Claim wording triggers that require an *actual* git status call result;
+# commit metadata alone may not supply provenance for these phrases.
+_STATUS_WORDING_TRIGGERS = frozenset(
+    {
+        "git status showed",
+        "status showed",
+        "git status confirmed",
+        "status confirmed",
+        "status check showed",
+        "status check confirmed",
+    }
+)
+
+def _claim_candidate_records(
+    claim_text: str, execution: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Return the subset of execution records that are valid evidence for a claim.
+
+    Uses *_CLAIM_TOOL_FAMILIES* to scope candidates: if the claim text contains
+    any keyword from a family's trigger set, only records whose (tool, action)
+    belong to that family are considered.  When no family matches, all records
+    are returned (preserving the previous broad-match behaviour for unknown
+    claim types).  Records from multiple matching families are unioned.
+
+    Additionally enforces the commit->status wording guard: a claim that
+    explicitly says ``git status showed`` or ``status showed`` may not be
+    supported by a commit record alone.
+    """
+    text = claim_text.casefold()
+    matched_families: list[frozenset[tuple[str, str | None]]] = []
+    for keywords, tool_family in _CLAIM_TOOL_FAMILIES:
+        if any(kw in text for kw in keywords):
+            matched_families.append(tool_family)
+
+    if not matched_families:
+        # Unknown claim type – fall back to all records (safe default)
+        return list(execution)
+
+    # Union of all matching families
+    allowed: frozenset[tuple[str, str | None]] = frozenset().union(*matched_families)
+
+    def _record_matches(record: dict[str, Any]) -> bool:
+        """Record matches function."""
+        tool = str(record.get("tool") or "").casefold()
+        action = str(record.get("action") or "").casefold() or None
+        for allowed_tool_suffix, allowed_action in allowed:
+            tool_ok = tool == allowed_tool_suffix or tool.endswith(
+                f"_{allowed_tool_suffix}"
+            )
+            action_ok = allowed_action is None or action == allowed_action
+            if tool_ok and action_ok:
+                return True
+        return False
+
+    candidates: list = [r for r in execution if _record_matches(r)]
+
+    # Commit->status wording guard: a claim phrased as "git status showed"
+    # must be backed by an actual status call, not inferred from commit
+    # metadata (e.g. uncommitted_changes == []).  Drop commit-only records
+    # for such claims so they cannot supply false provenance.
+    if any(trigger in text for trigger in _STATUS_WORDING_TRIGGERS):
+        status_records: list = [
+            r
+            for r in candidates
+            if str(r.get("action") or "").casefold() == "status"
+            or str(r.get("tool") or "").casefold().endswith("git_status")
+        ]
+        # Only narrow to status records when at least one exists; otherwise
+        # preserve whatever candidates we have so the claim is not silently
+        # left without any provenance at all.
+        if status_records:
+            candidates = status_records
+
+    return candidates
+
 def _attach_verification_provenance(
     claims: list[dict[str, Any]], execution: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Attach references to successful records that have concrete claim overlap."""
+    """Attach references to successful records that have concrete claim overlap.
+
+    Provenance is now *claim-scoped*: each claim only receives tool_call_ids
+    from records whose tool/action family matches the claim semantics.  This
+    prevents all-to-all bleed where every session call ID ends up attached to
+    every verification item.
+
+    The commit->status wording guard (enforced inside
+    ``_claim_candidate_records``) additionally ensures that a claim phrased
+    as ``git status showed clean`` cannot be supported by a commit call whose
+    metadata happens to contain an empty uncommitted_changes list.
+    """
     attached: list = []
     for claim in claims:
         text = json.dumps(claim.get("claim"), ensure_ascii=False).casefold()
-        candidates: list = []
-        for record in execution:
+        # Narrow candidate pool to records whose tool/action family matches
+        # this claim type (prevents all-to-all provenance bleed).
+        scoped = _claim_candidate_records(text, execution)
+        matched: list = []
+        for record in scoped:
             result_text = record.get("result", record.get("output"))
             haystack = json.dumps(
                 {
@@ -1229,10 +1394,10 @@ def _attach_verification_provenance(
                 word for word in text.replace("_", " ").split() if len(word) >= 4
             ]
             if any(word in haystack for word in words):
-                candidates.append(_execution_reference(record))
+                matched.append(_execution_reference(record))
         item = dict(claim)
-        if candidates:
-            item["supporting_tool_provenance"] = candidates
+        if matched:
+            item["supporting_tool_provenance"] = matched
         attached.append(item)
     return attached
 
