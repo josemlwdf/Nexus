@@ -4716,16 +4716,16 @@ def test_strip_internal_meta_tool_turns_keeps_mixed_calls() -> None:
     assert "read-1" in tool_ids, "read_files tool result missing after strip"
     assert "ctx-mix" not in tool_ids, "update_task_context result leaked"
 
-def test_same_turn_finalization_when_only_update_task_context_and_content(
+def test_final_report_emitted_after_update_task_context_roundtrip(
     monkeypatch,
 ) -> None:
-    """The loop must return completed without an extra round-trip when
-    the assistant response has non-empty content AND the only tool call(s)
-    are update_task_context.
+    """The loop must NOT short-circuit when the only tool call is
+    update_task_context.  It must continue for a second model turn so the
+    model can produce its real completion report.
 
-    Before the fix, the loop always did `continue` after tool_calls, so the
-    prompt rule "call update_task_context in the same turn as your final
-    answer" was unsatisfiable at runtime.
+    Turn 1: assistant emits placeholder text + update_task_context call.
+    Turn 2: assistant emits the actual completion report (no tool calls).
+    The result output must be the turn-2 report, not the turn-1 placeholder.
     """
     calls: int = 0
 
@@ -4734,13 +4734,13 @@ def test_same_turn_finalization_when_only_update_task_context_and_content(
         nonlocal calls
         calls += 1
         if calls == 1:
-            # Single turn combining update_task_context + final content
+            # Turn 1: placeholder + update_task_context
             return {
                 "choices": [
                     {
                         "message": {
                             "role": "assistant",
-                            "content": "The task is complete.",
+                            "content": "All done. Let me record the completion state.",
                             "tool_calls": [
                                 {
                                     "id": "ctx-final",
@@ -4751,6 +4751,21 @@ def test_same_turn_finalization_when_only_update_task_context_and_content(
                                     },
                                 }
                             ],
+                        }
+                    }
+                ]
+            }
+        if calls == 2:
+            # Turn 2: real completion report after tool result arrives
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "Task complete. Committed abc1234. "
+                                "Changed: src/foo.py. Tests passed. No risks."
+                            ),
                         }
                     }
                 ]
@@ -4766,16 +4781,21 @@ def test_same_turn_finalization_when_only_update_task_context_and_content(
     assert result["status"] == "completed", (
         f"Expected completed, got: {result['status']}"
     )
-    assert result["output"] == "The task is complete.", (
-        f"Unexpected output: {result['output']}"
+    assert calls == 2, f"Expected exactly 2 model requests, got: {calls}"
+    expected_output: str = (
+        "Task complete. Committed abc1234. Changed: src/foo.py. Tests passed. No risks."
     )
-    assert calls == 1, f"Expected exactly 1 model request, got: {calls}"
-    # Final history should end with the completed assistant message
+    assert result["output"] == expected_output, (
+        f"Output must be the turn-2 completion report, got: {result['output']!r}"
+    )
+    # Placeholder text from turn 1 must NOT be the final output
+    assert result["output"] != "All done. Let me record the completion state.", (
+        "Fast-path regression: loop returned turn-1 placeholder as final output"
+    )
+    # Final history message must be the turn-2 assistant report
     final_msg = result["history"][-1]
-    assert final_msg["role"] == "assistant", (
-        f"Last history message should be assistant, got: {final_msg}"
-    )
-    assert final_msg["content"] == "The task is complete."
+    assert final_msg["role"] == "assistant"
+    assert final_msg["content"] == expected_output
 
 def test_no_early_return_when_mixed_tool_calls_present(monkeypatch) -> None:
     """The fast-path must NOT fire when one or more non-internal tools are

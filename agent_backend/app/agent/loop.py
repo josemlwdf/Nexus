@@ -1863,9 +1863,12 @@ def _maybe_auto_record_context(
 ) -> dict[str, Any] | None:
     """Return a context patch dict when the tool outcome warrants auto-recording.
 
-    Only patches fields that are otherwise frequently missed:
-    - Persistent tool failures → blockers
-    - File write / commit successes → files_changed / completed_work
+    Patches fields that are otherwise frequently missed:
+    - Persistent tool failures -> blockers
+    - File write / commit successes -> files_changed
+    - successful ``git_manage status`` -> git_state snapshot (replace semantics)
+    - successful mutating ``git_manage`` actions -> invalidate git_state
+    - on status or mutation, strip ephemeral Git facts from project_facts
 
     For ``git_manage`` commit calls, committed file paths are sourced directly
     from ``result["staged_diff_summary"]["files"]`` so that ``files_changed``
@@ -1873,6 +1876,12 @@ def _maybe_auto_record_context(
     call.
     Returns None when no auto-patch is needed.
     """
+    from .tools.task_context import (
+        GIT_MUTATING_ACTIONS,
+        _strip_ephemeral_git_facts,
+        parse_git_state_from_status,
+    )
+
     if not isinstance(result, dict):
         result: dict = {"result": result}
     patch: dict[str, Any] = {}
@@ -1892,15 +1901,38 @@ def _maybe_auto_record_context(
     else:
         _args = tool_arguments or {}
         _action = str(_args.get("action") or _args.get("operation") or "").casefold()
-        if tool_name.casefold() == "git_manage" and _action == "commit":
-            # Prefer structured staged_diff_summary.files from the commit result;
-            # this avoids the model needing to call update_task_context manually.
-            commit_paths = _extract_paths_from_staged_diff_summary(result)
-            if commit_paths:
-                existing_changed = list(active_context.get("files_changed") or [])
-                new_paths: list = [p for p in commit_paths if p not in existing_changed]
-                if new_paths:
-                    patch["files_changed"] = existing_changed + new_paths
+        _is_git = tool_name.casefold() == "git_manage"
+
+        if _is_git and _action == "status":
+            # --- Step 2: replace git_state snapshot ---
+            snapshot = parse_git_state_from_status(result)
+            patch["git_state"] = snapshot
+            # --- Step 4: strip stale ephemeral Git facts from project_facts ---
+            existing_facts = list(active_context.get("project_facts") or [])
+            cleaned_facts = _strip_ephemeral_git_facts(existing_facts)
+            if len(cleaned_facts) != len(existing_facts):
+                patch["project_facts"] = cleaned_facts
+
+        elif _is_git and _action in GIT_MUTATING_ACTIONS:
+            # --- Step 3: invalidate git_state on mutating actions ---
+            if active_context.get("git_state") is not None:
+                patch["git_state"] = None
+            # Strip ephemeral Git facts after mutation too
+            existing_facts = list(active_context.get("project_facts") or [])
+            cleaned_facts = _strip_ephemeral_git_facts(existing_facts)
+            if len(cleaned_facts) != len(existing_facts):
+                patch["project_facts"] = cleaned_facts
+            # For commits, also populate files_changed from staged_diff_summary
+            if _action in {"commit", "create_commit"}:
+                commit_paths = _extract_paths_from_staged_diff_summary(result)
+                if commit_paths:
+                    existing_changed = list(active_context.get("files_changed") or [])
+                    new_paths: list = [
+                        p for p in commit_paths if p not in existing_changed
+                    ]
+                    if new_paths:
+                        patch["files_changed"] = existing_changed + new_paths
+
         elif any(
             kw in tool_name.casefold() for kw in ("write", "commit", "create", "move")
         ):
@@ -3618,48 +3650,9 @@ def run_agent_loop(
                 deferred_pending = bool(
                     defer_user_messages_pending and defer_user_messages_pending()
                 )
-                # Terminal fast-path: if the assistant produced non-empty text
-                # AND every tool call in this turn was update_task_context
-                # (all already executed above), return completed now.
-                # Forcing another model round-trip would make the prompt
-                # rule "call update_task_context in the same turn as your
-                # final answer" unsatisfiable at runtime.
-                if not deferred_pending and not (
-                    wait_for_result_pending and wait_for_result_pending()
-                ):
-                    _final_content = (
-                        message.get("content") if not suppress_assistant_text else None
-                    )
-                    _all_meta = tool_calls and all(
-                        resolve_provider_tool_name(c.get("function", {}).get("name"))
-                        == TASK_CONTEXT_TOOL_NAME
-                        for c in tool_calls
-                    )
-                    if _all_meta and _final_content:
-                        final_message: dict = {
-                            "role": "assistant",
-                            "content": _final_content,
-                            **assistant_metadata,
-                        }
-                        _reasoning = message.get("reasoning_content")
-                        if "reasoning_content" in message and _reasoning is not None:
-                            final_message["reasoning_content"] = _reasoning
-                        messages.append(final_message)
-                        record_progress(
-                            {"type": "reasoning", "content": _reasoning}
-                            if isinstance(_reasoning, str) and _reasoning
-                            else None
-                        )
-                        return {
-                            "status": "completed",
-                            "history": messages,
-                            "output": _final_content,
-                            "error": None,
-                            "selected_model": selected_entry.get("id")
-                            if selected_entry
-                            else None,
-                            "selected_model_fallback": bool(selected_index),
-                        }
+                # After executing all tool calls (including update_task_context),
+                # always continue the loop so the model can emit its final
+                # completion report in a dedicated turn.
                 continue
             content = message.get("content") if message else ""
             if wait_for_result_pending and wait_for_result_pending():

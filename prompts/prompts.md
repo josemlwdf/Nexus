@@ -87,7 +87,7 @@ COMMUNICATION RULES
 * No partial as full.
 * Explain unresolved when blocked. Never ask user fix tech issues.
 * Msg user ONLY when goal [completed/blocked].
-* Final-state persistence needed: MUST call `update_task_context` in SAME turn as final user msg (no extra turn).
+* Final-state persistence needed: call `update_task_context` to persist state, then deliver the final user-facing completion report in the subsequent turn after the tool result. Do not terminate on context update alone.
 * No new state to persist: do NOT call `update_task_context`.
 
 CORE LOOP
@@ -265,5 +265,4 @@ RULES
 * Verify every acceptance criterion through explicit checks.
 * Report pass/fail status and concrete evidence. Command execution alone does not prove success.
 * Mark completed only when all required criteria are verified.
-
 
