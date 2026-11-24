@@ -4607,3 +4607,227 @@ def test_request_omits_update_task_context_called_directly(monkeypatch) -> None:
         m.get("role") == "tool" and m.get("tool_call_id") == "ctx-direct"
         for m in second_messages
     ), "update_task_context tool result leaked into second request"
+
+def test_strip_internal_meta_tool_turns_drops_content_when_only_update_task_context() -> (
+    None
+):
+    """Assistant turn with only update_task_context + text content must be dropped entirely.
+
+    Regression for the mutation bug where _strip_internal_meta_tool_turns
+    kept plain-text narration from a turn whose only tool call was
+    update_task_context.  That created malformed history: an assistant
+    message with text but no tool_calls, while the matching tool result
+    was stripped -- violating the assistant→tool pairing contract.
+    """
+    messages: list[dict] = [
+        {"role": "user", "content": "update context please"},
+        {
+            "role": "assistant",
+            "content": "Updating task context now.",
+            "tool_calls": [
+                {
+                    "id": "ctx-1",
+                    "type": "function",
+                    "function": {
+                        "name": "update_task_context",
+                        "arguments": json.dumps(
+                            {"content": {"goal": "finish feature"}}
+                        ),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "ctx-1", "content": '{"status": "updated"}'},
+        {"role": "user", "content": "ok"},
+    ]
+
+    stripped = loop._strip_internal_meta_tool_turns(messages)
+
+    roles: list = [m["role"] for m in stripped]
+    assert roles == ["user", "user"], (
+        f"Expected only user messages after stripping, got: {roles}"
+    )
+
+    # No assistant message should survive -- neither as a tool turn nor
+    # as a plain-text narration turn.
+    for msg in stripped:
+        assert msg.get("role") != "assistant", (
+            f"Assistant turn leaked into stripped history: {msg}"
+        )
+        assert msg.get("role") != "tool", (
+            f"Tool result leaked into stripped history: {msg}"
+        )
+
+def test_strip_internal_meta_tool_turns_keeps_mixed_calls() -> None:
+    """Regression: non-internal tool calls must survive stripping.
+
+    When a turn mixes update_task_context with other tools, the
+    non-internal calls (and their matching results) must be preserved.
+    """
+    messages: list[dict] = [
+        {"role": "user", "content": "do something"},
+        {
+            "role": "assistant",
+            "content": "Reading a file and updating context.",
+            "tool_calls": [
+                {
+                    "id": "read-1",
+                    "type": "function",
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps(
+                            {"tool_name": "read_files", "arguments": {}}
+                        ),
+                    },
+                },
+                {
+                    "id": "ctx-mix",
+                    "type": "function",
+                    "function": {
+                        "name": "update_task_context",
+                        "arguments": json.dumps(
+                            {"content": {"decisions": ["use SQLite"]}}
+                        ),
+                    },
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-1", "content": "file contents"},
+        {"role": "tool", "tool_call_id": "ctx-mix", "content": '{"status": "updated"}'},
+    ]
+
+    stripped = loop._strip_internal_meta_tool_turns(messages)
+
+    # The assistant turn must survive with only the non-internal call
+    assistant_turns: list = [m for m in stripped if m["role"] == "assistant"]
+    assert len(assistant_turns) == 1, (
+        f"Expected exactly one assistant turn, got: {assistant_turns}"
+    )
+    remaining_calls = assistant_turns[0]["tool_calls"]
+    assert len(remaining_calls) == 1, (
+        f"Expected exactly one tool call remaining, got: {remaining_calls}"
+    )
+    assert remaining_calls[0]["id"] == "read-1", (
+        "Expected the read_files call to survive, not the update_task_context one"
+    )
+
+    # The tool result for read-1 must survive; the result for ctx-mix must not
+    tool_ids: list = [m["tool_call_id"] for m in stripped if m.get("role") == "tool"]
+    assert "read-1" in tool_ids, "read_files tool result missing after strip"
+    assert "ctx-mix" not in tool_ids, "update_task_context result leaked"
+
+def test_same_turn_finalization_when_only_update_task_context_and_content(
+    monkeypatch,
+) -> None:
+    """The loop must return completed without an extra round-trip when
+    the assistant response has non-empty content AND the only tool call(s)
+    are update_task_context.
+
+    Before the fix, the loop always did `continue` after tool_calls, so the
+    prompt rule "call update_task_context in the same turn as your final
+    answer" was unsatisfiable at runtime.
+    """
+    calls: int = 0
+
+    def fake_completion(**kwargs) -> dict:
+        """Fake completion."""
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Single turn combining update_task_context + final content
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "The task is complete.",
+                            "tool_calls": [
+                                {
+                                    "id": "ctx-final",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "update_task_context",
+                                        "arguments": "",
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        raise AssertionError(f"Should not reach model request #{calls}")
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="done",
+        history=[{"role": "user", "content": "done"}],
+    )
+
+    assert result["status"] == "completed", (
+        f"Expected completed, got: {result['status']}"
+    )
+    assert result["output"] == "The task is complete.", (
+        f"Unexpected output: {result['output']}"
+    )
+    assert calls == 1, f"Expected exactly 1 model request, got: {calls}"
+    # Final history should end with the completed assistant message
+    final_msg = result["history"][-1]
+    assert final_msg["role"] == "assistant", (
+        f"Last history message should be assistant, got: {final_msg}"
+    )
+    assert final_msg["content"] == "The task is complete."
+
+def test_no_early_return_when_mixed_tool_calls_present(monkeypatch) -> None:
+    """The fast-path must NOT fire when one or more non-internal tools are
+    also called in the same turn.  The loop must continue normally.
+    """
+    calls: int = 0
+
+    def fake_completion(**kwargs) -> dict:
+        """Fake completion."""
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Mixed turn: update_task_context + a real tool call + content
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Reading a file.",
+                            "tool_calls": [
+                                {
+                                    "id": "ctx-first",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "update_task_context",
+                                        "arguments": "",
+                                    },
+                                },
+                                {
+                                    "id": "read-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "invoke_tool",
+                                        "arguments": "",
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ]
+            }
+        # Second turn: return plain text to finish
+        return {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="read file",
+        history=[{"role": "user", "content": "read file"}],
+    )
+
+    assert result["status"] == "completed"
+    assert result["output"] == "done", (
+        f"Expected 'done' from second turn, got: {result['output']}"
+    )
+    assert calls == 2, f"Expected 2 model requests for mixed tool turn, got: {calls}"

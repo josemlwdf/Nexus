@@ -1792,12 +1792,12 @@ def _strip_internal_meta_tool_turns(
             if kept_calls:
                 updated: dict = {**message, "tool_calls": kept_calls}
                 stripped.append(updated)
-            elif message.get("content") or message.get("refusal"):
-                # Retain plain-text narration from a turn that only called the
-                # context tool (e.g. "Updated task context.").
-                updated: dict = {k: v for k, v in message.items() if k != "tool_calls"}
-                stripped.append(updated)
-            # else: empty turn with no content — drop entirely
+            # else: all tool calls in this turn were update_task_context and
+            # have been stripped.  Whether or not the message had text content
+            # we must drop the entire turn — keeping narration without its
+            # originating tool call/result pair creates malformed history that
+            # violates the assistant→tool pairing contract and confuses the
+            # model on subsequent requests.
         elif (
             message.get("role") == "tool"
             and str(message.get("tool_call_id") or "") in hidden_call_ids
@@ -3618,6 +3618,48 @@ def run_agent_loop(
                 deferred_pending = bool(
                     defer_user_messages_pending and defer_user_messages_pending()
                 )
+                # Terminal fast-path: if the assistant produced non-empty text
+                # AND every tool call in this turn was update_task_context
+                # (all already executed above), return completed now.
+                # Forcing another model round-trip would make the prompt
+                # rule "call update_task_context in the same turn as your
+                # final answer" unsatisfiable at runtime.
+                if not deferred_pending and not (
+                    wait_for_result_pending and wait_for_result_pending()
+                ):
+                    _final_content = (
+                        message.get("content") if not suppress_assistant_text else None
+                    )
+                    _all_meta = tool_calls and all(
+                        resolve_provider_tool_name(c.get("function", {}).get("name"))
+                        == TASK_CONTEXT_TOOL_NAME
+                        for c in tool_calls
+                    )
+                    if _all_meta and _final_content:
+                        final_message: dict = {
+                            "role": "assistant",
+                            "content": _final_content,
+                            **assistant_metadata,
+                        }
+                        _reasoning = message.get("reasoning_content")
+                        if "reasoning_content" in message and _reasoning is not None:
+                            final_message["reasoning_content"] = _reasoning
+                        messages.append(final_message)
+                        record_progress(
+                            {"type": "reasoning", "content": _reasoning}
+                            if isinstance(_reasoning, str) and _reasoning
+                            else None
+                        )
+                        return {
+                            "status": "completed",
+                            "history": messages,
+                            "output": _final_content,
+                            "error": None,
+                            "selected_model": selected_entry.get("id")
+                            if selected_entry
+                            else None,
+                            "selected_model_fallback": bool(selected_index),
+                        }
                 continue
             content = message.get("content") if message else ""
             if wait_for_result_pending and wait_for_result_pending():
