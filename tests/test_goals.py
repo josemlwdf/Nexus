@@ -9,7 +9,11 @@ import pytest
 
 from agent_backend.app.agent import goals, loop
 from agent_backend.app.agent.goals import (
+    _DISCOVERY_META_TOOLS,
+    _attach_verification_provenance,
+    _claim_candidate_records,
     _extract_issue_sections,
+    _extract_relevant_tool_results,
     _resolve_explicit_criteria,
     apply_evaluation,
 )
@@ -467,18 +471,20 @@ def test_evaluator_logs_sanitized_retry_failure(monkeypatch, caplog) -> None:
         raise RuntimeError("provider rejected request api_key=secret-token")
 
     monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
-    with caplog.at_level(logging.ERROR, logger="nexus.models"):
-        with pytest.raises(RuntimeError):
-            goals.evaluate_goal(
-                model="test-model",
-                provider="openai",
-                contract={
-                    "objective": "test",
-                    "criteria": [{"id": "one", "description": "verify"}],
-                },
-                history=[],
-                api_key="secret-token",
-            )
+    with (
+        caplog.at_level(logging.ERROR, logger="nexus.models"),
+        pytest.raises(RuntimeError),
+    ):
+        goals.evaluate_goal(
+            model="test-model",
+            provider="openai",
+            contract={
+                "objective": "test",
+                "criteria": [{"id": "one", "description": "verify"}],
+            },
+            history=[],
+            api_key="secret-token",
+        )
     assert len(calls) == 2
     assert "RuntimeError" in caplog.text
     assert "provider rejected request" in caplog.text
@@ -2412,3 +2418,179 @@ def test_status_wording_guard_non_status_wording_commit_claim_keeps_provenance()
     provenance = attached[0].get("supporting_tool_provenance", [])
     ids: set = {ref["tool_call_id"] for ref in provenance}
     assert "call-commit" in ids, "commit claim should still get commit provenance"
+
+# ---------------------------------------------------------------------------
+# Tests: deterministic fast-path 2 (no open work + no gaps + final call OK)
+# ---------------------------------------------------------------------------
+
+def _make_success_history(
+    tool_name: str = "create_file", call_id: str = "call-1"
+) -> list:
+    """Minimal history with one successful tool call."""
+    return [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps(
+                            {"tool_name": tool_name, "tool_input": {}}
+                        ),
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": json.dumps({"success": True}),
+        },
+    ]
+
+def test_deterministic_fast_path_skips_llm_on_clean_single_step_completion(
+    monkeypatch,
+) -> None:
+    """Fast-path 2: LLM must NOT be called when pending_work, blockers, and
+    verification_gaps are all empty and the final tool call succeeded."""
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        SimpleNamespace(
+            completion=lambda **_kwargs: pytest.fail("LLM called unexpectedly")
+        ),
+    )
+    result = goals.evaluate_goal(
+        model="test",
+        provider="openai",
+        contract={
+            "objective": "Write a file",
+            "criteria": [{"id": "c1", "description": "File written successfully"}],
+        },
+        history=_make_success_history("create_file", "call-write"),
+    )
+    assert result["complete"] is True
+    assert result["pending_work"] == []
+    assert result["blockers"] == []
+    assert result["criteria"][0]["status"] == "passed"
+    assert "call-write" in result["criteria"][0]["evidence"]
+
+def test_deterministic_fast_path_blocked_by_non_empty_verification_gaps(
+    monkeypatch,
+) -> None:
+    """Fast-path 2 must NOT fire when verification_gaps is non-empty; LLM is called."""
+    captured: list = []
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        SimpleNamespace(
+            completion=lambda **kwargs: (
+                captured.append(kwargs)
+                or {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "criteria": [
+                                            {
+                                                "id": "c1",
+                                                "passed": False,
+                                                "evidence": "",
+                                            }
+                                        ],
+                                        "pending_work": [],
+                                        "blockers": [],
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {},
+                }
+            )
+        ),
+    )
+    result = goals.evaluate_goal(
+        model="test",
+        provider="openai",
+        contract={
+            "objective": "Write a file",
+            "criteria": [{"id": "c1", "description": "File written successfully"}],
+            "verification_gaps": ["Output not yet verified"],
+        },
+        history=_make_success_history("create_file", "call-write"),
+    )
+    assert captured, "LLM should have been called when verification_gaps is non-empty"
+    assert result["complete"] is False
+
+def test_deterministic_fast_path_blocked_by_failed_final_tool_call(
+    monkeypatch,
+) -> None:
+    """Fast-path 2 must NOT fire when the final tool call failed; LLM is called."""
+    captured: list = []
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        SimpleNamespace(
+            completion=lambda **kwargs: (
+                captured.append(kwargs)
+                or {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "criteria": [
+                                            {
+                                                "id": "c1",
+                                                "passed": False,
+                                                "evidence": "",
+                                            }
+                                        ],
+                                        "pending_work": [],
+                                        "blockers": [],
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {},
+                }
+            )
+        ),
+    )
+    # History with an explicit error result
+    history: list = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call-fail",
+                    "function": {
+                        "name": "invoke_tool",
+                        "arguments": json.dumps(
+                            {"tool_name": "create_file", "tool_input": {}}
+                        ),
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call-fail",
+            "content": json.dumps({"isError": True, "error": "permission denied"}),
+        },
+    ]
+    result = goals.evaluate_goal(
+        model="test",
+        provider="openai",
+        contract={
+            "objective": "Write a file",
+            "criteria": [{"id": "c1", "description": "File written successfully"}],
+        },
+        history=history,
+    )
+    assert captured, "LLM should have been called when the final tool call failed"
+    assert result["complete"] is False

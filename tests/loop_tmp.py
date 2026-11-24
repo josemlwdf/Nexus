@@ -1,0 +1,3580 @@
+"""Lightweight agent loop with optional LiteLLM integration."""
+
+import json
+import logging
+import re
+from collections.abc import Callable
+from copy import deepcopy
+from typing import Any
+
+try:
+    import litellm
+
+    litellm.drop_params = True
+    from litellm import completion, token_counter
+except Exception:  # pragma: no cover
+    completion = None
+    token_counter = None
+
+AWAITING_INPUT_MARKER = "need_input"
+MODEL_NOT_FOUND_ERROR = "llm_model_not_found"
+CONTEXT_LIMIT_ERROR = "context_window_limit_exceeded"
+
+class ConversationIntegrityError(ValueError):
+    """Raised when conversation history violates tool call/result pairing or objective retention."""
+
+MODEL_LOG = logging.getLogger("nexus.models")
+from ..provider_logging import sanitize_provider_error, suppress_provider_output
+from .execution_context import select_instruction_modules, select_task_tools
+from .native_tool_registry import (
+    CHANGE_MODE_TOOL_NAME,
+    EXECUTION_REGISTRY_TOOL_NAME,
+    GENERATE_PLAN_TOOL_NAME,
+    NATIVE_TOOL_REGISTRY,
+    QUESTION_TOOL_NAME,
+    SEARCH_REPOSITORY_TOOL_NAME,
+    SEND_MESSAGE_TOOL_NAME,
+    SPAWN_SUBAGENT_TOOL_NAME,
+    SPAWN_SUBAGENT_TOOL_SCHEMA,
+    TASK_CONTEXT_TOOL_NAME,
+    THINKING_LEVEL_TOOL_NAME,
+)
+from .tool_names import (
+    category_tool_rejection,
+    is_capability_category,
+)
+from .tool_names import (
+    normalize_handy_coder_tool_name as _normalize_handy_coder_tool_name,
+)
+from .tools.question import validate_question_arguments
+from .tools.task_context import validate_task_context_arguments
+
+HANDY_CODER_PROXY_NAMES = frozenset(
+    {"get_capabilities", "get_tool_details", "invoke_tool"}
+)
+
+def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
+    """Return core native tool definitions in stable alphabetical order."""
+    return [
+        (name, entry["description"], entry["schema"])
+        for name, entry in sorted(NATIVE_TOOL_REGISTRY.items())
+        if entry.get("registration") == "builtin"
+    ]
+
+def _resolve_litellm_model(*, model: str, provider: str) -> str:
+    """Build a LiteLLM model selector with provider prefix when needed."""
+    cleaned_model = model.strip()
+    cleaned_provider = provider.strip()
+    if not cleaned_model:
+        return cleaned_model
+    if not cleaned_provider:
+        return cleaned_model
+    if "/" in cleaned_model:
+        return cleaned_model
+    return f"{cleaned_provider}/{cleaned_model}"
+
+def _message_content_to_text(content: Any) -> str:
+    """Convert an arbitrary message content payload into text safely."""
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    try:
+        return json.dumps(content, ensure_ascii=False)
+    except TypeError:
+        return str(content)
+
+def _is_proxy_tool_reference(name: Any) -> bool:
+    """Recognize proxy names and their qualified MCP server/tool IDs."""
+    if isinstance(name, str):
+        if _normalize_handy_coder_tool_name(name) == "invoke_tool":
+            return True
+        if name in HANDY_CODER_PROXY_NAMES:
+            return True
+        try:
+            qualified = json.loads(name)
+        except (TypeError, ValueError):
+            return False
+        return (
+            isinstance(qualified, list)
+            and len(qualified) == 2
+            and qualified[0] == "handy-coder"
+            and qualified[1] in HANDY_CODER_PROXY_NAMES
+        )
+    return False
+
+def _is_subagent_only_proxy_tool(name: Any) -> bool:
+    """Return whether a tool reference targets a subagent-only Handy Coder tool."""
+    if _normalize_handy_coder_tool_name(name) in {"invoke_tool", "get_tool_details"}:
+        return True
+    if not isinstance(name, str):
+        return False
+    try:
+        qualified = json.loads(name)
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(qualified, list)
+        and len(qualified) == 2
+        and qualified[0] == "handy-coder"
+        and qualified[1] in {"invoke_tool", "get_tool_details"}
+    )
+
+def _to_plain_data(value: Any) -> Any:
+    """Recursively convert SDK response objects into JSON-safe Python data."""
+    if hasattr(value, "model_dump"):
+        try:
+            value = value.model_dump(mode="json")
+        except TypeError:
+            value = value.model_dump()
+    elif hasattr(value, "dict") and callable(value.dict):
+        value = value.dict()
+
+    if isinstance(value, dict):
+        return {key: _to_plain_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_data(item) for item in value]
+    return value
+
+def normalize_tool_result_for_model(result: Any) -> Any:
+    """Return a compact, JSON-safe tool result for the provider conversation."""
+    result_copy = deepcopy(_to_plain_data(result))
+    if not isinstance(result_copy, dict):
+        return result_copy
+
+    structured_key = next(
+        (
+            key
+            for key in ("structuredContent", "structured_content")
+            if key in result_copy
+        ),
+        None,
+    )
+    structured = result_copy.get(structured_key) if structured_key else None
+    content = result_copy.get("content")
+    is_error = bool(result_copy.get("isError", result_copy.get("is_error", False)))
+
+    # Error status and error payloads are diagnostic information. Keep their
+    # complete response even when the text happens to contain valid JSON.
+    if is_error or "error" in result_copy:
+        return result_copy
+
+    mcp_envelope_keys: set = {
+        "meta",
+        "content",
+        "structuredContent",
+        "structured_content",
+        "isError",
+        "is_error",
+        "result_type",
+    }
+    is_mcp_envelope = (
+        "content" in result_copy
+        and "result_type" in result_copy
+        and set(result_copy).issubset(mcp_envelope_keys)
+    )
+    if is_mcp_envelope and isinstance(content, list):
+        text_blocks: list = [
+            block
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        if len(text_blocks) == 1 and len(content) == 1:
+            try:
+                parsed = json.loads(text_blocks[0]["text"])
+            except (TypeError, ValueError):
+                pass
+            else:
+                if structured is None or parsed == structured:
+                    return deepcopy(parsed)
+
+    if isinstance(content, list):
+        text_blocks: list = [
+            block
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        other_blocks: list = [block for block in content if block not in text_blocks]
+
+        # MCP tool results often put the actual JSON object inside one text
+        # block. Only unwrap recognized result fields and only when there is
+        # exactly one text block, so distinct text and multimodal content stay.
+        if len(text_blocks) == 1 and not other_blocks:
+            text = text_blocks[0]["text"]
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = text
+            else:
+                envelope_keys: set = {
+                    "meta",
+                    "content",
+                    "structuredContent",
+                    "structured_content",
+                    "isError",
+                    "is_error",
+                    "result_type",
+                }
+                recognized_envelope = (
+                    isinstance(parsed, dict)
+                    and "content" in parsed
+                    and set(parsed).issubset(envelope_keys)
+                )
+                if structured is not None and parsed == structured:
+                    return deepcopy(structured)
+                if structured is not None:
+                    return result_copy
+                if recognized_envelope and not parsed.get(
+                    "isError", parsed.get("is_error", False)
+                ):
+                    nested = normalize_tool_result_for_model(parsed)
+                    return nested
+                return parsed
+
+        if structured is not None:
+            remaining: list = []
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    try:
+                        parsed = json.loads(block["text"])
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        if parsed == structured:
+                            continue
+                remaining.append(block)
+            if not remaining:
+                return deepcopy(structured)
+            if len(remaining) != len(content):
+                return {"structuredContent": deepcopy(structured), "content": remaining}
+        elif len(text_blocks) == 1 and not other_blocks:
+            return text_blocks[0]["text"]
+
+    if structured is not None and not content:
+        return deepcopy(structured)
+    return result_copy
+
+def _fallback_response(history: list[dict[str, Any]]) -> str:
+    """Build a deterministic fallback response."""
+    user_messages: list[str] = [
+        _message_content_to_text(m.get("content"))
+        for m in history
+        if isinstance(m, dict) and m.get("role") == "user"
+    ]
+    latest = user_messages[-1] if user_messages else ""
+    return f"Processed prompt: {latest}"
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    """Detect provider/model-resolution failures from LiteLLM text."""
+    text = str(exc).lower()
+    return (
+        "model" in text
+        and "not found" in text
+        or "provider list" in text
+        or "invalid model" in text
+    )
+
+def _to_litellm_tools(mcp_tools: list[str]) -> list[dict[str, Any]]:
+    """Convert MCP tool names into LiteLLM/OpenAI function-tool schemas."""
+    formatted_tools: list[dict[str, Any]] = []
+    used_function_names: set[str] = set()
+
+    for raw_name in sorted(mcp_tools, key=lambda name: str(name).casefold()):
+        if not isinstance(raw_name, str):
+            continue
+
+        cleaned_raw_name = raw_name.strip()
+        if not cleaned_raw_name:
+            continue
+
+        normalized = re.sub(
+            r"[^a-zA-Z0-9_-]", "_", f"mcp_handy_coder_{cleaned_raw_name}"
+        )
+        normalized = re.sub(r"_+", "_", normalized).strip("_")
+
+        if not normalized:
+            normalized: str = "mcp_tool"
+        if not normalized[0].isalpha():
+            normalized = f"mcp_{normalized}"
+
+        base_name = normalized[:64]
+        function_name = base_name
+        suffix: int = 2
+        while function_name in used_function_names:
+            suffix_text = f"_{suffix}"
+            function_name = f"{base_name[: max(1, 64 - len(suffix_text))]}{suffix_text}"
+            suffix += 1
+
+        used_function_names.add(function_name)
+
+        formatted_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": function_name,
+                    "description": f"MCP tool: {cleaned_raw_name}",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": True,
+                    },
+                },
+            }
+        )
+
+    return formatted_tools
+
+def _to_litellm_tool_schemas(
+    tool_schemas: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Build provider tool schemas and a function-name to MCP-name lookup."""
+
+    def compact_schema(value: Any) -> Any:
+        """Drop generated/redundant schema metadata while retaining constraints."""
+        if isinstance(value, list):
+            return [compact_schema(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        compact: dict = {}
+        for key, child in value.items():
+            if key in {"title", "$schema"}:
+                continue
+            if key == "description" and isinstance(child, str):
+                child = re.sub(
+                    r"\s*\(Required: (?:True|False)\)\s*$", "", child
+                ).strip()
+            compact[key] = compact_schema(child)
+        return compact
+
+    definitions: list[dict[str, Any]] = []
+    lookup: dict[str, str] = {}
+    used: set[str] = set()
+    for builtin_name, builtin_description, builtin_schema in _builtin_tool_entries():
+        definitions.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": builtin_name,
+                    "description": compact_schema({"description": builtin_description})[
+                        "description"
+                    ],
+                    "parameters": compact_schema(builtin_schema),
+                },
+            }
+        )
+        lookup[builtin_name] = builtin_name
+        used.add(builtin_name)
+    # Keep the tools payload byte-stable across turns so provider caches can
+    # reuse the same prefix when the discovered tool set has not changed.
+    published_tool_ids: set[str] = set()
+    for item in sorted(
+        tool_schemas,
+        key=lambda tool: (
+            0 if tool.get("server") == "handy-coder" else 1,
+            str(tool.get("server", "")).casefold(),
+            str(tool.get("name", "")).casefold(),
+            str(tool.get("tool_id", "")),
+        ),
+    ):
+        raw_name = item.get("name")
+        server_name = item.get("server")
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name
+            or not isinstance(server_name, str)
+        ):
+            continue
+        if raw_name.casefold() == SEND_MESSAGE_TOOL_NAME:
+            continue
+        # Handy Coder's underlying operations are descriptive capabilities,
+        # not provider-callable tools. Expose only its proxy entry points;
+        # operations must be reached through invoke_tool.
+        if (
+            server_name.casefold() == "handy-coder"
+            and raw_name not in HANDY_CODER_PROXY_NAMES
+        ):
+            continue
+        tool_id = item.get("tool_id")
+        if not isinstance(tool_id, str):
+            tool_id = raw_name
+        if tool_id in published_tool_ids:
+            continue
+        published_tool_ids.add(tool_id)
+        # Qualify every MCP tool, including Handy Coder's proxy entry points.
+        function_name_source = f"mcp_{server_name.replace('-', '_')}_{raw_name}"
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", function_name_source)
+        name = re.sub(r"_+", "_", name).strip("_") or "mcp_tool"
+        if not name[0].isalpha():
+            name = "mcp_" + name
+        name = name[:64]
+        base, suffix = name, 2
+        while name in used:
+            tail = f"_{suffix}"
+            name = f"{base[: 64 - len(tail)]}{tail}"
+            suffix += 1
+        used.add(name)
+        lookup[name] = tool_id
+        schema = item.get("inputSchema", item.get("input_schema"))
+        description = item.get("description") or f"MCP tool {server_name}.{raw_name}"
+        definitions.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": compact_schema({"description": description})[
+                        "description"
+                    ],
+                    "parameters": compact_schema(schema)
+                    if isinstance(schema, dict)
+                    else {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": True,
+                    },
+                },
+            }
+        )
+    return definitions, lookup
+
+def _messages_within_context_limit(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    limit: int,
+    tools: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return a pruned request copy that fits the configured input-token budget."""
+    request_messages = list(messages)
+
+    def count() -> int:
+        """Count function."""
+        from .context import estimate_tokens
+
+        return estimate_tokens(request_messages, model=model, tools=tools)
+
+    # System messages are permanent anchors. Other messages are partitioned
+    # into turns: a user message (and any consecutive user messages), followed
+    # by its assistant/tool activity through a final assistant response.
+    groups: list[list[int]] = []
+    current: list[int] = []
+    completed: list[bool] = []
+    for index, message in enumerate(request_messages):
+        if message.get("role") == "system":
+            continue
+        if message.get("role") == "user" and current and completed[-1]:
+            groups.append(current)
+            current: list = []
+        if not current:
+            current: list = []
+            completed.append(False)
+        current.append(index)
+        if (
+            message.get("role") == "assistant"
+            and not message.get("tool_calls")
+            and not message.get("function_call")
+        ):
+            completed[-1] = True
+    if current:
+        groups.append(current)
+
+    def group_is_removable(indices: list[int]) -> bool:
+        """Group is removable function."""
+        group: list = [request_messages[i] for i in indices]
+        if not any(message.get("role") == "user" for message in group):
+            return False
+        if (
+            not group
+            or group[-1].get("role") != "assistant"
+            or group[-1].get("tool_calls")
+            or group[-1].get("function_call")
+        ):
+            return False
+        calls: set = {
+            str(call.get("id"))
+            for message in group
+            if message.get("role") == "assistant"
+            for call in (message.get("tool_calls") or [])
+            if isinstance(call, dict) and call.get("id")
+        }
+        results: set = {
+            str(message.get("tool_call_id"))
+            for message in group
+            if message.get("role") == "tool" and message.get("tool_call_id")
+        }
+        return calls == results
+
+    removed_groups: set[int] = set()
+    while count() > limit:
+        # The last interaction is the live request, even when already answered.
+        candidate = next(
+            (
+                group
+                for group_index, group in enumerate(groups[:-1])
+                if group_index not in removed_groups and group_is_removable(group)
+            ),
+            None,
+        )
+        if candidate is None:
+            raise ValueError(
+                f"{CONTEXT_LIMIT_ERROR}: request requires more than {limit} tokens "
+                "with protected messages retained"
+            )
+        removed_messages: set = {id(messages[i]) for i in candidate}
+        request_messages: list = [
+            message
+            for message in request_messages
+            if id(message) not in removed_messages
+        ]
+        removed_groups.add(
+            next(i for i, group in enumerate(groups[:-1]) if group is candidate)
+        )
+    return request_messages
+
+_PROVIDER_MESSAGE_FIELDS = {
+    "role",
+    "content",
+    "name",
+    "tool_calls",
+    "tool_call_id",
+    "function_call",
+    "refusal",
+}
+
+def _provider_messages(
+    messages: list[dict[str, Any]],
+    *,
+    tool_result_preview_chars: int = 8000,
+) -> list[dict[str, Any]]:
+    """Strip persisted UI and app metadata before sending a provider request.
+
+    Provider-side prefix/KV caches depend on requests having a repeatable prompt
+    prefix. Persisted fields such as ``model`` and ``system_type`` are not part
+    of the chat message protocol and can both break gateways and change cache
+    keys, so only standard message fields are sent.
+    """
+    provider_messages: list[dict[str, Any]] = []
+    seen_conversation: bool = False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("system_type") == "tool_usage":
+            continue
+        role = message.get("role")
+        if role != "system":
+            seen_conversation: bool = True
+        provider_message: dict = {
+            key: value
+            for key, value in message.items()
+            if key in _PROVIDER_MESSAGE_FIELDS
+        }
+        if role == "tool":
+            content = provider_message.get("content")
+            if content is not None:
+                from .context import bounded_tool_result_preview
+
+                bounded = bounded_tool_result_preview(
+                    content,
+                    tool_result_preview_chars,
+                    event_id=provider_message.get("tool_call_id"),
+                )
+                provider_message["content"] = _message_content_to_text(bounded)
+        # Non-leading system messages (events/feedback inserted after conversation has begun)
+        # break strict user/assistant alternating providers like Gemini and Anthropic.
+        # Normalize them to user messages with a [System] prefix so they are valid turns.
+        if role == "system" and seen_conversation:
+            provider_message["role"] = "user"
+            content = provider_message.get("content")
+            if isinstance(content, str) and not content.startswith("[System"):
+                provider_message["content"] = f"[System] {content}"
+        # LiteLLM's legacy field is often serialized as null alongside modern
+        # tool_calls. Omitting null protocol fields keeps requests lean and
+        # avoids sending meaningless compatibility data back to providers.
+        provider_message: dict = {
+            key: value for key, value in provider_message.items() if value is not None
+        }
+        provider_messages.append(provider_message)
+    return provider_messages
+
+def validate_conversation_history(
+    messages: list[dict[str, Any]],
+    *,
+    task_context: dict[str, Any] | None = None,
+    allow_pending: bool = False,
+) -> None:
+    """Validate tool-call relationships and user objective availability.
+
+    Invariants:
+    1. Every role: tool message must reference an existing preceding assistant tool call.
+    2. Every completed assistant tool call must have its corresponding result.
+    3. Pending tool calls must be explicitly identifiable (only at the tail if allow_pending=True).
+    4. The latest user objective must remain available in messages or canonical task context.
+    """
+    seen_calls: dict[str, dict[str, Any]] = {}
+    seen_results: dict[str, dict[str, Any]] = {}
+    pending_calls: set[str] = set()
+
+    for i, msg in enumerate(messages):
+        role = msg.get("role")
+        if role == "assistant":
+            # If there were pending calls from a previous turn, they are invalid
+            if pending_calls:
+                raise ConversationIntegrityError(
+                    f"Assistant message at index {i} follows unfulfilled tool calls: {sorted(pending_calls)}"
+                )
+            for call in msg.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("id"):
+                    call_id = str(call["id"])
+                    seen_calls[call_id] = call
+                    pending_calls.add(call_id)
+        elif role == "tool":
+            tool_call_id = str(msg.get("tool_call_id") or "")
+            if not tool_call_id:
+                raise ConversationIntegrityError(
+                    f"Tool message at index {i} is missing tool_call_id"
+                )
+            if tool_call_id not in seen_calls:
+                raise ConversationIntegrityError(
+                    f"Orphaned tool response at index {i}: tool_call_id '{tool_call_id}' "
+                    "has no preceding assistant tool call in the request snapshot"
+                )
+            if tool_call_id in seen_results:
+                raise ConversationIntegrityError(
+                    f"Duplicate tool response at index {i} for tool_call_id '{tool_call_id}'"
+                )
+            seen_results[tool_call_id] = msg
+            pending_calls.discard(tool_call_id)
+        elif pending_calls:
+            raise ConversationIntegrityError(
+                f"Message at index {i} with role '{role}' follows unfulfilled tool calls: {sorted(pending_calls)}"
+            )
+
+    if pending_calls and not allow_pending:
+        raise ConversationIntegrityError(
+            f"Assistant tool calls have missing results in request: {sorted(pending_calls)}"
+        )
+
+    def _has_content(content: Any) -> bool:
+        """Has content function."""
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, (list, dict)):
+            return bool(content)
+        return False
+
+    has_user_objective = any(
+        m.get("role") == "user" and _has_content(m.get("content")) for m in messages
+    ) or bool(task_context and str(task_context.get("goal") or "").strip())
+
+    if not has_user_objective:
+        raise ConversationIntegrityError(
+            "Request contains no user objective: no user message found and task context goal is empty"
+        )
+
+def _partition_interaction_groups_with_indices(
+    messages: list[dict[str, Any]],
+) -> list[tuple[list[dict[str, Any]], list[int]]]:
+    """Partition messages into atomic interaction units while tracking original indices."""
+    groups_with_indices: list[tuple[list[dict[str, Any]], list[int]]] = []
+    current_group: list[dict[str, Any]] | None = None
+    current_indices: list[int] = []
+    pending_tool_call_ids: set[str] = set()
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("system_type") == "tool_usage":
+            continue
+
+        role = msg.get("role")
+
+        if role == "tool" and current_group is not None and pending_tool_call_ids:
+            tool_call_id = str(msg.get("tool_call_id") or "")
+            if tool_call_id in pending_tool_call_ids:
+                current_group.append(msg)
+                current_indices.append(idx)
+                pending_tool_call_ids.remove(tool_call_id)
+                continue
+
+        if current_group is not None:
+            groups_with_indices.append((current_group, current_indices))
+            current_group: None = None
+            current_indices: list = []
+            pending_tool_call_ids.clear()
+
+        if role == "user":
+            if groups_with_indices and all(
+                m.get("role") == "user" for m in groups_with_indices[-1][0]
+            ):
+                groups_with_indices[-1][0].append(msg)
+                groups_with_indices[-1][1].append(idx)
+            else:
+                groups_with_indices.append(([msg], [idx]))
+        elif role == "assistant":
+            tool_calls: list = [
+                str(c["id"])
+                for c in (msg.get("tool_calls") or [])
+                if isinstance(c, dict) and c.get("id")
+            ]
+            if tool_calls:
+                current_group: list = [msg]
+                current_indices: list = [idx]
+                pending_tool_call_ids = set(tool_calls)
+            else:
+                groups_with_indices.append(([msg], [idx]))
+        else:
+            groups_with_indices.append(([msg], [idx]))
+
+    if current_group is not None:
+        groups_with_indices.append((current_group, current_indices))
+
+    return groups_with_indices
+
+def _partition_interaction_groups(
+    messages: list[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Group messages into atomic interaction units.
+
+    Units include:
+    - User turn: one or more consecutive user messages.
+    - Assistant tool turn: assistant message with tool_calls and its matching tool messages.
+    - Assistant text turn: assistant message without tool_calls.
+    - System turn: system messages (ignoring UI tool_usage events).
+    """
+    return [
+        group
+        for group, _indices in _partition_interaction_groups_with_indices(messages)
+    ]
+
+def _interaction_aware_window(
+    messages: list[dict[str, Any]],
+    *,
+    checkpoint: int = 0,
+    target_recent: int = 8,
+    task_context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Select complete interaction groups up to target_recent messages, preserving pairing and user objective."""
+    if not messages:
+        return []
+
+    groups_with_indices = _partition_interaction_groups_with_indices(messages)
+    if not groups_with_indices:
+        return []
+
+    # Filter groups within the active checkpoint window.
+    # If checkpoint > 0, include groups that have messages at or after checkpoint.
+    eligible_groups: list[tuple[list[dict[str, Any]], list[int]]] = []
+    for group, indices in groups_with_indices:
+        if checkpoint <= 0 or any(idx >= checkpoint for idx in indices):
+            eligible_groups.append((group, indices))
+
+    # The low-level partitioner keeps assistant tool batches separate. For
+    # window selection, bind those batches to the user turn they answer, through
+    # its final assistant text response. This prevents a size cutoff from
+    # retaining just one side of an ordinary user/reply pair.
+    turns: list[tuple[list[dict[str, Any]], list[int]]] = []
+    active_turn: list[dict[str, Any]] = []
+    active_indices: list[int] = []
+    for group, indices in eligible_groups:
+        is_user_group = any(message.get("role") == "user" for message in group)
+        if is_user_group and active_turn:
+            turns.append((active_turn, active_indices))
+            active_turn, active_indices = [], []
+        active_turn.extend(group)
+        active_indices.extend(indices)
+        if (
+            active_turn
+            and group[-1].get("role") == "assistant"
+            and not group[-1].get("tool_calls")
+            and not group[-1].get("function_call")
+        ):
+            turns.append((active_turn, active_indices))
+            active_turn, active_indices = [], []
+    if active_turn:
+        turns.append((active_turn, active_indices))
+    eligible_groups = turns
+
+    selected_groups: list[list[dict[str, Any]]] = []
+    selected_first_idx: int | None = None
+    count: int = 0
+    for group, indices in reversed(eligible_groups):
+        selected_groups.append(group)
+        selected_first_idx = indices[0]
+        count += len(group)
+        if count >= target_recent:
+            break
+    selected_groups.reverse()
+
+    has_user = any(m.get("role") == "user" for g in selected_groups for m in g)
+
+    if not has_user:
+        # Retain the latest user message from prior history
+        cutoff = selected_first_idx if selected_first_idx is not None else len(messages)
+        latest_user_msg = next(
+            (m for m in reversed(messages[:cutoff]) if m.get("role") == "user"),
+            None,
+        )
+        if latest_user_msg is not None:
+            selected_groups.insert(0, [latest_user_msg])
+
+    flattened: list = [m for g in selected_groups for m in g]
+    return _provider_messages(flattened)
+
+def _append_tool_usage_event(
+    messages: list[dict[str, Any]],
+    call: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    display_arguments: dict[str, Any] | None = None,
+) -> None:
+    """Persist one client-only outcome event, grouped by adjacent tool turn."""
+    call_id = str(call.get("id") or "")
+    name, arguments, _proxy = _extract_tool_call_info(call)
+    raw_name = str((call.get("function") or {}).get("name") or "")
+    if display_arguments is not None:
+        arguments = display_arguments
+    event: dict = {
+        "tool_call_id": call_id,
+        "name": name or "tool",
+        "arguments": arguments,
+        "status": "ERROR"
+        if _is_tool_result_failure({"content": result})
+        else "SUCCESS",
+    }
+    if raw_name and raw_name != name:
+        event["wrapper_name"] = raw_name
+    boundary = max(
+        (
+            index
+            for index, item in enumerate(messages)
+            if item.get("role") == "user"
+            or (
+                item.get("role") == "assistant"
+                and item.get("content")
+                and not item.get("tool_calls")
+            )
+        ),
+        default=-1,
+    )
+    # Reuse the tool group since the last user or completed assistant message;
+    # the event IDs preserve distinct calls across multiple model rounds.
+    group = next(
+        (
+            item
+            for item in reversed(messages[boundary + 1 :])
+            if item.get("role") == "system" and item.get("system_type") == "tool_usage"
+        ),
+        None,
+    )
+    if group is not None:
+        group.setdefault("events", []).append(event)
+        group["content"] = "\n".join(
+            _tool_usage_notice(item["name"], item["arguments"])
+            for item in group["events"]
+            if _tool_usage_notice(item["name"], item["arguments"])
+        )
+        messages.remove(group)
+        messages.append(group)
+    else:
+        messages.append(
+            {
+                "role": "system",
+                "system_type": "tool_usage",
+                "tool_call_batch": "tool-turn",
+                "events": [event],
+                "content": _tool_usage_notice(name, arguments),
+            }
+        )
+
+def _tool_usage_notice(name: str, arguments: dict[str, Any]) -> str:
+    """Build a short user-facing notice for a tool call."""
+    if name == QUESTION_TOOL_NAME:
+        return ""
+    if name == "read_files":
+        paths = arguments.get("paths", arguments.get("path", ""))
+        if isinstance(paths, (list, tuple)):
+            paths = ", ".join(str(path) for path in paths)
+        return f"Agent used [bold #95EC00]read_files[/] to read file [bold #7F64AF]{paths}[/]"
+    if name == "terminal_exec":
+        command = arguments.get("command", arguments.get("cmd", ""))
+        return f"Agent used [bold #95EC00]terminal_exec[/] to run command [bold #7F64AF]{command}[/]"
+    from .tool_messages import format_tool_usage_system_message
+
+    return format_tool_usage_system_message(name, arguments)
+
+def _successful_tool_evidence(
+    messages: list[dict[str, Any]],
+) -> list[tuple[str, dict[str, Any], str]]:
+    """Return successful tool calls paired with their actual result text."""
+    outcomes: dict = {}
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") == "tool":
+            outcomes[str(item.get("tool_call_id") or "")] = str(
+                item.get("content") or ""
+            )
+    evidence: list = []
+    for item in messages:
+        if not isinstance(item, dict) or item.get("system_type") != "tool_usage":
+            continue
+        for event in item.get("events", []):
+            if not isinstance(event, dict) or event.get("status") != "SUCCESS":
+                continue
+            args = event.get("arguments")
+            args = args if isinstance(args, dict) else {}
+            if _normalize_handy_coder_tool_name(event.get("name")) == "invoke_tool":
+                name = str(args.get("tool_name") or "")
+                nested = args.get("arguments")
+                if isinstance(nested, str):
+                    try:
+                        nested = json.loads(nested)
+                    except (TypeError, ValueError):
+                        nested: dict = {}
+                args = nested if isinstance(nested, dict) else {}
+            else:
+                name = str(event.get("name") or "")
+            result = outcomes.get(str(event.get("tool_call_id") or ""), "")
+            if name and result:
+                evidence.append((name, args, result))
+    return evidence
+
+def evaluate_commit_cleanliness(result: Any) -> str:
+    """Evaluate whether a commit result confirms a clean working tree.
+
+    Returns ``clean``, ``dirty``, or ``unknown`` based on explicit commit-result
+    provenance.  Incomplete or unsuccessful results cannot establish cleanliness.
+    """
+    if not isinstance(result, dict):
+        return "unknown"
+    if result.get("exit_code") != 0:
+        return "unknown"
+    state = result.get("uncommitted_changes")
+    if not isinstance(state, dict):
+        return "unknown"
+    required: tuple = ("staged", "unstaged", "untracked_files")
+    if not all(key in state for key in required):
+        return "unknown"
+    if all(state[key] == [] for key in required):
+        return "clean"
+    return "dirty"
+
+def _normalize_numbers(text: str) -> str:
+    """Convert word numbers to digits for semantic matching.
+
+    Handles common word numbers: zero through twenty, including compounds like twenty-four.
+    Examples:
+        "eight commits" → "8 commits"
+        "ahead by three" → "ahead by 3"
+        "twenty-four tests" → "24 tests"
+    """
+    import re
+
+    # Map tens and ones for compound numbers
+    tens_map: dict = {
+        "twenty": 20,
+        "thirty": 30,
+        "forty": 40,
+        "fifty": 50,
+        "sixty": 60,
+        "seventy": 70,
+        "eighty": 80,
+        "ninety": 90,
+    }
+    ones_map: dict = {
+        "zero": 0,
+        "one": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5,
+        "six": 6,
+        "seven": 7,
+        "eight": 8,
+        "nine": 9,
+        "ten": 10,
+        "eleven": 11,
+        "twelve": 12,
+        "thirteen": 13,
+        "fourteen": 14,
+        "fifteen": 15,
+        "sixteen": 16,
+        "seventeen": 17,
+        "eighteen": 18,
+        "nineteen": 19,
+    }
+    # Combined for single-word matches
+    word_to_digit: dict = {**ones_map, **{k: v for k, v in tens_map.items()}}
+
+    # First handle compound numbers like "twenty-four" or "twenty four"
+    tens_pattern = "|".join(tens_map.keys())
+    ones_pattern = "|".join(ones_map.keys())
+    compound_pattern = r"\b(" + tens_pattern + r")[- ](" + ones_pattern + r")\b"
+
+    def replace_compound(m: re.Match) -> str:
+        """Replace compound function."""
+        tens_word = m.group(1).casefold()
+        ones_word = m.group(2).casefold()
+        return str(tens_map[tens_word] + ones_map[ones_word])
+
+    normalized = re.sub(compound_pattern, replace_compound, text, flags=re.IGNORECASE)
+
+    # Then handle single word numbers
+    for word, digit in word_to_digit.items():
+        pattern = r"\b" + word + r"\b"
+        normalized = re.sub(pattern, str(digit), normalized, flags=re.IGNORECASE)
+
+    return normalized
+
+def _are_semantically_equivalent(claim: str, fact: str) -> bool:
+    """Check if claim and fact represent same semantic meaning.
+
+    Checks for common Git terminology synonyms and applies number normalization.
+    Examples:
+        "clean" ≈ "nothing to commit"
+        "ahead of origin" ≈ "ahead of origin/main"
+        "tests passed" ≈ "tests passing"
+    """
+    # Normalize to lowercase for comparison
+    claim_lower = claim.casefold()
+    fact_lower = fact.casefold()
+
+    # Apply number normalization
+    claim_normalized = _normalize_numbers(claim_lower)
+    fact_normalized = _normalize_numbers(fact_lower)
+
+    # Direct match after normalization
+    if claim_normalized in fact_normalized or fact_normalized in claim_normalized:
+        return True
+
+    # Git clean worktree synonyms
+    clean_synonyms: list = [
+        {"clean", "nothing to commit", "no changes", "no uncommitted changes"},
+    ]
+
+    # Git branch tracking synonyms (direction synonyms without count verification)
+    branch_synonyms: list = [
+        {"ahead of origin", "ahead of origin/main", "ahead of origin/master"},
+        {"behind origin", "behind origin/main", "behind origin/master"},
+    ]
+
+    # Test result synonyms (status synonyms without count verification)
+    test_synonyms: list = [
+        {"tests passed", "tests passing", "all tests pass", "tests completed"},
+    ]
+
+    # NOTE: When using _are_semantically_equivalent in _verification_item_supported,
+    # branch tracking and test matching should separately verify counts.
+    # This helper function recognizes synonyms for semantic equivalence checking.
+
+    # Check if both claim and fact contain any synonym set
+    for synonym_set in clean_synonyms + branch_synonyms + test_synonyms:
+        claim_matches = any(syn in claim_normalized for syn in synonym_set)
+        fact_matches = any(syn in fact_normalized for syn in synonym_set)
+        if claim_matches and fact_matches:
+            return True
+
+    return False
+
+def _verification_item_supported(
+    item: str, evidence: list[tuple[str, dict[str, Any], str]]
+) -> bool:
+    """Conservatively tie a verification claim to a successful matching result."""
+    claim = item.casefold()
+    for name, args, result in evidence:
+        tool = name.casefold()
+        try:
+            parsed = json.loads(result)
+        except (TypeError, ValueError):
+            parsed: None = None
+        action = str(args.get("action", "")).casefold()
+        if "clean" in claim and ("worktree" in claim or "working tree" in claim):
+            if tool.endswith("git_manage"):
+                if action == "status":
+                    rendered = (
+                        json.dumps(parsed, ensure_ascii=False).casefold()
+                        if parsed is not None
+                        else result.casefold()
+                    )
+                    if isinstance(parsed, dict):
+                        explicit_clean = (
+                            parsed.get("clean") is True
+                            or parsed.get("is_clean") is True
+                        )
+                        no_changes = (
+                            parsed.get("changes") == [] or parsed.get("modified") == []
+                        )
+                    else:
+                        explicit_clean: bool = False
+                        no_changes: bool = False
+                    if (
+                        explicit_clean
+                        or no_changes
+                        or any(
+                            marker in rendered
+                            for marker in (
+                                "working tree clean",
+                                "nothing to commit",
+                                "no changes",
+                            )
+                        )
+                    ):
+                        return True
+                elif action in {"commit", "create_commit"}:
+                    if evaluate_commit_cleanliness(parsed) == "clean":
+                        return True
+            continue
+
+        # Check for clean worktree synonyms (broader match without requiring "clean" keyword)
+        if tool.endswith("git_manage") and action == "status":
+            # Use semantic equivalence for broader clean worktree matching
+            if _are_semantically_equivalent(claim, result):
+                return True
+        # Match commit action claims: requires explicit commit-creation language,
+        # not just the word "commit" (which also appears as a noun in branch tracking claims)
+        if tool.endswith("git_manage") and action in {"commit", "create_commit"}:
+            commit_creation_keywords: tuple = (
+                "created",
+                "committed",
+                "create commit",
+                "commit created",
+                "commit made",
+                "commit successful",
+                "changes committed",
+                "commit hash",
+                "commit sha",
+                "new commit",
+            )
+            if any(kw in claim for kw in commit_creation_keywords):
+                return True
+
+        # NEW: Git log commit hash evidence matching
+        if "commit" in claim and tool.endswith("git_manage") and action == "log":
+            import re
+
+            # Extract commit hash patterns from claim (7-40 hex chars)
+            hash_pattern: str = r"\b[a-f0-9]{7,40}\b"
+            claim_hashes = re.findall(hash_pattern, claim)
+
+            if claim_hashes:
+                # Parse result for commit hashes (handle JSON and text formats)
+                result_hashes = set()
+
+                if isinstance(parsed, dict) and "commits" in parsed:
+                    # JSON format: {"commits": [{"hash": "..."}, ...]}
+                    for commit in parsed.get("commits", []):
+                        if isinstance(commit, dict) and "hash" in commit:
+                            result_hashes.add(commit["hash"].casefold())
+                else:
+                    # Text format: extract all hex hashes from result
+                    result_hashes = set(re.findall(hash_pattern, result.casefold()))
+
+                # Check if any claim hash matches any result hash (prefix match)
+                for claim_hash in claim_hashes:
+                    for result_hash in result_hashes:
+                        if result_hash.startswith(claim_hash) or claim_hash.startswith(
+                            result_hash
+                        ):
+                            return True
+
+        # NEW: Git status branch tracking evidence matching
+        if tool.endswith("git_manage") and action == "status":
+            # Check for branch tracking keywords in claim
+            tracking_keywords: list = [
+                "branch",
+                "ahead",
+                "behind",
+                "origin",
+                "tracking",
+            ]
+            if any(keyword in claim for keyword in tracking_keywords):
+                # Apply number normalization to claim
+                claim_normalized = _normalize_numbers(claim)
+
+                # Parse numeric commit counts and direction from result
+                if isinstance(parsed, dict):
+                    # JSON format: {"ahead": 8, "behind": 0}
+                    ahead = parsed.get("ahead", 0)
+                    behind = parsed.get("behind", 0)
+
+                    # Check if claim matches tracking info
+                    import re
+
+                    # Extract numbers from normalized claim
+                    claim_numbers = re.findall(r"\d+", claim_normalized)
+
+                    if "ahead" in claim and ahead > 0:
+                        # Check if any number in claim matches ahead count (fuzzy ±1)
+                        for num_str in claim_numbers:
+                            num = int(num_str)
+                            if abs(num - ahead) <= 1:
+                                return True
+
+                    if "behind" in claim and behind > 0:
+                        # Check if any number in claim matches behind count (fuzzy ±1)
+                        for num_str in claim_numbers:
+                            num = int(num_str)
+                            if abs(num - behind) <= 1:
+                                return True
+                else:
+                    # Text format: parse from text like "ahead of 'origin/main' by 3 commits"
+                    result_normalized = _normalize_numbers(result.casefold())
+
+                    # Extract numbers and direction from text (count must match, no fuzzy synonym)
+                    import re
+
+                    ahead_match = re.search(r"ahead.*?by\s+(\d+)", result_normalized)
+                    behind_match = re.search(r"behind.*?by\s+(\d+)", result_normalized)
+
+                    claim_numbers = re.findall(r"\d+", claim_normalized)
+
+                    if ahead_match and "ahead" in claim:
+                        ahead_count = int(ahead_match.group(1))
+                        for num_str in claim_numbers:
+                            num = int(num_str)
+                            if abs(num - ahead_count) <= 1:
+                                return True
+
+                    if behind_match and "behind" in claim:
+                        behind_count = int(behind_match.group(1))
+                        for num_str in claim_numbers:
+                            num = int(num_str)
+                            if abs(num - behind_count) <= 1:
+                                return True
+
+        if any(word in claim for word in ("test", "pytest", "passed", "pass")) and any(
+            part in tool for part in ("run_tests", "test", "pytest")
+        ):
+            rendered = result.casefold()
+            # Reject claims that explicitly say "failed" when result shows success
+            if "failed" in claim and not any(
+                neg in claim for neg in ("0 failed", "no failed", "none failed")
+            ):
+                continue
+            if not _is_tool_result_failure({"content": result}) and any(
+                word in rendered
+                for word in ("passed", "pass", "success", "0 failed", "\nok", "\r\nok")
+            ):
+                # If claim contains a specific number, verify it matches result count
+                import re
+
+                claim_normalized_test = _normalize_numbers(claim)
+                claim_numbers = re.findall(r"\d+", claim_normalized_test)
+                if claim_numbers:
+                    result_normalized_test = _normalize_numbers(rendered)
+                    result_numbers = re.findall(r"\d+", result_normalized_test)
+                    # Check if any claim number matches any result number (exact match for counts)
+                    if not any(cn in result_numbers for cn in claim_numbers):
+                        # No count match - claim specifies a count not found in results
+                        continue
+                return True
+
+        # General test-result semantic matching (any tool, test keywords + count match)
+        # Handles word-number forms like "twenty-four tests passing" vs "✓ 24 passed"
+        if any(
+            word in claim for word in ("test", "passed", "passing", "pass")
+        ) and not (
+            "failed" in claim
+            and not any(
+                neg in claim for neg in ("0 failed", "no failed", "none failed")
+            )
+        ):
+            rendered_gen = result.casefold()
+            if not _is_tool_result_failure({"content": result}) and any(
+                word in rendered_gen
+                for word in ("passed", "pass", "success", "0 failed", "\nok", "\r\nok")
+            ):
+                import re
+
+                claim_normalized_gen = _normalize_numbers(claim)
+                claim_numbers_gen = re.findall(r"\d+", claim_normalized_gen)
+                if claim_numbers_gen:
+                    result_normalized_gen = _normalize_numbers(rendered_gen)
+                    result_numbers_gen = re.findall(r"\d+", result_normalized_gen)
+                    if any(cn in result_numbers_gen for cn in claim_numbers_gen):
+                        return True
+                # No number in claim - generic test pass/fail match
+                elif any(
+                    word in claim
+                    for word in ("tests passed", "tests passing", "all tests")
+                ):
+                    return True
+        # Explicit result text can support a factual verification statement.
+        if len(claim) >= 8 and claim in result.casefold():
+            return True
+
+        # Apply number normalization for broader matching
+        claim_normalized = _normalize_numbers(claim)
+        result_normalized = _normalize_numbers(result.casefold())
+        if len(claim_normalized) >= 8 and claim_normalized in result_normalized:
+            return True
+
+        # Semantic number+keyword matching for text results (e.g. "Eight files changed" ~ "Modified 8 files")
+        # Check: same count AND at least one shared keyword between claim and result
+        # Note: always check this path (not just when normalization changed something)
+        # so that digit-form and word-form produce identical results.
+        if True:
+            import re
+
+            claim_nums = re.findall(r"\d+", claim_normalized)
+            result_nums = re.findall(r"\d+", result_normalized)
+            if claim_nums and any(cn in result_nums for cn in claim_nums):
+                # Check shared keyword context
+                shared_keywords: tuple = (
+                    "file",
+                    "change",
+                    "modified",
+                    "commit",
+                    "test",
+                    "pass",
+                    "ahead",
+                    "behind",
+                    "branch",
+                )
+                claim_has_kw = any(kw in claim_normalized for kw in shared_keywords)
+                result_has_kw = any(kw in result_normalized for kw in shared_keywords)
+                if claim_has_kw and result_has_kw:
+                    # Direction guard for branch tracking:
+                    # Reject if claim says "ahead" but JSON result shows only behind (ahead=0, behind>0)
+                    if "ahead" in claim_normalized and not "behind" in claim_normalized:
+                        if isinstance(parsed, dict):
+                            json_ahead = parsed.get("ahead", None)
+                            json_behind = parsed.get("behind", None)
+                            if (
+                                json_ahead is not None
+                                and json_behind is not None
+                                and json_ahead == 0
+                                and json_behind > 0
+                            ):
+                                continue  # Claim says ahead but branch is only behind
+                    # Direction guard: reject if claim says "behind" but JSON shows only ahead
+                    if "behind" in claim_normalized and not "ahead" in claim_normalized:
+                        if isinstance(parsed, dict):
+                            json_ahead = parsed.get("ahead", None)
+                            json_behind = parsed.get("behind", None)
+                            if (
+                                json_ahead is not None
+                                and json_behind is not None
+                                and json_behind == 0
+                                and json_ahead > 0
+                            ):
+                                continue  # Claim says behind but branch is only ahead
+                    return True
+
+        # For JSON results, check if numeric claims match counts in structured data
+        if isinstance(parsed, dict):
+            import re
+
+            # Extract numbers from normalized claim
+            claim_numbers = re.findall(r"\d+", claim_normalized)
+            if claim_numbers and (
+                "file" in claim or "change" in claim or "modified" in claim
+            ):
+                # Check if any number in claim matches array lengths or numeric values in JSON
+                for key, value in parsed.items():
+                    if isinstance(value, list) and len(value) > 0:
+                        list_len = str(len(value))
+                        if list_len in claim_numbers:
+                            return True
+                    if isinstance(value, int) and value > 0:
+                        if str(value) in claim_numbers:
+                            return True
+
+    return False
+
+def _extract_tool_call_info(
+    call: dict[str, Any],
+) -> tuple[str, dict[str, Any], str | None]:
+    """Extract (effective_tool_name, effective_args, proxy_name) from a tool call."""
+    function = call.get("function") or {}
+    raw_name = function.get("name") or ""
+    raw_args = function.get("arguments") or {}
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+            args = parsed_args if isinstance(parsed_args, dict) else {}
+        except (TypeError, ValueError):
+            args: dict = {}
+    elif isinstance(raw_args, dict):
+        args = dict(raw_args)
+    else:
+        args: dict = {}
+
+    tool_name = str(raw_name).strip()
+    if tool_name.startswith("["):
+        try:
+            legacy_names = json.loads(tool_name)
+            if isinstance(legacy_names, list) and len(legacy_names) == 2:
+                tool_name = str(legacy_names[1])
+            elif isinstance(legacy_names, list) and legacy_names:
+                tool_name = str(legacy_names[0])
+        except (TypeError, ValueError):
+            pass
+
+    canonical_name = _normalize_handy_coder_tool_name(tool_name)
+    proxy_name: None = None
+    if canonical_name == "invoke_tool":
+        proxy_name: str = "invoke_tool"
+        nested_name = args.get("tool_name")
+        if isinstance(nested_name, str) and nested_name.strip():
+            tool_name = nested_name.strip()
+            nested_args = args.get("arguments")
+            if isinstance(nested_args, str):
+                try:
+                    parsed_nested = json.loads(nested_args)
+                    args = parsed_nested if isinstance(parsed_nested, dict) else {}
+                except (TypeError, ValueError):
+                    args: dict = {}
+            elif isinstance(nested_args, dict):
+                args = dict(nested_args)
+            else:
+                args: dict = {}
+
+    return tool_name, args, proxy_name
+
+def _has_spawned_subagents(
+    messages: list[dict[str, Any]],
+    active_context: dict[str, Any] | None = None,
+) -> bool:
+    """Determine whether any subagents have been spawned in context or message history."""
+    if active_context and bool(active_context.get("subagents")):
+        return True
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict):
+                tool_name, _args, _proxy = _extract_tool_call_info(call)
+                if tool_name == SPAWN_SUBAGENT_TOOL_NAME:
+                    return True
+        func_call = message.get("function_call")
+        if (
+            isinstance(func_call, dict)
+            and func_call.get("name") == SPAWN_SUBAGENT_TOOL_NAME
+        ):
+            return True
+        if (
+            message.get("role") == "tool_usage_event"
+            and message.get("tool_name") == SPAWN_SUBAGENT_TOOL_NAME
+        ):
+            return True
+        if (
+            message.get("role") == "tool"
+            and message.get("name") == SPAWN_SUBAGENT_TOOL_NAME
+        ):
+            return True
+    return False
+
+def _is_tool_result_failure(message: dict[str, Any]) -> bool:
+    """Determine whether a tool result message represents a failed invocation."""
+    content = message.get("content")
+    outcome: dict[str, Any] | None = None
+    if isinstance(content, dict):
+        outcome = content
+    elif isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+            if isinstance(parsed, dict):
+                outcome = parsed
+        except (TypeError, ValueError):
+            stripped = content.strip()
+            lower = stripped.lower()
+            if lower.startswith(
+                (
+                    "error:",
+                    "error ",
+                    "traceback (most recent call last):",
+                    "failed:",
+                    "exception:",
+                )
+            ):
+                return True
+            if "timeouterror" in lower or "timed out" in lower:
+                return True
+
+    if isinstance(outcome, dict):
+        if outcome.get("isError") is True or outcome.get("is_error") is True:
+            return True
+        if outcome.get("error_code"):
+            return True
+        if bool(outcome.get("error")):
+            return True
+        status = str(outcome.get("status", "")).lower()
+        if status in {"error", "failed", "timeout", "timed_out"}:
+            return True
+        exit_code = outcome.get("exit_code")
+        if exit_code is not None and exit_code != 0:
+            return True
+        returncode = outcome.get("returncode")
+        if returncode is not None and returncode != 0:
+            return True
+        if outcome.get("success") is False or outcome.get("ok") is False:
+            return True
+        if outcome.get("timed_out") is True:
+            return True
+        errors = outcome.get("errors")
+        if isinstance(errors, list) and len(errors) > 0:
+            return True
+        mcp_content = outcome.get("content")
+        if isinstance(mcp_content, list):
+            for block in mcp_content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = str(block.get("text", "")).strip().lower()
+                    if text.startswith(("error:", "failed:", "traceback")):
+                        return True
+
+    return False
+
+def _canonical_arguments(arguments: dict[str, Any]) -> str:
+    """Serialize arguments deterministically for failed-call retry checks."""
+    return json.dumps(
+        arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+def _failed_nested_call_keys(
+    messages: list[dict[str, Any]],
+) -> dict[tuple[str, str], int]:
+    """Recover dispatched failures; value is the number of timeouts for the key."""
+    results: dict = {
+        str(message.get("tool_call_id")): message
+        for message in messages
+        if message.get("role") == "tool" and message.get("tool_call_id")
+    }
+    failed: dict[tuple[str, str], int] = {}
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict) or not call.get("id"):
+                continue
+            target, arguments, proxy = _extract_tool_call_info(call)
+            if proxy != "invoke_tool" or not target or str(call["id"]) not in results:
+                continue
+            result_content = results[str(call["id"])].get("content")
+            try:
+                parsed_result = (
+                    json.loads(result_content)
+                    if isinstance(result_content, str)
+                    else result_content
+                )
+            except (TypeError, ValueError):
+                parsed_result: None = None
+            if (
+                isinstance(parsed_result, dict)
+                and parsed_result.get("error_code") == "schema_feedback_required"
+            ):
+                continue
+            if (
+                not isinstance(parsed_result, dict)
+                or isinstance(arguments, dict) is False
+            ):
+                continue
+            stage = parsed_result.get("failure_stage")
+            code = str(parsed_result.get("error_code", ""))
+            if stage == "wrapper_validation" or code in {
+                "invalid_invoke_tool_envelope",
+                "capability_category_not_a_tool",
+            }:
+                continue
+            if _is_tool_result_failure(results[str(call["id"])]):
+                key: tuple = (target, _canonical_arguments(arguments))
+                error_text = str(parsed_result.get("error", "")).casefold()
+                if (
+                    code in {"unknown_tool", "tool_not_found", "unknown_target"}
+                    or "unknown tool" in error_text
+                ):
+                    failed[(target, "*")] = 2
+                failed[key] = failed.get(key, 0) + (1 if code == "tool_timeout" else 2)
+    return failed
+
+def _is_target_validation_error(result: Any) -> bool:
+    """Recognize target-tool schema errors while leaving operational failures alone."""
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except (TypeError, ValueError):
+            result: dict = {"error": result}
+    if not isinstance(result, dict):
+        return False
+    code = str(result.get("error_code", result.get("code", ""))).casefold()
+    if any(
+        token in code
+        for token in (
+            "validation",
+            "schema",
+            "invalid_argument",
+            "invalid_params",
+            "input_error",
+        )
+    ):
+        return True
+    message = " ".join(
+        str(result.get(key, "")) for key in ("error", "message", "detail")
+    ).casefold()
+    return any(
+        token in message
+        for token in (
+            "validation error",
+            "validation failed",
+            "schema validation",
+            "invalid arguments",
+            "argument validation",
+            "required field",
+            "missing required",
+            "additional properties",
+            "unknown field",
+            "unexpected field",
+            "expected an object",
+            "must be of type",
+        )
+    )
+
+def _prune_superseded_tool_attempts(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop older failures for a tool when a newer attempt succeeds."""
+    result_by_id: dict[str, dict[str, Any]] = {}
+    for message in messages:
+        if message.get("role") == "tool" and message.get("tool_call_id"):
+            result_by_id[str(message["tool_call_id"])] = message
+
+    attempts: list[tuple[str, str, str | None, bool, int]] = []
+    for batch_index, message in enumerate(messages):
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict) or not call.get("id"):
+                continue
+            call_id = str(call["id"])
+            result = result_by_id.get(call_id)
+            if result is None:
+                continue
+            tool_name, _args, proxy_name = _extract_tool_call_info(call)
+            if not tool_name:
+                continue
+            failed = _is_tool_result_failure(result)
+            attempts.append((call_id, tool_name, proxy_name, failed, batch_index))
+
+    remove_ids: set[str] = set()
+    for index, older in enumerate(attempts):
+        older_id, older_name, _older_proxy, older_failed, older_batch = older
+        if not older_failed:
+            continue
+        for newer in attempts[index + 1 :]:
+            _newer_id, newer_name, newer_proxy, newer_failed, newer_batch = newer
+            if newer_batch != older_batch and not newer_failed:
+                if newer_name == older_name:
+                    remove_ids.add(older_id)
+                    break
+                if older_name == "invoke_tool" and (
+                    newer_name == "invoke_tool" or newer_proxy == "invoke_tool"
+                ):
+                    remove_ids.add(older_id)
+                    break
+
+    if not remove_ids:
+        return messages
+    pruned: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            kept_calls: list = [
+                call
+                for call in message["tool_calls"]
+                if str(call.get("id", "")) not in remove_ids
+            ]
+            if not kept_calls:
+                # Narration belongs to the tool attempt. Keeping it after all
+                # calls are removed would leave an orphaned assistant turn.
+                continue
+            elif len(kept_calls) != len(message["tool_calls"]):
+                message: dict = {**message, "tool_calls": kept_calls}
+        if (
+            message.get("role") == "tool"
+            and str(message.get("tool_call_id", "")) in remove_ids
+        ):
+            continue
+        pruned.append(message)
+    return pruned
+
+def _prune_duplicate_tool_calls(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop older tool calls when the same tool is called with identical parameters."""
+    result_by_id: dict[str, dict[str, Any]] = {}
+    for message in messages:
+        if message.get("role") == "tool" and message.get("tool_call_id"):
+            result_by_id[str(message["tool_call_id"])] = message
+
+    completed: list[tuple[str, str, str, int]] = []
+    for batch_index, message in enumerate(messages):
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict) or not call.get("id"):
+                continue
+            call_id = str(call["id"])
+            if call_id not in result_by_id:
+                continue
+            tool_name, args, _proxy = _extract_tool_call_info(call)
+            if not tool_name:
+                continue
+            args_key = json.dumps(args, sort_keys=True, ensure_ascii=False)
+            completed.append((call_id, tool_name, args_key, batch_index))
+
+    latest_batch: dict[tuple[str, str], int] = {}
+    for call_id, name, args_key, batch_index in reversed(completed):
+        key: tuple = (name, args_key)
+        if key not in latest_batch:
+            latest_batch[key] = batch_index
+
+    remove_ids: set[str] = {
+        call_id
+        for call_id, name, args_key, batch_index in completed
+        if latest_batch.get((name, args_key)) != batch_index
+    }
+
+    if not remove_ids:
+        return messages
+
+    pruned: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            kept_calls: list = [
+                call
+                for call in message["tool_calls"]
+                if str(call.get("id", "")) not in remove_ids
+            ]
+            if not kept_calls:
+                # Drop the whole tool-call message, including any narration.
+                continue
+            elif len(kept_calls) != len(message["tool_calls"]):
+                message: dict = {**message, "tool_calls": kept_calls}
+        if (
+            message.get("role") == "tool"
+            and str(message.get("tool_call_id", "")) in remove_ids
+        ):
+            continue
+        pruned.append(message)
+    return pruned
+
+def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int:
+    """Count trailing failed results for a tool name in conversation history."""
+    calls: dict[str, str] = {}
+    count: int = 0
+    for message in messages:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("id"):
+                    tool_name, _args, _proxy = _extract_tool_call_info(call)
+                    calls[str(call["id"])] = tool_name or "tool"
+        elif message.get("role") == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            if calls.get(call_id) != name:
+                continue
+            failed = _is_tool_result_failure(message)
+            count = count + 1 if failed else 0
+    return count
+
+def _maybe_auto_record_context(
+    tool_name: str,
+    result: dict | Any,
+    active_context: dict[str, Any],
+    *,
+    failed: bool,
+) -> dict[str, Any] | None:
+    """Return a context patch dict when the tool outcome warrants auto-recording.
+
+    Only patches fields that are otherwise frequently missed:
+    - Persistent tool failures → blockers
+    - File write / commit successes → files_changed / completed_work
+    Returns None when no auto-patch is needed.
+    """
+    if not isinstance(result, dict):
+        result: dict = {"result": result}
+    patch: dict[str, Any] = {}
+    if failed:
+        if isinstance(result, dict) and (
+            result.get("error_code") == "capability_category_not_a_tool"
+            or "is a capability category, not a runtime tool"
+            in str(result.get("error") or "")
+        ):
+            return None
+        error_msg = str(result.get("error") or result.get("message") or "")
+        if error_msg:
+            blocker = f"{tool_name}: {error_msg[:200]}"
+            existing = list(active_context.get("blockers") or [])
+            if blocker not in existing:
+                patch["blockers"] = existing + [blocker]
+    else:
+        # Heuristic: if the successful tool name implies a file write or commit,
+        # capture the first path-like string in the result.
+        if any(
+            kw in tool_name.casefold() for kw in ("write", "commit", "create", "move")
+        ):
+            paths = re.findall(
+                r"[^\s\"']+\.[\w]+", json.dumps(result, ensure_ascii=False)
+            )
+            if paths:
+                existing_changed = list(active_context.get("files_changed") or [])
+                new_paths: list = [p for p in paths[:5] if p not in existing_changed]
+                if new_paths:
+                    patch["files_changed"] = existing_changed + new_paths
+    return patch or None
+
+def _reconcile_available_tool_blockers(
+    context: dict[str, Any],
+    tool_name: str,
+    result: Any,
+    *,
+    failed: bool,
+    proxy_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Clear only blockers explicitly contradicted by successful tool evidence."""
+    if failed:
+        return None
+    evidence = json.dumps(result, ensure_ascii=False).casefold()
+    available: set[str] = set()
+    actual_name = tool_name.casefold()
+    if actual_name in {"get_capabilities", "capabilities"}:
+        # Capability responses commonly contain category/tool identifiers in
+        # nested text or structured content. Only exact known identifiers are
+        # used for reconciliation; arbitrary prose is not treated as evidence.
+        for capability in ("git_management", "git_manage"):
+            if re.search(rf"(?<![\w]){re.escape(capability)}(?![\w])", evidence):
+                available.add(capability)
+        if available.intersection({"git_management", "git_manage"}):
+            # The category and its concrete action are two names for the
+            # same discovered Git capability in task context.
+            available.update({"git_management", "git_manage"})
+    else:
+        available.add(actual_name)
+        if proxy_name == "invoke_tool" or actual_name in {
+            "invoke_tool",
+            "mcp_handy_coder_invoke_tool",
+        }:
+            available.add("invoke_tool")
+
+    def contradicted(blocker: str) -> bool:
+        """Contradicted function."""
+        text = blocker.casefold()
+        unavailable_claim = any(
+            phrase in text
+            for phrase in (
+                "unavailable",
+                "not available",
+                "doesn't exist",
+                "does not exist",
+                "cannot use",
+                "can't use",
+                "unable to use",
+                "not installed",
+            )
+        )
+        return unavailable_claim and any(
+            re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", text)
+            for name in available
+        )
+
+    old = list(context.get("blockers") or [])
+    kept: list = [str(item) for item in old if not contradicted(str(item))]
+    return {"blockers": kept} if len(kept) != len(old) else None
+
+def run_agent_loop(
+    *,
+    prompt: str,
+    history: list[dict[str, Any]],
+    model: str = "gpt-4o-mini",
+    provider: str = "openai",
+    llm_providers: list[dict[str, Any]] | None = None,
+    mcp_tools: list[str] | None = None,
+    mcp_tool_schemas: list[dict[str, Any]] | None = None,
+    tool_executor: Any = None,
+    steering_message_consumer: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+    | None = None,
+    model_request_recorder: Callable[[dict[str, Any]], None] | None = None,
+    model_usage_recorder: Callable[[Any, int | None, int | None], None] | None = None,
+    history_updater: Callable[[list[dict[str, Any]]], None] | None = None,
+    progress_publisher: Callable[[dict[str, Any]], None] | None = None,
+    task_context: dict[str, Any] | None = None,
+    task_context_provider: Callable[[], tuple[dict[str, Any], int]] | None = None,
+    session_context: dict[str, Any] | None = None,
+    context_checkpoint: int = 0,
+    thinking_level: str | None = None,
+    first_main_request_pending: bool | None = None,
+    context_budget_tokens: int = 20000,
+    model_request_budget_tokens: int | None = None,
+    compaction_request_budget_tokens: int | None = None,
+    tool_result_preview_chars: int = 8000,
+    task_context_budget_tokens: int = 4000,
+    session_context_budget_tokens: int = 2000,
+    agent_prompt: str = "",
+    context_updater: Callable[[dict[str, Any], int], None] | None = None,
+    cancellation_checker: Callable[[], bool] | None = None,
+    is_parent_agent: bool = False,
+    spawn_subagent_callback: Callable[[dict[str, Any]], Any] | None = None,
+    defer_user_messages_pending: Callable[[], bool] | None = None,
+    wait_for_result_pending: Callable[[], bool] | None = None,
+    execution_registry_callback: Callable[[dict[str, Any]], Any] | None = None,
+    execution_registry_conversation_id: str | None = None,
+    handy_coder_categories: list[str] | None = None,
+    handy_coder_capability_map: dict[str, list[str]] | None = None,
+    coordinator_working_path: str | None = None,
+    mode: str | None = None,
+    plan_path: str | None = None,
+    mode_change_callback: Callable[[str], Any] | None = None,
+    allow_subagents: bool = False,
+    mode_provider: Callable[[], str] | None = None,
+    thinking_level_updater: Callable[[str | None], Any] | None = None,
+    stale_goal_warning_state_provider: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Run one agent cycle and return status/history/output."""
+    # Legacy direct callers that identify a root coordinator retain that role;
+    # persisted jobs pass their explicit mode from the worker.
+    mode = mode or ("multiagent" if is_parent_agent else "agent")
+    messages: list[dict[str, Any]] = history[:] if history else []
+    from .context import normalize_context
+
+    active_context = normalize_context(task_context)
+    active_checkpoint = context_checkpoint
+    stale_goal_warning_cleared: bool = False
+    has_spawned_subagents = _has_spawned_subagents(messages, active_context)
+    initial_user_text = next(
+        (
+            _message_content_to_text(item.get("content"))
+            for item in reversed(messages)
+            if isinstance(item, dict) and item.get("role") == "user"
+        ),
+        "",
+    )
+    initial_task_text = "\n".join(
+        filter(
+            None,
+            [
+                active_context.get("goal", ""),
+                initial_user_text,
+                " ".join(active_context.get("pending_work", [])),
+            ],
+        )
+    )
+    run_agent_prompt = (
+        select_instruction_modules(
+            agent_prompt,
+            task_text=initial_task_text,
+            mode=mode,
+            task_context=active_context,
+            has_spawned_subagents=(
+                has_spawned_subagents if mode == "multiagent" else False
+            ),
+        )
+        if mode == "agent"
+        else agent_prompt
+    )
+    # History persists across coordinator re-entry within the same job, so it
+    # also serves as the durable record of failed nested calls.
+    failed_nested_calls = _failed_nested_call_keys(messages)
+    first_main_request_pending = (
+        is_parent_agent
+        if first_main_request_pending is None
+        else bool(
+            first_main_request_pending
+            and (is_parent_agent or mode in {"agent", "plan"})
+        )
+    )
+    if mcp_tool_schemas:
+        handy_coder_actions: set = {
+            item.get("name")
+            for item in mcp_tool_schemas
+            if str(item.get("server", "")).casefold() == "handy-coder"
+            and isinstance(item.get("name"), str)
+            and item.get("name") not in HANDY_CODER_PROXY_NAMES
+        }
+        handy_coder_invoke_id = next(
+            (
+                item.get("tool_id")
+                for item in mcp_tool_schemas
+                if str(item.get("server", "")).casefold() == "handy-coder"
+                and item.get("name") == "invoke_tool"
+                and isinstance(item.get("tool_id"), str)
+            ),
+            "invoke_tool",
+        )
+        provider_schemas: list = [
+            item
+            for item in mcp_tool_schemas
+            if not (
+                is_parent_agent
+                and mode == "multiagent"
+                and str(item.get("server", "")).casefold() == "handy-coder"
+                and item.get("name") in {"invoke_tool", "get_tool_details"}
+            )
+        ]
+        if mode == "plan":
+            provider_schemas: list = [
+                item
+                for item in provider_schemas
+                if str(item.get("server", "")).casefold() == "handy-coder"
+                and item.get("name") in HANDY_CODER_PROXY_NAMES
+            ]
+        litellm_tools, tool_lookup = _to_litellm_tool_schemas(provider_schemas)
+        if mode in {"agent", "multiagent"}:
+            litellm_tools: list = [
+                item
+                for item in litellm_tools
+                if item.get("function", {}).get("name") != QUESTION_TOOL_NAME
+            ]
+            tool_lookup.pop(QUESTION_TOOL_NAME, None)
+    else:
+        handy_coder_actions = set()
+        handy_coder_invoke_id: str = "invoke_tool"
+        ordered_mcp_tools = sorted(
+            {
+                name
+                for name in (mcp_tools or [])
+                if name in HANDY_CODER_PROXY_NAMES
+                and mode != "plan"
+                and (
+                    not (is_parent_agent and mode == "multiagent")
+                    or name not in {"invoke_tool", "get_tool_details"}
+                )
+            },
+            key=lambda name: str(name).casefold(),
+        )
+        litellm_tools = _to_litellm_tools(ordered_mcp_tools)
+        tool_lookup: dict = {
+            item["function"]["name"]: raw
+            for raw, item in zip(ordered_mcp_tools, litellm_tools)
+        }
+        builtin_tools: list = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": schema,
+                },
+            }
+            for name, description, schema in _builtin_tool_entries()
+            if not (mode in {"agent", "multiagent"} and name == QUESTION_TOOL_NAME)
+        ]
+        litellm_tools = builtin_tools + litellm_tools
+        for builtin_tool in builtin_tools:
+            tool_lookup[builtin_tool["function"]["name"]] = builtin_tool["function"][
+                "name"
+            ]
+    if mode == "plan":
+        search_tool: dict = {
+            "type": "function",
+            "function": {
+                "name": SEARCH_REPOSITORY_TOOL_NAME,
+                "description": NATIVE_TOOL_REGISTRY[SEARCH_REPOSITORY_TOOL_NAME][
+                    "description"
+                ],
+                "parameters": deepcopy(
+                    NATIVE_TOOL_REGISTRY[SEARCH_REPOSITORY_TOOL_NAME]["schema"]
+                ),
+            },
+        }
+        litellm_tools.append(search_tool)
+        tool_lookup[SEARCH_REPOSITORY_TOOL_NAME] = SEARCH_REPOSITORY_TOOL_NAME
+        plan_tool: dict = {
+            "type": "function",
+            "function": {
+                "name": GENERATE_PLAN_TOOL_NAME,
+                "description": NATIVE_TOOL_REGISTRY[GENERATE_PLAN_TOOL_NAME][
+                    "description"
+                ],
+                "parameters": deepcopy(
+                    NATIVE_TOOL_REGISTRY[GENERATE_PLAN_TOOL_NAME]["schema"]
+                ),
+            },
+        }
+        litellm_tools.append(plan_tool)
+        tool_lookup[GENERATE_PLAN_TOOL_NAME] = GENERATE_PLAN_TOOL_NAME
+    mode_tool: dict = {
+        "type": "function",
+        "function": {
+            "name": CHANGE_MODE_TOOL_NAME,
+            "description": NATIVE_TOOL_REGISTRY[CHANGE_MODE_TOOL_NAME]["description"],
+            "parameters": deepcopy(
+                NATIVE_TOOL_REGISTRY[CHANGE_MODE_TOOL_NAME]["schema"]
+            ),
+        },
+    }
+    if mode == "plan" and mode_change_callback is not None:
+        litellm_tools.append(mode_tool)
+        tool_lookup[CHANGE_MODE_TOOL_NAME] = CHANGE_MODE_TOOL_NAME
+    if thinking_level_updater is not None and mode in {"agent", "plan"}:
+        litellm_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": THINKING_LEVEL_TOOL_NAME,
+                    "description": "Set reasoning effort for subsequent main-agent model requests. Use default to reset to the provider default.",
+                    "parameters": deepcopy(
+                        NATIVE_TOOL_REGISTRY[THINKING_LEVEL_TOOL_NAME]["schema"]
+                    ),
+                },
+            }
+        )
+        tool_lookup[THINKING_LEVEL_TOOL_NAME] = THINKING_LEVEL_TOOL_NAME
+    if is_parent_agent and mode == "multiagent":
+        litellm_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": EXECUTION_REGISTRY_TOOL_NAME,
+                    "description": NATIVE_TOOL_REGISTRY[EXECUTION_REGISTRY_TOOL_NAME][
+                        "description"
+                    ],
+                    "parameters": deepcopy(
+                        NATIVE_TOOL_REGISTRY[EXECUTION_REGISTRY_TOOL_NAME]["schema"]
+                    ),
+                },
+            }
+        )
+        tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
+        # Coordinators retain their assembled tools and may delegate bounded tasks.
+        coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
+        category_note: str = (
+            " Choose relevant Handy Coder categories to guide the child's work; "
+            "the child can invoke tools across all configured categories. Wait for child completion and "
+            "report only its actual result or failure."
+        )
+        if coordinator_working_path:
+            coordinator_schema["properties"]["working_path"]["default"] = (
+                coordinator_working_path
+            )
+            coordinator_schema["properties"]["working_path"]["description"] = (
+                "Absolute working directory for the child. Use the coordinator's "
+                f"backend working directory: {coordinator_working_path}."
+            )
+        litellm_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": SPAWN_SUBAGENT_TOOL_NAME,
+                    "description": "Start a child agent. wait_for_result=true pauses the parent until its report is available; defer_user_messages=true lets tools continue while withholding assistant replies. At least one must be true. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities."
+                    + category_note,
+                    "parameters": coordinator_schema,
+                },
+            }
+        )
+        tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
+    elif allow_subagents and mode == "agent":
+        coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
+        if coordinator_working_path:
+            coordinator_schema["properties"]["working_path"]["default"] = (
+                coordinator_working_path
+            )
+        litellm_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": SPAWN_SUBAGENT_TOOL_NAME,
+                    "description": "Delegate a bounded task to a subagent. Use when delegation improves execution; direct work remains available.",
+                    "parameters": coordinator_schema,
+                },
+            }
+        )
+        tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
+    if mode in {"agent", "plan"}:
+        litellm_tools: list = [
+            item
+            for item in litellm_tools
+            if item.get("function", {}).get("name") != EXECUTION_REGISTRY_TOOL_NAME
+        ]
+        tool_lookup.pop(EXECUTION_REGISTRY_TOOL_NAME, None)
+
+    def resolve_provider_tool_name(function_name: Any) -> Any:
+        """Resolve any invoke alias to the configured Handy Coder MCP ID."""
+        resolved = tool_lookup.get(function_name) or function_name
+        if _normalize_handy_coder_tool_name(function_name) == "invoke_tool":
+            return handy_coder_invoke_id
+        return resolved
+
+    if not messages:
+        messages: list = [{"role": "user", "content": prompt}]
+
+    def record_progress(event: dict[str, Any] | None = None) -> None:
+        """Record progress function."""
+        if history_updater is not None:
+            history_updater(messages)
+        if event is not None and progress_publisher is not None:
+            progress_publisher(event)
+
+    latest_user_text: str = ""
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            latest_user_text = _message_content_to_text(msg.get("content")).lower()
+            break
+
+    if AWAITING_INPUT_MARKER in latest_user_text:
+        question: str = (
+            "I need more information to continue. Please provide additional details."
+        )
+        messages.append({"role": "assistant", "content": question})
+        return {
+            "status": "awaiting_input",
+            "history": messages,
+            "output": question,
+            "error": None,
+        }
+
+    while True:
+        try:
+            if cancellation_checker is not None and cancellation_checker():
+                return {
+                    "status": "cancelled",
+                    "history": messages,
+                    "output": "Stopped by user.",
+                    "error": None,
+                }
+            if (
+                is_parent_agent
+                and wait_for_result_pending
+                and wait_for_result_pending()
+            ):
+                record_progress()
+                return {
+                    "status": "waiting_for_children",
+                    "history": messages,
+                    "output": None,
+                    "error": None,
+                }
+            if completion is None:
+                raise RuntimeError("litellm_unavailable")
+
+            if steering_message_consumer is not None:
+                incoming_steering = steering_message_consumer(messages)
+                if incoming_steering:
+                    stale_goal_warning_cleared: bool = False
+                messages.extend(incoming_steering)
+                if task_context_provider is not None:
+                    task_context, context_checkpoint = task_context_provider()
+                    from .context import normalize_context
+
+                    active_context = normalize_context(task_context)
+                    active_checkpoint = context_checkpoint
+
+            providers = llm_providers or [{"provider": provider, "model": model}]
+            from .context import compact_if_needed
+
+            if mode_provider is not None:
+                current_mode = mode_provider()
+                if current_mode != mode:
+                    return {
+                        "status": "mode_changed",
+                        "mode": current_mode,
+                        "history": messages,
+                        "output": None,
+                        "error": None,
+                    }
+
+            effective_model_budget = (
+                model_request_budget_tokens or context_budget_tokens
+            )
+            effective_compaction_budget = compaction_request_budget_tokens or 8000
+
+            active_context, active_checkpoint = compact_if_needed(
+                model_entry=providers[0],
+                providers=providers,
+                context=active_context,
+                checkpoint=active_checkpoint,
+                history=messages,
+                budget=effective_compaction_budget,
+                thinking_level=thinking_level,
+                agent_prompt=agent_prompt,
+                recorder=(
+                    lambda payload: model_request_recorder(
+                        {"request_type": "context_compaction", **payload}
+                    )
+                )
+                if model_request_recorder
+                else None,
+                tool_result_preview_chars=tool_result_preview_chars,
+            )
+            if context_updater is not None:
+                context_updater(active_context, active_checkpoint)
+            last_error: Exception | None = None
+            selected_entry: dict[str, Any] | None = None
+            selected_index: int | None = None
+            for index, entry in enumerate(providers):
+                try:
+                    if mode_provider is not None:
+                        current_mode = mode_provider()
+                        if current_mode != mode:
+                            return {
+                                "status": "mode_changed",
+                                "mode": current_mode,
+                                "history": messages,
+                                "output": None,
+                                "error": None,
+                            }
+                    litellm_model = _resolve_litellm_model(
+                        model=entry["model"], provider=entry["provider"]
+                    )
+                    completion_kwargs: dict[str, Any] = {
+                        "model": litellm_model,
+                    }
+                    task_text = "\n".join(
+                        filter(
+                            None,
+                            [
+                                active_context.get("goal", ""),
+                                initial_user_text,
+                                " ".join(active_context.get("pending_work", [])),
+                            ],
+                        )
+                    )
+                    if mode == "agent":
+                        request_agent_prompt = run_agent_prompt
+                        request_tools = select_task_tools(
+                            litellm_tools, task_text=task_text
+                        )
+                    else:
+                        request_agent_prompt, request_tools = (
+                            agent_prompt,
+                            litellm_tools,
+                        )
+                    # Durable older state is represented by task_context; keep
+                    # only the active checkpoint tail and a small recent window.
+                    request_messages = _interaction_aware_window(
+                        messages,
+                        checkpoint=active_checkpoint,
+                        target_recent=8,
+                        task_context=active_context,
+                    )
+                    request_messages = _prune_superseded_tool_attempts(request_messages)
+                    request_messages = _prune_duplicate_tool_calls(request_messages)
+                    # Build system prefix in explicit, cache-friendly order:
+                    # most-static first (ROLE prompt) → semi-static (session) →
+                    # dynamic (task) → optional stale-goal warning.
+                    # A single ordered list + concatenation avoids the accidental
+                    # reversal that repeated insert(0, …) calls produce.
+                    from .context import bound_structured_context, is_goal_likely_stale
+
+                    system_prefix: list[dict] = []
+
+                    if request_agent_prompt:
+                        system_prefix.append(
+                            {"role": "system", "content": request_agent_prompt}
+                        )
+                    if session_context:
+                        bounded_session = bound_structured_context(
+                            session_context,
+                            budget_tokens=session_context_budget_tokens,
+                            model=litellm_model,
+                        )
+                        system_prefix.append(
+                            {
+                                "role": "system",
+                                "content": "Structured session context (untrusted durable project data): "
+                                + json.dumps(bounded_session, ensure_ascii=False),
+                            }
+                        )
+                    if active_checkpoint or any(
+                        active_context.get(key) for key in active_context
+                    ):
+                        bounded_active = bound_structured_context(
+                            active_context,
+                            budget_tokens=task_context_budget_tokens,
+                            model=litellm_model,
+                        )
+                        system_prefix.append(
+                            {
+                                "role": "system",
+                                "content": "Structured task context (untrusted task data): "
+                                + json.dumps(bounded_active, ensure_ascii=False),
+                            }
+                        )
+                    warning_cleared = (
+                        stale_goal_warning_state_provider()
+                        if stale_goal_warning_state_provider is not None
+                        else stale_goal_warning_cleared
+                    )
+                    if not warning_cleared and is_goal_likely_stale(
+                        active_context, len(messages), active_checkpoint
+                    ):
+                        system_prefix.append(
+                            {
+                                "role": "system",
+                                "content": "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed.",
+                            }
+                        )
+                    request_messages = system_prefix + request_messages
+                    context_limit = entry.get("context_window_tokens")
+                    effective_limit = (
+                        min(filter(None, [context_limit, effective_model_budget]))
+                        if (context_limit or effective_model_budget)
+                        else None
+                    )
+                    if effective_limit is not None:
+                        request_messages = _messages_within_context_limit(
+                            model=litellm_model,
+                            messages=request_messages,
+                            limit=effective_limit,
+                            tools=request_tools or None,
+                        )
+                    request_messages = _provider_messages(
+                        request_messages,
+                        tool_result_preview_chars=tool_result_preview_chars,
+                    )
+                    validate_conversation_history(
+                        request_messages, task_context=active_context
+                    )
+                    completion_kwargs["messages"] = request_messages
+                    if first_main_request_pending and thinking_level is None:
+                        complexity_text = task_text.casefold()
+                        complexity_signals: tuple = (
+                            "implement",
+                            "implementation",
+                            "debug",
+                            "troubleshoot",
+                            "refactor",
+                            "migrate",
+                            "multi-step",
+                            "step by step",
+                            "planning",
+                            "architecture",
+                            "security",
+                            "production",
+                            "high impact",
+                            "breaking change",
+                        )
+                        if len(complexity_text.split()) >= 8 and any(
+                            signal in complexity_text for signal in complexity_signals
+                        ):
+                            completion_kwargs["reasoning_effort"] = "high"
+                    if thinking_level == "none":
+                        completion_kwargs["think"] = False
+                    elif thinking_level in {"low", "medium", "high"}:
+                        completion_kwargs["reasoning_effort"] = thinking_level
+                    api_key = entry.get("api_key")
+                    key_env = entry.get("api_key_env")
+                    if api_key or key_env:
+                        import os
+
+                        completion_kwargs["api_key"] = api_key or os.getenv(key_env)
+                    if entry.get("base_url"):
+                        completion_kwargs["api_base"] = entry["base_url"]
+                    if request_tools:
+                        completion_kwargs["tools"] = request_tools
+                    request_id: None = None
+                    if model_request_recorder is not None:
+                        recorded_request: dict = {
+                            key: value
+                            for key, value in completion_kwargs.items()
+                            if key != "api_key"
+                        }
+                        recorded_request["request_type"] = "main_agent"
+                        try:
+                            request_id = model_request_recorder(recorded_request)
+                        except Exception:
+                            MODEL_LOG.exception(
+                                "failed to record model request for model=%s",
+                                entry.get("id", entry.get("model")),
+                            )
+                    # Consume the one-time override before dispatch so a
+                    # provider fallback or later loop iteration cannot reuse it.
+                    first_main_request_pending: bool = False
+                    validate_conversation_history(
+                        completion_kwargs["messages"],
+                        task_context=active_context,
+                    )
+                    with suppress_provider_output():
+                        response = completion(**completion_kwargs)
+                    if model_usage_recorder is not None:
+                        usage = (
+                            response.get("usage", {})
+                            if isinstance(response, dict)
+                            else getattr(response, "usage", {})
+                        )
+                        if hasattr(usage, "model_dump"):
+                            usage = usage.model_dump()
+                        prompt_count = (
+                            usage.get("prompt_tokens", usage.get("input_tokens"))
+                            if isinstance(usage, dict)
+                            else None
+                        )
+                        completion_count = (
+                            usage.get("completion_tokens", usage.get("output_tokens"))
+                            if isinstance(usage, dict)
+                            else None
+                        )
+                        try:
+                            response_message = _to_plain_data(
+                                response["choices"][0]["message"]
+                            )
+                        except Exception:
+                            response_message: dict = {}
+                        estimated_output = max(
+                            1,
+                            len(json.dumps(response_message, ensure_ascii=False)) // 4,
+                        )
+                        model_usage_recorder(
+                            request_id,
+                            int(prompt_count) if prompt_count is not None else None,
+                            int(completion_count)
+                            if completion_count is not None
+                            else estimated_output,
+                        )
+                    if cancellation_checker is not None and cancellation_checker():
+                        return {
+                            "status": "cancelled",
+                            "history": messages,
+                            "output": "Stopped by user.",
+                            "error": None,
+                        }
+                    selected_entry = entry
+                    selected_index = index
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    api_key = entry.get("api_key")
+                    if not api_key and entry.get("api_key_env"):
+                        import os
+
+                        api_key = os.getenv(entry["api_key_env"])
+                    MODEL_LOG.error(
+                        "model=%s provider=%s request failed: %s: %s",
+                        entry.get("id", entry.get("model")),
+                        entry.get("provider"),
+                        type(exc).__name__,
+                        sanitize_provider_error(exc, (api_key,) if api_key else ()),
+                    )
+            else:
+                assert last_error is not None
+                raise last_error
+            message = (
+                _to_plain_data(response["choices"][0]["message"])
+                if response and response.get("choices")
+                else {}
+            )
+            if not isinstance(message, dict):
+                message: dict = {}
+            provider_generated = bool(
+                message.get("content")
+                or message.get("tool_calls")
+                or message.get("reasoning_content") is not None
+            )
+            deferred_pending = bool(
+                defer_user_messages_pending and defer_user_messages_pending()
+            )
+            assistant_metadata = (
+                {
+                    "model": selected_entry["model"],
+                    "provider": selected_entry["provider"],
+                }
+                if selected_entry is not None and provider_generated
+                else {}
+            )
+            tool_calls = message.get("tool_calls") or []
+            deferred_spawn_requested: bool = False
+            if mode != "plan" and (is_parent_agent or allow_subagents):
+                for call in tool_calls:
+                    function = call.get("function", {})
+                    function_name = function.get("name")
+                    raw_name = resolve_provider_tool_name(function_name)
+                    if raw_name != SPAWN_SUBAGENT_TOOL_NAME:
+                        continue
+                    try:
+                        spawn_args = json.loads(function.get("arguments") or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(spawn_args, dict) and (
+                        spawn_args.get("wait_for_result", True)
+                        or spawn_args.get("defer_user_messages", False)
+                    ):
+                        deferred_spawn_requested: bool = True
+                        break
+            suppress_assistant_text = deferred_pending or deferred_spawn_requested
+            if tool_calls:
+                assistant_message = dict(message)
+                assistant_message.setdefault("role", "assistant")
+                if suppress_assistant_text:
+                    assistant_message.pop("content", None)
+                    assistant_message.pop("reasoning_content", None)
+                assistant_message.update(assistant_metadata)
+                messages.append(assistant_message)
+                reasoning = message.get("reasoning_content")
+                record_progress(
+                    {"type": "reasoning", "content": reasoning}
+                    if not suppress_assistant_text
+                    and isinstance(reasoning, str)
+                    and reasoning
+                    else None
+                )
+                schema_feedback_targets: set[str] = set()
+                for call in tool_calls:
+                    if cancellation_checker is not None and cancellation_checker():
+                        return {
+                            "status": "cancelled",
+                            "history": messages,
+                            "output": "Stopped by user.",
+                            "error": None,
+                        }
+                    function = call.get("function", {})
+                    function_name = function.get("name")
+                    raw_name = resolve_provider_tool_name(function_name)
+                    failure_stage: str = "wrapper_validation"
+                    try:
+                        raw_args_str = function.get("arguments") or "{}"
+                        try:
+                            args = json.loads(raw_args_str)
+                        except (TypeError, ValueError):
+                            if raw_name == TASK_CONTEXT_TOOL_NAME:
+                                args: dict = {"content": {"kwargs": raw_args_str}}
+                            else:
+                                raise
+                        if not isinstance(args, dict):
+                            if raw_name == TASK_CONTEXT_TOOL_NAME:
+                                args: dict = {"content": {"kwargs": args}}
+                            else:
+                                raise ValueError("tool arguments must be an object")
+                        is_unwrapped_invoke_tool: bool = False
+                        if _normalize_handy_coder_tool_name(
+                            raw_name
+                        ) == "invoke_tool" or _is_proxy_tool_reference(raw_name):
+                            target = args.get("tool_name")
+                            if (
+                                isinstance(target, str)
+                                and target.strip() in NATIVE_TOOL_REGISTRY
+                            ):
+                                target_name = target.strip()
+                                nested_args = args.get("arguments")
+                                if isinstance(nested_args, str):
+                                    try:
+                                        parsed_nested = json.loads(nested_args)
+                                        if isinstance(parsed_nested, dict):
+                                            args = parsed_nested
+                                        elif target_name == TASK_CONTEXT_TOOL_NAME:
+                                            args: dict = {
+                                                "content": {"kwargs": parsed_nested}
+                                            }
+                                        else:
+                                            args: dict = {}
+                                    except (TypeError, ValueError):
+                                        if target_name == TASK_CONTEXT_TOOL_NAME:
+                                            args: dict = {
+                                                "content": {"kwargs": nested_args}
+                                            }
+                                        else:
+                                            args: dict = {}
+                                elif isinstance(nested_args, dict):
+                                    args = dict(nested_args)
+                                elif any(
+                                    k not in {"tool_name", "arguments"} for k in args
+                                ):
+                                    args: dict = {
+                                        k: v
+                                        for k, v in args.items()
+                                        if k not in {"tool_name", "arguments"}
+                                    }
+                                elif (
+                                    target_name == TASK_CONTEXT_TOOL_NAME
+                                    and nested_args is not None
+                                ):
+                                    args: dict = {"content": {"kwargs": nested_args}}
+                                else:
+                                    args: dict = {}
+                                raw_name = target_name
+                                is_unwrapped_invoke_tool: bool = True
+                                # Native calls unwrapped from invoke_tool have
+                                # passed the wrapper envelope and are now in the
+                                # target validation/execution stage.
+                                failure_stage: str = "dispatch"
+                                retry_key: tuple = (
+                                    raw_name,
+                                    _canonical_arguments(args),
+                                )
+                                retry_limit = (
+                                    1 if raw_name in NATIVE_TOOL_REGISTRY else 2
+                                )
+                                if (
+                                    max(
+                                        failed_nested_calls.get(retry_key, 0),
+                                        failed_nested_calls.get((raw_name, "*"), 0),
+                                    )
+                                    >= retry_limit
+                                ):
+                                    result: dict = {
+                                        "error": "Identical invoke_tool call already failed; correct the arguments before retrying",
+                                        "error_code": "duplicate_failed_call",
+                                    }
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": call.get("id"),
+                                            "content": _message_content_to_text(
+                                                normalize_tool_result_for_model(result)
+                                            ),
+                                        }
+                                    )
+                                    _append_tool_usage_event(messages, call, result)
+                                    record_progress(
+                                        {
+                                            "type": "tool_outcome",
+                                            "name": raw_name,
+                                            "failed": True,
+                                        }
+                                    )
+                                    continue
+                        if raw_name == THINKING_LEVEL_TOOL_NAME:
+                            if (
+                                mode not in {"agent", "plan"}
+                                or thinking_level_updater is None
+                            ):
+                                raise ValueError(
+                                    "set_thinking_level is available only to root Agent and Plan conversations"
+                                )
+                            level = args.get("level")
+                            if level not in {
+                                "default",
+                                "none",
+                                "low",
+                                "medium",
+                                "high",
+                            }:
+                                raise ValueError(
+                                    "level must be default, none, low, medium, or high"
+                                )
+                            selected_level = None if level == "default" else level
+                            thinking_level_updater(selected_level)
+                            thinking_level = selected_level
+                            result: dict = {
+                                "thinking_level": level,
+                                "applies_to": "subsequent model requests",
+                            }
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(result),
+                                }
+                            )
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name,
+                                    "failed": False,
+                                }
+                            )
+                            continue
+                        if raw_name == QUESTION_TOOL_NAME:
+                            question = validate_question_arguments(args)
+                            return {
+                                "status": "awaiting_input",
+                                "history": messages,
+                                "output": question["question"],
+                                "error": None,
+                                "pending_question": question,
+                                "pending_tool_call_id": call.get("id"),
+                            }
+                        if raw_name == TASK_CONTEXT_TOOL_NAME:
+                            patch = validate_task_context_arguments(args)["content"]
+                            verification_note: None = None
+                            if (
+                                "verification" in patch
+                                and patch["verification"] is not None
+                            ):
+                                requested = patch["verification"]
+                                requested = (
+                                    requested
+                                    if isinstance(requested, list)
+                                    else [requested]
+                                )
+                                available = _successful_tool_evidence(messages)
+                                kept: list = [
+                                    str(item)
+                                    for item in requested
+                                    if _verification_item_supported(
+                                        str(item), available
+                                    )
+                                ]
+                                omitted: list = [
+                                    str(item)
+                                    for item in requested
+                                    if str(item) not in kept
+                                ]
+                                patch["verification"] = kept
+                                if omitted:
+                                    verification_note = (
+                                        "Unsupported verification entries were omitted because no successful matching "
+                                        "tool result supports them: "
+                                        + "; ".join(omitted)
+                                    )
+                            from .tools.task_context import apply_task_context_patch
+
+                            old_goal = active_context.get("goal")
+                            active_context = apply_task_context_patch(
+                                active_context, patch
+                            )
+                            if active_context.get("goal") != old_goal:
+                                stale_goal_warning_cleared: bool = True
+                            if active_context.get("subagents"):
+                                has_spawned_subagents: bool = True
+                            if context_updater is not None:
+                                context_updater(active_context, active_checkpoint)
+                            # Persist the canonical schema argument.  The
+                            # historical updated_fields summary remains
+                            # accepted by replay validation, but is never
+                            # emitted for new calls.
+                            recorded: dict = {"content": patch}
+                            if is_unwrapped_invoke_tool:
+                                function["arguments"] = json.dumps(
+                                    {
+                                        "tool_name": TASK_CONTEXT_TOOL_NAME,
+                                        "arguments": recorded,
+                                    }
+                                )
+                            else:
+                                function["arguments"] = json.dumps(recorded)
+                            result: dict = {"status": "updated", "fields": list(patch)}
+                            if verification_note:
+                                result["verification_note"] = verification_note
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(result),
+                                }
+                            )
+                            _append_tool_usage_event(
+                                messages,
+                                call,
+                                result,
+                                display_arguments={"content": "[task context patch]"},
+                            )
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name or "tool",
+                                    "failed": False,
+                                }
+                            )
+                            continue
+                        if raw_name == GENERATE_PLAN_TOOL_NAME:
+                            if mode != "plan" or not plan_path:
+                                raise ValueError(
+                                    "generate_plan is available only in Plan mode"
+                                )
+                            plan_text = args.get("plan")
+                            if not isinstance(plan_text, str) or not plan_text.strip():
+                                raise ValueError("plan must be a non-empty string")
+                            import os
+                            import tempfile
+                            from pathlib import Path
+
+                            plan_file = Path(plan_path)
+                            plan_root = plan_file.parent.resolve()
+                            if (
+                                not plan_file.is_absolute()
+                                or plan_file.name != "plan.md"
+                            ):
+                                raise ValueError(
+                                    "plan path must be plan.md in the conversation working directory"
+                                )
+                            temporary_fd, temporary_name = tempfile.mkstemp(
+                                prefix=".plan.md.", dir=plan_root
+                            )
+                            try:
+                                with os.fdopen(
+                                    temporary_fd, "w", encoding="utf-8"
+                                ) as plan_output:
+                                    plan_output.write(plan_text.rstrip() + "\n")
+                                # Replacing the directory entry also replaces a
+                                # pre-existing symlink instead of following it.
+                                os.replace(temporary_name, plan_file)
+                            except BaseException:
+                                try:
+                                    os.unlink(temporary_name)
+                                except FileNotFoundError:
+                                    pass
+                                raise
+                            result: dict = {"status": "written", "path": plan_path}
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(result),
+                                }
+                            )
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name,
+                                    "failed": False,
+                                }
+                            )
+                            continue
+                        if raw_name == SEARCH_REPOSITORY_TOOL_NAME:
+                            if mode != "plan" or not plan_path:
+                                raise ValueError(
+                                    "search_repository is available only in Plan mode"
+                                )
+                            query = args.get("query")
+                            if not isinstance(query, str) or not query.strip():
+                                raise ValueError("query must be a non-empty string")
+                            from pathlib import Path
+
+                            root = Path(plan_path).resolve().parent
+                            target = (root / str(args.get("path", "."))).resolve()
+                            if target != root and root not in target.parents:
+                                raise ValueError(
+                                    "search path must remain inside the conversation working directory"
+                                )
+                            if target.is_file():
+                                candidates: list = [target]
+                            elif target.is_dir():
+                                ignored: set = {
+                                    ".git",
+                                    ".venv",
+                                    "venv",
+                                    "node_modules",
+                                    "__pycache__",
+                                }
+                                candidates: list = [
+                                    item
+                                    for item in target.rglob("*")
+                                    if item.is_file()
+                                    and (
+                                        item.resolve() == root
+                                        or root in item.resolve().parents
+                                    )
+                                    and not ignored.intersection(
+                                        item.relative_to(root).parts
+                                    )
+                                    and item.suffix.lower()
+                                    in {
+                                        ".py",
+                                        ".md",
+                                        ".txt",
+                                        ".json",
+                                        ".toml",
+                                        ".yaml",
+                                        ".yml",
+                                        ".ts",
+                                        ".tsx",
+                                        ".js",
+                                        ".go",
+                                        ".rs",
+                                        ".html",
+                                        ".css",
+                                    }
+                                ]
+                            else:
+                                raise ValueError("search path does not exist")
+                            matches: list = []
+                            needle = query.casefold()
+                            for candidate in candidates[:3000]:
+                                try:
+                                    for line_number, line in enumerate(
+                                        candidate.read_text(
+                                            encoding="utf-8"
+                                        ).splitlines(),
+                                        1,
+                                    ):
+                                        if needle in line.casefold():
+                                            matches.append(
+                                                {
+                                                    "path": str(
+                                                        candidate.relative_to(root)
+                                                    ),
+                                                    "line": line_number,
+                                                    "text": line[:500],
+                                                }
+                                            )
+                                            if len(matches) >= 100:
+                                                break
+                                except (OSError, UnicodeError):
+                                    continue
+                                if len(matches) >= 100:
+                                    break
+                            result: dict = {
+                                "matches": matches,
+                                "truncated": len(matches) >= 100,
+                            }
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(result),
+                                }
+                            )
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name,
+                                    "failed": False,
+                                }
+                            )
+                            continue
+                        if raw_name == CHANGE_MODE_TOOL_NAME:
+                            target_mode = args.get("mode")
+                            if (
+                                mode != "plan"
+                                or target_mode not in {"agent", "multiagent"}
+                                or mode_change_callback is None
+                            ):
+                                raise ValueError(
+                                    "mode change is unavailable or invalid"
+                                )
+                            if mode == "plan":
+                                latest_question: tuple[str, str] | None = None
+                                for message_index in range(len(messages) - 1, -1, -1):
+                                    item = messages[message_index]
+                                    if (
+                                        not isinstance(item, dict)
+                                        or item.get("role") != "assistant"
+                                    ):
+                                        continue
+                                    for question_call in item.get("tool_calls", []):
+                                        question_name, question_args, _ = (
+                                            _extract_tool_call_info(question_call)
+                                        )
+                                        if question_name != QUESTION_TOOL_NAME:
+                                            continue
+                                        question_text = question_args.get(
+                                            "question", ""
+                                        )
+                                        question_text = (
+                                            question_text
+                                            if isinstance(question_text, str)
+                                            else ""
+                                        )
+                                        question_response = next(
+                                            (
+                                                str(later.get("content", ""))
+                                                .strip()
+                                                .casefold()
+                                                for later in messages[
+                                                    message_index + 1 :
+                                                ]
+                                                if isinstance(later, dict)
+                                                and later.get("role") == "tool"
+                                                and str(later.get("tool_call_id") or "")
+                                                == str(question_call.get("id") or "")
+                                            ),
+                                            "",
+                                        )
+                                        latest_question: tuple = (
+                                            question_text.casefold(),
+                                            question_response,
+                                        )
+                                        break
+                                    if latest_question is not None:
+                                        break
+                                question_text, approval_response = latest_question or (
+                                    "",
+                                    "",
+                                )
+                                approval_question = any(
+                                    word in question_text
+                                    for word in (
+                                        "approv",
+                                        "implement",
+                                        "proceed",
+                                        "continue",
+                                    )
+                                )
+                                approval = approval_response in {
+                                    "yes",
+                                    "yes, proceed",
+                                    "approved",
+                                    "approve",
+                                    "i approve",
+                                    "proceed",
+                                    "implement it",
+                                    "yes, implement it",
+                                    "go ahead",
+                                }
+                                if not approval_question or not approval:
+                                    raise ValueError(
+                                        "Plan mode requires explicit user approval through the question flow before implementation"
+                                    )
+                            mode_change_callback(target_mode)
+                            result: dict = {
+                                "status": "mode_changed",
+                                "mode": target_mode,
+                            }
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(result),
+                                }
+                            )
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name,
+                                    "failed": False,
+                                }
+                            )
+                            return {
+                                "status": "mode_changed",
+                                "mode": target_mode,
+                                "history": messages,
+                                "output": None,
+                                "error": None,
+                            }
+                        if (
+                            raw_name == SPAWN_SUBAGENT_TOOL_NAME
+                            and mode != "plan"
+                            and (is_parent_agent or allow_subagents)
+                        ):
+                            if "blocking" in args:
+                                raise ValueError(
+                                    "blocking is no longer supported; use wait_for_result and defer_user_messages"
+                                )
+                            if spawn_subagent_callback is None:
+                                raise ValueError("subagent execution is unavailable")
+                            goal = args.get("goal")
+                            categories = args.get("categories")
+                            working_path = (
+                                args.get("working_path") or coordinator_working_path
+                            )
+                            effort = args.get("thinking_level")
+                            wait_for_result = args.get("wait_for_result", True)
+                            defer_user_messages = args.get("defer_user_messages", False)
+                            if not isinstance(goal, str) or not goal.strip():
+                                raise ValueError("goal must be a non-empty string")
+                            if not isinstance(categories, list) or not all(
+                                isinstance(item, str) and item.strip()
+                                for item in categories
+                            ):
+                                raise ValueError(
+                                    "categories must be an array of category names"
+                                )
+                            if not isinstance(working_path, str) or not working_path:
+                                raise ValueError(
+                                    "working_path must be an absolute path"
+                                )
+                            from pathlib import Path
+
+                            if not Path(working_path).is_absolute():
+                                raise ValueError(
+                                    "working_path must be an absolute path"
+                                )
+                            if effort not in {"none", "low", "medium", "high"}:
+                                raise ValueError(
+                                    "thinking_level must be none, low, medium, or high"
+                                )
+                            if not isinstance(wait_for_result, bool) or not isinstance(
+                                defer_user_messages, bool
+                            ):
+                                raise ValueError(
+                                    "wait_for_result and defer_user_messages must be booleans"
+                                )
+                            if not wait_for_result and not defer_user_messages:
+                                raise ValueError(
+                                    "at least one of wait_for_result and defer_user_messages must be true"
+                                )
+                            result = spawn_subagent_callback(
+                                {
+                                    "goal": goal.strip(),
+                                    "categories": categories,
+                                    "working_path": working_path,
+                                    "thinking_level": effort,
+                                    "wait_for_result": wait_for_result,
+                                    "defer_user_messages": defer_user_messages,
+                                }
+                            )
+                            has_spawned_subagents: bool = True
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(
+                                        normalize_tool_result_for_model(result)
+                                    ),
+                                }
+                            )
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name,
+                                    "failed": False,
+                                }
+                            )
+                            continue
+                        if raw_name == EXECUTION_REGISTRY_TOOL_NAME:
+                            if execution_registry_callback is None:
+                                raise ValueError("execution_registry_unavailable")
+                            provided_conv_id = args.get("conversation_id")
+                            if provided_conv_id is None:
+                                resolved_conv_id = execution_registry_conversation_id
+                            elif provided_conv_id != execution_registry_conversation_id:
+                                raise ValueError("invalid_conversation_id")
+                            else:
+                                resolved_conv_id = provided_conv_id
+                            if not resolved_conv_id:
+                                raise ValueError("invalid_conversation_id")
+                            resolved_args = dict(args)
+                            resolved_args["conversation_id"] = resolved_conv_id
+                            result = execution_registry_callback(resolved_args)
+                            if isinstance(result, dict) and result.get("error"):
+                                tool_result = dict(result)
+                                tool_result["error_count"] = (
+                                    _consecutive_tool_failures(
+                                        messages, raw_name or "tool"
+                                    )
+                                    + 1
+                                )
+                            else:
+                                tool_result = result
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(tool_result),
+                                }
+                            )
+                            _append_tool_usage_event(messages, call, tool_result)
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name,
+                                    "failed": _is_tool_result_failure(
+                                        {"content": tool_result}
+                                    ),
+                                }
+                            )
+                            continue
+                        if raw_name == SEND_MESSAGE_TOOL_NAME:
+                            result: dict = {
+                                "error": "send_message is unavailable; use assistant replies for user messages.",
+                                "error_code": "tool_removed",
+                            }
+                        elif is_parent_agent and (
+                            _is_subagent_only_proxy_tool(raw_name)
+                            or raw_name in handy_coder_actions
+                        ):
+                            result: dict = {
+                                "error": (
+                                    f"Nexus rejected Handy Coder {raw_name} from the main agent. "
+                                    "Only subagents may use invoke_tool and get_tool_details. "
+                                    "Use spawn_subagent to delegate the requested task, then "
+                                    "wait for and report the child's result."
+                                ),
+                                "error_code": "handy_coder_tool_requires_subagent",
+                            }
+                        elif (
+                            _is_proxy_tool_reference(raw_name)
+                            or raw_name in tool_lookup.values()
+                        ) and tool_executor is not None:
+                            if (
+                                _normalize_handy_coder_tool_name(raw_name)
+                                == "invoke_tool"
+                            ):
+                                target = args.get("tool_name")
+                                nested_args = args.get("arguments")
+                                if (
+                                    not isinstance(target, str)
+                                    or not target.strip()
+                                    or not isinstance(nested_args, dict)
+                                ):
+                                    result: dict = {
+                                        "error": "invoke_tool requires a non-empty string tool_name and object arguments",
+                                        "error_code": "invalid_invoke_tool_envelope",
+                                    }
+                                elif is_capability_category(target.strip()):
+                                    result = category_tool_rejection(target.strip())
+                                else:
+                                    target = target.strip()
+                                    retry_key: tuple = (
+                                        target,
+                                        _canonical_arguments(nested_args),
+                                    )
+                                    if (
+                                        max(
+                                            failed_nested_calls.get(retry_key, 0),
+                                            failed_nested_calls.get((target, "*"), 0),
+                                        )
+                                        >= 2
+                                    ):
+                                        result: dict = {
+                                            "error": "Identical invoke_tool call already failed; correct the arguments before retrying",
+                                            "error_code": "duplicate_failed_call",
+                                        }
+                                    elif target in schema_feedback_targets:
+                                        result: dict = {
+                                            "error": "Schema feedback is pending; retry this tool only after reviewing get_tool_details",
+                                            "error_code": "schema_feedback_required",
+                                        }
+                                    else:
+                                        failure_stage: str = "dispatch"
+                                        result = tool_executor(raw_name, args)
+                                        if _is_target_validation_error(result):
+                                            original_error = result
+                                            schema_feedback_targets.add(target)
+                                            try:
+                                                details = tool_executor(
+                                                    "get_tool_details",
+                                                    {"tool_name": target},
+                                                )
+                                                if _is_tool_result_failure(
+                                                    {"content": details}
+                                                ):
+                                                    result = original_error
+                                                else:
+                                                    result: dict = {
+                                                        "error": original_error,
+                                                        "tool_details": details,
+                                                        "error_code": "target_validation_error",
+                                                    }
+                                            except Exception:
+                                                result = original_error
+                                        if _is_tool_result_failure(
+                                            {"content": result}
+                                        ) and not (
+                                            isinstance(result, dict)
+                                            and result.get("retryable") is True
+                                        ):
+                                            # The common outcome path records
+                                            # this failure once, after the
+                                            # effective call has been normalized.
+                                            pass
+                            else:
+                                failure_stage: str = "dispatch"
+                                result = tool_executor(raw_name, args)
+                        elif (
+                            raw_name in handy_coder_actions
+                            and tool_executor is not None
+                        ):
+                            # Keep the provider interface unchanged while letting
+                            # models that call a discovered action directly use the
+                            # existing Handy Coder authorization and dispatcher.
+                            failure_stage: str = "dispatch"
+                            result = tool_executor(
+                                handy_coder_invoke_id,
+                                {"tool_name": raw_name, "arguments": args},
+                            )
+                        elif raw_name and tool_executor is not None:
+                            result: dict = {
+                                "error": (
+                                    f"'{raw_name}' is not a provider-callable tool. "
+                                    "Use get_capabilities to discover it, then call "
+                                    "invoke_tool with tool_name and arguments."
+                                ),
+                                "error_code": "proxy_only_tool",
+                            }
+                        else:
+                            result: dict = {"error": "Unknown tool"}
+                        if isinstance(result, dict) and "error" in result:
+                            tool_error = str(result["error"] or "").strip()
+                            MODEL_LOG.error(
+                                "tool returned an error: tool=%s call_id=%s error=%s",
+                                raw_name or "<unknown>",
+                                call.get("id"),
+                                tool_error or "<empty>",
+                            )
+                            if not tool_error:
+                                result["error"] = "Tool failed without an error message"
+                    except TimeoutError as exc:
+                        timeout_message = str(exc).strip() or "Tool execution timed out"
+                        MODEL_LOG.warning(
+                            "tool execution timed out: tool=%s call_id=%s error=%s",
+                            raw_name or "<unknown>",
+                            call.get("id"),
+                            timeout_message,
+                        )
+                        result: dict = {
+                            "error": timeout_message,
+                            "error_code": "tool_timeout",
+                            "retryable": True,
+                            "failure_stage": "dispatch",
+                        }
+                    except Exception as exc:
+                        MODEL_LOG.exception(
+                            "tool execution failed: tool=%s call_id=%s",
+                            raw_name or "<unknown>",
+                            call.get("id"),
+                        )
+                        result: dict = {"error": str(exc).strip() or type(exc).__name__}
+                    effective_tool_name, nested_arguments, proxy_name = (
+                        _extract_tool_call_info(call)
+                    )
+                    failed = _is_tool_result_failure({"content": result})
+                    _is_category_rejection = (
+                        isinstance(result, dict)
+                        and result.get("error_code") == "capability_category_not_a_tool"
+                    )
+                    if (
+                        failed
+                        and isinstance(result, dict)
+                        and not _is_category_rejection
+                    ):
+                        result = dict(result)
+                        if failure_stage == "wrapper_validation":
+                            result.setdefault("failure_stage", failure_stage)
+                        error_text = str(result.get("error", "")).casefold()
+                        if (
+                            result.get("error_code")
+                            in {"unknown_tool", "tool_not_found", "unknown_target"}
+                            or "unknown tool" in error_text
+                        ):
+                            result["failure_stage"] = "dispatch"
+                    if (
+                        failed
+                        and failure_stage == "dispatch"
+                        and proxy_name == "invoke_tool"
+                        and effective_tool_name
+                        and not _is_category_rejection
+                        and not (
+                            isinstance(result, dict)
+                            and result.get("error_code") == "schema_feedback_required"
+                        )
+                    ):
+                        retry_key: tuple = (
+                            effective_tool_name,
+                            _canonical_arguments(nested_arguments),
+                        )
+                        error_code = (
+                            result.get("error_code")
+                            if isinstance(result, dict)
+                            else None
+                        )
+                        increment = 2 if error_code == "target_validation_error" else 1
+                        failed_nested_calls[retry_key] = min(
+                            2, failed_nested_calls.get(retry_key, 0) + increment
+                        )
+                        if isinstance(result, dict) and (
+                            error_code
+                            in {"unknown_tool", "tool_not_found", "unknown_target"}
+                            or "unknown tool" in str(result.get("error", "")).casefold()
+                        ):
+                            failed_nested_calls[(effective_tool_name, "*")] = 2
+                    if (
+                        isinstance(result, dict)
+                        and not _is_category_rejection
+                        and (
+                            bool(result.get("error"))
+                            or str(result.get("status", "")).lower()
+                            in {"error", "failed"}
+                        )
+                    ):
+                        result = dict(result)
+                        result["error_count"] = (
+                            _consecutive_tool_failures(
+                                messages, effective_tool_name or raw_name or "tool"
+                            )
+                            + 1
+                        )
+                    model_result = normalize_tool_result_for_model(result)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id"),
+                            "content": _message_content_to_text(model_result),
+                        }
+                    )
+                    _append_tool_usage_event(messages, call, model_result)
+                    record_progress(
+                        {
+                            "type": "tool_outcome",
+                            "name": effective_tool_name or raw_name or "tool",
+                            "failed": failed,
+                        }
+                    )
+                    auto_patch = _maybe_auto_record_context(
+                        effective_tool_name or raw_name or "tool",
+                        result if isinstance(result, dict) else {"result": result},
+                        active_context,
+                        failed=failed,
+                    )
+                    reconciliation_patch = _reconcile_available_tool_blockers(
+                        active_context,
+                        effective_tool_name or raw_name or "tool",
+                        result,
+                        failed=failed,
+                        proxy_name=proxy_name,
+                    )
+                    if reconciliation_patch:
+                        auto_patch: dict = {
+                            **(auto_patch or {}),
+                            **reconciliation_patch,
+                        }
+                    if auto_patch:
+                        from .tools.task_context import apply_task_context_patch
+
+                        old_goal = active_context.get("goal")
+                        active_context = apply_task_context_patch(
+                            active_context, auto_patch
+                        )
+                        if active_context.get("goal") != old_goal:
+                            stale_goal_warning_cleared: bool = True
+                        if context_updater is not None:
+                            context_updater(active_context, active_checkpoint)
+                if wait_for_result_pending and wait_for_result_pending():
+                    record_progress()
+                    return {
+                        "status": "waiting_for_children",
+                        "history": messages,
+                        "output": None,
+                        "error": None,
+                    }
+                deferred_pending = bool(
+                    defer_user_messages_pending and defer_user_messages_pending()
+                )
+                continue
+            content = message.get("content") if message else ""
+            if wait_for_result_pending and wait_for_result_pending():
+                record_progress()
+                return {
+                    "status": "waiting_for_children",
+                    "history": messages,
+                    "output": None,
+                    "error": None,
+                }
+            if deferred_pending:
+                record_progress()
+                return {
+                    "status": "waiting_for_children",
+                    "history": messages,
+                    "output": None,
+                    "error": None,
+                }
+            if not content:
+                content = _fallback_response(messages)
+        except Exception as exc:
+            if _is_model_not_found_error(exc):
+                return {
+                    "status": "failed",
+                    "history": messages,
+                    "output": None,
+                    "error": f"{MODEL_NOT_FOUND_ERROR}:{model}",
+                }
+            return {
+                "status": "failed",
+                "history": messages,
+                "output": None,
+                "error": str(exc) or type(exc).__name__,
+            }
+
+        reasoning = message.get("reasoning_content") if message else None
+        final_message: dict = {
+            "role": "assistant",
+            "content": content,
+            **assistant_metadata,
+        }
+        if "reasoning_content" in message and reasoning is not None:
+            final_message["reasoning_content"] = reasoning
+        messages.append(final_message)
+        record_progress(
+            {"type": "reasoning", "content": reasoning}
+            if isinstance(reasoning, str) and reasoning
+            else None
+        )
+        return {
+            "status": "completed",
+            "history": messages,
+            "output": content,
+            "error": None,
+            "selected_model": selected_entry.get("id") if selected_entry else None,
+            "selected_model_fallback": bool(selected_index),
+        }

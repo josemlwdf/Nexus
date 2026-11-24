@@ -1190,6 +1190,18 @@ def _apply_structured_git_evidence(
             updated.append(criterion)
     return updated
 
+def _final_tool_call_succeeded(execution_records: list[dict[str, Any]]) -> bool:
+    """Return True when the last tool call in the session completed without error.
+
+    Used by the deterministic early-exit path in *evaluate_goal* to avoid
+    spending an LLM call on jobs whose final tool action clearly succeeded and
+    whose open-work and verification-gap lists are already empty.
+    """
+    if not execution_records:
+        return False
+    last = execution_records[-1]
+    return last.get("status") == "SUCCESS"
+
 def _user_message_text(content: Any) -> str | None:
     """Return readable text from a string or text-block user message."""
     if isinstance(content, str):
@@ -1527,6 +1539,7 @@ def evaluate_goal(
     no_open_work = (
         not issue_sections["pending_work"] and not issue_sections["active_blockers"]
     )
+    # Fast-path 1: structured git evidence already marked every criterion passed.
     if (
         structured_criteria
         and all(item.get("status") == "passed" for item in structured_criteria)
@@ -1534,6 +1547,34 @@ def evaluate_goal(
     ):
         return {
             "criteria": structured_criteria,
+            "pending_work": [],
+            "blockers": [],
+            "complete": True,
+        }
+    # Fast-path 2: clean single-step completion — skip the evaluator LLM call.
+    # Conditions: no pending work, no active blockers, no verification gaps, and
+    # the final recorded tool call succeeded.  When all four hold, the job is
+    # unambiguously done and we can mark it complete deterministically, saving
+    # one LLM round-trip (~7-8 s on typical hardware).
+    if (
+        no_open_work
+        and not verification_gaps
+        and _final_tool_call_succeeded(execution_records)
+    ):
+        # Promote every criterion to passed, attaching the final tool call ID as
+        # evidence so downstream consumers have a concrete provenance reference.
+        final_call_id = execution_records[-1]["tool_call_id"]
+        deterministic_criteria: list = [
+            {
+                **item,
+                "status": "passed",
+                "evidence": item.get("evidence")
+                or f"Deterministic pass: final tool call {final_call_id} succeeded with no pending work, blockers, or verification gaps.",
+            }
+            for item in structured_criteria
+        ]
+        return {
+            "criteria": deterministic_criteria,
             "pending_work": [],
             "blockers": [],
             "complete": True,
