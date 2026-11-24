@@ -1763,6 +1763,51 @@ def _prune_duplicate_tool_calls(
         pruned.append(message)
     return pruned
 
+def _strip_internal_meta_tool_turns(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove update_task_context call/result pairs before a provider request.
+
+    The canonical task state is already injected as a system-prompt message;
+    keeping the raw patch payload in message history duplicates it on every
+    subsequent request and can expose stale snapshots when only the system
+    prompt was refreshed.
+    """
+    hidden_call_ids: set[str] = set()
+    stripped: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            kept_calls: list[dict[str, Any]] = []
+            for call in message["tool_calls"]:
+                if not isinstance(call, dict):
+                    continue
+                tool_name, _args, _proxy = _extract_tool_call_info(call)
+                if tool_name == TASK_CONTEXT_TOOL_NAME:
+                    call_id = str(call.get("id") or "")
+                    if call_id:
+                        hidden_call_ids.add(call_id)
+                    # do not keep this call in the outbound request
+                else:
+                    kept_calls.append(call)
+            if kept_calls:
+                updated: dict = {**message, "tool_calls": kept_calls}
+                stripped.append(updated)
+            elif message.get("content") or message.get("refusal"):
+                # Retain plain-text narration from a turn that only called the
+                # context tool (e.g. "Updated task context.").
+                updated: dict = {k: v for k, v in message.items() if k != "tool_calls"}
+                stripped.append(updated)
+            # else: empty turn with no content — drop entirely
+        elif (
+            message.get("role") == "tool"
+            and str(message.get("tool_call_id") or "") in hidden_call_ids
+        ):
+            # Drop the matching tool result.
+            pass
+        else:
+            stripped.append(message)
+    return stripped
+
 def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int:
     """Count trailing failed results for a tool name in conversation history."""
     calls: dict[str, str] = {}
@@ -2395,6 +2440,7 @@ def run_agent_loop(
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
+                    request_messages = _strip_internal_meta_tool_turns(request_messages)
                     # Build system prefix in explicit, cache-friendly order:
                     # most-static first (ROLE prompt) → semi-static (session) →
                     # dynamic (task) → optional stale-goal warning.

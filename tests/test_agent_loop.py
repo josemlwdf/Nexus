@@ -4455,3 +4455,155 @@ def test_system_message_prefix_order_with_stale_warning(monkeypatch) -> None:
     assert "goal may be stale" in system_msgs[3]["content"], (
         f"stale warning expected at [3]: {system_msgs[3]['content'][:80]}"
     )
+
+def test_request_omits_update_task_context_turns_after_patch(monkeypatch) -> None:
+    """update_task_context call and tool-result must not appear in subsequent requests.
+
+    The canonical task state is already injected via the system-prompt
+    Structured task context block; retaining the raw patch history duplicates
+    the payload and can expose stale snapshots when only the system prompt
+    was refreshed (Defect 4).
+    """
+    requests: list[dict] = []
+    calls: int = 0
+
+    def fake_completion(**kwargs) -> dict:
+        """Fake completion."""
+        nonlocal calls
+        calls += 1
+        requests.append(kwargs)
+        if calls == 1:
+            # First turn: model calls update_task_context via invoke_tool
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "ctx-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "invoke_tool",
+                                        "arguments": json.dumps(
+                                            {
+                                                "tool_name": "update_task_context",
+                                                "arguments": {
+                                                    "content": {
+                                                        "project_facts": [
+                                                            "11 commits ahead of origin/main"
+                                                        ]
+                                                    }
+                                                },
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        # Second turn: return plain text to end the loop
+        return {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="sync context",
+        history=[{"role": "user", "content": "sync context"}],
+        is_parent_agent=True,
+        mode="multiagent",
+    )
+
+    assert result["status"] == "completed"
+    assert len(requests) == 2, f"Expected 2 requests, got {len(requests)}"
+
+    second_messages: list[dict] = requests[1]["messages"]
+
+    # 1. Structured task context must be in the system prompt of request 2
+    assert any(
+        m.get("role") == "system"
+        and "Structured task context" in str(m.get("content", ""))
+        for m in second_messages
+    ), "Structured task context missing from second request system prompt"
+
+    # 2. The update_task_context assistant tool call must NOT appear
+    for msg in second_messages:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                from agent_backend.app.agent import loop as _loop
+
+                name, _args, _proxy = _loop._extract_tool_call_info(tc)
+                assert name != "update_task_context", (
+                    "update_task_context tool call leaked into second request"
+                )
+
+    # 3. The tool result for ctx-1 must NOT appear
+    assert not any(
+        m.get("role") == "tool" and m.get("tool_call_id") == "ctx-1"
+        for m in second_messages
+    ), "update_task_context tool result leaked into second request"
+
+def test_request_omits_update_task_context_called_directly(monkeypatch) -> None:
+    """update_task_context called directly (not via invoke_tool) is also stripped."""
+    requests: list[dict] = []
+    calls: int = 0
+
+    def fake_completion(**kwargs) -> dict:
+        """Fake completion."""
+        nonlocal calls
+        calls += 1
+        requests.append(kwargs)
+        if calls == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "ctx-direct",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "update_task_context",
+                                        "arguments": json.dumps(
+                                            {"content": {"decisions": ["use SQLite"]}}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        return {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = run_agent_loop(
+        prompt="make decisions",
+        history=[{"role": "user", "content": "make decisions"}],
+    )
+
+    assert result["status"] == "completed"
+    second_messages: list[dict] = requests[1]["messages"]
+
+    assert any(
+        m.get("role") == "system"
+        and "Structured task context" in str(m.get("content", ""))
+        for m in second_messages
+    ), "Structured task context missing from second request"
+
+    for msg in second_messages:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                from agent_backend.app.agent import loop as _loop
+
+                name, _args, _proxy = _loop._extract_tool_call_info(tc)
+                assert name != "update_task_context", (
+                    "direct update_task_context call leaked into second request"
+                )
+
+    assert not any(
+        m.get("role") == "tool" and m.get("tool_call_id") == "ctx-direct"
+        for m in second_messages
+    ), "update_task_context tool result leaked into second request"
