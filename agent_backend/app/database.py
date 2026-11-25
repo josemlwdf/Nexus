@@ -1,16 +1,183 @@
 """Module documentation."""
 
+import functools
 import json
+import logging
+import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_DB_LOCK = threading.Lock()
+_DB_LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
+
+# Database queue worker (initialized by init_database_queue)
+_db_queue_worker: Any = None  # DatabaseQueueWorker | None, avoiding circular import
+
+# Feature flag for database queue
+USE_DATABASE_QUEUE = os.getenv("USE_DATABASE_QUEUE", "true").lower() in ("true", "1", "yes")
+
+def retry_on_lock(
+    max_attempts: int | Any = 3,
+    backoff_factor: float = 0.1,
+) -> Any:
+    """Retry decorator with exponential backoff for SQLite database lock errors.
+
+    Catches sqlite3.OperationalError with "database is locked" message and retries
+    with exponential backoff: time.sleep(backoff_factor * (2 ** attempt)).
+    Rethrows exception after max_attempts exhausted.
+    """
+    if callable(max_attempts):
+        fn = max_attempts
+        return _make_retry_wrapper(fn, 3, backoff_factor)
+
+    effective_max = max_attempts if isinstance(max_attempts, int) else 3
+
+    def decorator(fn: Any) -> Any:
+        return _make_retry_wrapper(fn, effective_max, backoff_factor)
+
+    return decorator
+
+
+def _make_retry_wrapper(fn: Any, max_attempts: int, backoff_factor: float) -> Any:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        for attempt in range(max_attempts):
+            try:
+                return fn(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if "database is locked" in str(exc).lower():
+                    delay = backoff_factor * (2 ** attempt)
+                    logger.debug(
+                        "Database locked, retry %d/%d after %s seconds",
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    time.sleep(delay)
+                else:
+                    raise
+        # Final attempt after retries exhausted
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def init_database_queue(db_path: str) -> None:
+    """Initialize the database queue worker for lock-free operations.
+    
+    This should be called once during application startup, after init_db().
+    When enabled, all database operations will be serialized through a 
+    dedicated worker thread, eliminating "database is locked" errors.
+    
+    Args:
+        db_path: Path to the SQLite database file
+    """
+    global _db_queue_worker
+    
+    if not USE_DATABASE_QUEUE:
+        logger.info("Database queue disabled via USE_DATABASE_QUEUE environment variable")
+        return
+        
+    if _db_queue_worker is not None:
+        logger.warning("Database queue worker already initialized")
+        return
+        
+    from .database_queue import DatabaseQueueWorker
+    
+    _db_queue_worker = DatabaseQueueWorker(db_path, enable_wal=True)
+    _db_queue_worker.start()
+    logger.info("Database queue worker initialized and started")
+
+
+def shutdown_database_queue() -> None:
+    """Shutdown the database queue worker gracefully.
+    
+    This should be called during application shutdown to ensure all
+    pending operations complete and resources are cleaned up.
+    """
+    global _db_queue_worker
+    
+    if _db_queue_worker is None:
+        return
+        
+    logger.info("Shutting down database queue worker...")
+    _db_queue_worker.stop()
+    _db_queue_worker = None
+    logger.info("Database queue worker shutdown complete")
+
+
+def get_database_queue_metrics() -> dict[str, Any] | None:
+    """Get current database queue metrics for monitoring.
+    
+    Returns:
+        Dictionary with queue statistics, or None if queue is not enabled
+    """
+    if _db_queue_worker is None:
+        return None
+        
+    return _db_queue_worker.get_metrics()
+
+
+def _queue_operation(
+    fn: Any,
+    priority: int,
+    timeout: float = 30.0,
+    operation_name: str = "unknown"
+) -> Any:
+    """Execute a database operation through the queue if enabled.
+    
+    This helper wraps database operations to use the queue when available,
+    or fall back to direct execution with the global lock.
+    
+    Args:
+        fn: Callable that accepts a sqlite3.Connection and returns a result
+        priority: Operation priority (PRIORITY_CRITICAL, PRIORITY_STANDARD, PRIORITY_BULK)
+        timeout: Maximum execution time in seconds
+        operation_name: Name for logging and metrics
+        
+    Returns:
+        The result of the operation
+        
+    Raises:
+        Any exception raised by the operation
+    """
+    if _db_queue_worker is not None and USE_DATABASE_QUEUE:
+        # Use queue-based execution
+        future = _db_queue_worker.submit_operation(
+            fn,
+            priority=priority,
+            timeout=timeout,
+            operation_name=operation_name
+        )
+        try:
+            return future.result(timeout=timeout)
+        except Exception as exc:
+            # Re-raise the original exception from the worker
+            raise exc
+    else:
+        # Fall back to direct execution with global lock
+        # This maintains backward compatibility when queue is disabled
+        with _DB_LOCK:
+            # Open a temporary connection for this operation
+            conn = sqlite3.connect(fn.__self__ if hasattr(fn, "__self__") else ":memory:", timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                result = fn(conn)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
 _BLOCKING_SUBAGENT_NOTICE = (
     "Your assistant reply was deferred while a subagent is still running. "
     "Continue using tools if useful; reply after deferred subagents finish."
@@ -324,9 +491,9 @@ def _json_object_or_none(raw: Any) -> Any:
         return None
 
 @contextmanager
-def db_connection(db_path: str) -> None:
+def db_connection(db_path: str, timeout: float = 30.0) -> Any:
     """Db connection function."""
-    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -806,34 +973,81 @@ def create_job(
         "updated_at": now,
     }
 
+@retry_on_lock
 def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     """Get job function."""
-    with db_connection(db_path) as conn:
-        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if not row:
+    from .database_queue import PRIORITY_CRITICAL
+    
+    # Use queue if available, otherwise fall back to direct access
+    if _db_queue_worker is not None and USE_DATABASE_QUEUE:
+        def _get_job_operation(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            # Pre-fetch execution events to include in same transaction
+            conn.execute(
+                "SELECT id,job_id,sequence,event_type,payload,source,created_at "
+                "FROM execution_events WHERE job_id=? ORDER BY sequence",
+                (job_id,),
+            ).fetchall()
+            
+            job = dict(row)
+            job["history"] = json.loads(job["history"] or "[]")
+            job["task_context"] = (
+                json.loads(job.get("task_context") or "{}") or empty_task_context()
+            )
+            job["pending_question"] = (
+                json.loads(job["pending_question"]) if job.get("pending_question") else None
+            )
+            job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
+            job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
+            job["session_context"] = json.loads(job.get("session_context") or "{}")
+            job["active_task"] = json.loads(job.get("active_task") or "{}")
+            job["task_history"] = json.loads(job.get("task_history") or "[]")
+            return job
+        
+        future = _db_queue_worker.submit_operation(
+            _get_job_operation,
+            priority=PRIORITY_CRITICAL,
+            timeout=5.0,
+            operation_name=f"get_job({job_id[:8]})"
+        )
+        job = future.result(timeout=5.0)
+        if job is None:
             return None
-        conn.execute(
-            "SELECT id,job_id,sequence,event_type,payload,source,created_at "
-            "FROM execution_events WHERE job_id=? ORDER BY sequence",
-            (job_id,),
-        ).fetchall()
+            
+        # These need to be called outside the queue operation
+        job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
+        job.update(job_token_usage(db_path, job_id))
+        return job
+    else:
+        # Original implementation with lock
+        with _DB_LOCK, db_connection(db_path) as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "SELECT id,job_id,sequence,event_type,payload,source,created_at "
+                "FROM execution_events WHERE job_id=? ORDER BY sequence",
+                (job_id,),
+            ).fetchall()
 
-    job = dict(row)
-    job["history"] = json.loads(job["history"] or "[]")
-    job["task_context"] = (
-        json.loads(job.get("task_context") or "{}") or empty_task_context()
-    )
-    job["pending_question"] = (
-        json.loads(job["pending_question"]) if job.get("pending_question") else None
-    )
-    job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
-    job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
-    job["session_context"] = json.loads(job.get("session_context") or "{}")
-    job["active_task"] = json.loads(job.get("active_task") or "{}")
-    job["task_history"] = json.loads(job.get("task_history") or "[]")
-    job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
-    job.update(job_token_usage(db_path, job_id))
-    return job
+        job = dict(row)
+        job["history"] = json.loads(job["history"] or "[]")
+        job["task_context"] = (
+            json.loads(job.get("task_context") or "{}") or empty_task_context()
+        )
+        job["pending_question"] = (
+            json.loads(job["pending_question"]) if job.get("pending_question") else None
+        )
+        job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
+        job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
+        job["session_context"] = json.loads(job.get("session_context") or "{}")
+        job["active_task"] = json.loads(job.get("active_task") or "{}")
+        job["task_history"] = json.loads(job.get("task_history") or "[]")
+        job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
+        job.update(job_token_usage(db_path, job_id))
+        return job
 
 def update_goal_contract(db_path: str, job_id: str, contract: dict[str, Any]) -> None:
     """Persist the active goal lifecycle state independently from audit history."""
@@ -2087,6 +2301,8 @@ def update_job(
     update_thinking_level: bool = False,
 ) -> None:
     """Update job function."""
+    from .database_queue import PRIORITY_STANDARD, PRIORITY_STOP
+    
     now = _utc_now_iso()
     history_json = (
         json.dumps(_history_without_internal_control(history))
@@ -2097,63 +2313,135 @@ def update_job(
         json.dumps(pending_question) if pending_question is not None else None
     )
 
-    with _DB_LOCK, db_connection(db_path) as conn:
-        current_row = conn.execute(
-            "SELECT status FROM jobs WHERE id=?", (job_id,)
-        ).fetchone()
-        old_status = current_row["status"] if current_row else None
-        conn.execute(
-            """
-            UPDATE jobs
-            SET status = ?,
-                history = COALESCE(?, history),
-                output = COALESCE(?, output),
-                error = ?,
-                pending_question = ?,
-                pending_tool_call_id = ?,
-                thinking_level = CASE WHEN ? THEN ? ELSE thinking_level END,
-                thinking_level_overridden = CASE WHEN ? THEN 1 ELSE thinking_level_overridden END,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                status,
-                history_json,
-                output,
-                error,
-                question_json,
-                pending_tool_call_id,
-                int(update_thinking_level),
-                thinking_level,
-                int(update_thinking_level),
-                now,
-                job_id,
-            ),
-        )
-        conn.execute(
-            "UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?",
-            (now, now, status, error, job_id, job_id),
-        )
-        if history is not None:
-            _sync_history_events_conn(
-                conn,
-                job_id,
-                _history_without_internal_control(history),
-                source="runtime",
+    # Use highest priority for cancel/stop operations to ensure immediate response
+    priority = PRIORITY_STOP if status == "cancelled" else PRIORITY_STANDARD
+
+    # Use queue if available
+    if _db_queue_worker is not None and USE_DATABASE_QUEUE:
+        def _update_job_operation(conn: sqlite3.Connection) -> None:
+            current_row = conn.execute(
+                "SELECT status FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            old_status = current_row["status"] if current_row else None
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?,
+                    history = COALESCE(?, history),
+                    output = COALESCE(?, output),
+                    error = ?,
+                    pending_question = ?,
+                    pending_tool_call_id = ?,
+                    thinking_level = CASE WHEN ? THEN ? ELSE thinking_level END,
+                    thinking_level_overridden = CASE WHEN ? THEN 1 ELSE thinking_level_overridden END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    history_json,
+                    output,
+                    error,
+                    question_json,
+                    pending_tool_call_id,
+                    int(update_thinking_level),
+                    thinking_level,
+                    int(update_thinking_level),
+                    now,
+                    job_id,
+                ),
             )
-        if old_status is not None and old_status != status:
-            _append_execution_event_conn(
-                conn,
-                job_id,
-                "status_change",
-                {
-                    "old_status": old_status,
-                    "new_status": status,
-                    "output": output,
-                    "error": error,
-                },
-                source="runtime",
+            conn.execute(
+                "UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?",
+                (now, now, status, error, job_id, job_id),
             )
+            if history is not None:
+                _sync_history_events_conn(
+                    conn,
+                    job_id,
+                    _history_without_internal_control(history),
+                    source="runtime",
+                )
+            if old_status is not None and old_status != status:
+                _append_execution_event_conn(
+                    conn,
+                    job_id,
+                    "status_change",
+                    {
+                        "old_status": old_status,
+                        "new_status": status,
+                        "output": output,
+                        "error": error,
+                    },
+                    source="runtime",
+                )
+        
+        future = _db_queue_worker.submit_operation(
+            _update_job_operation,
+            priority=priority,
+            timeout=30.0,
+            operation_name=f"update_job({job_id[:8]},{status})"
+        )
+        future.result(timeout=30.0)
+    else:
+        # Original implementation with lock
+        with _DB_LOCK, db_connection(db_path) as conn:
+            current_row = conn.execute(
+                "SELECT status FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            old_status = current_row["status"] if current_row else None
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?,
+                    history = COALESCE(?, history),
+                    output = COALESCE(?, output),
+                    error = ?,
+                    pending_question = ?,
+                    pending_tool_call_id = ?,
+                    thinking_level = CASE WHEN ? THEN ? ELSE thinking_level END,
+                    thinking_level_overridden = CASE WHEN ? THEN 1 ELSE thinking_level_overridden END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    history_json,
+                    output,
+                    error,
+                    question_json,
+                    pending_tool_call_id,
+                    int(update_thinking_level),
+                    thinking_level,
+                    int(update_thinking_level),
+                    now,
+                    job_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?",
+                (now, now, status, error, job_id, job_id),
+            )
+            if history is not None:
+                _sync_history_events_conn(
+                    conn,
+                    job_id,
+                    _history_without_internal_control(history),
+                    source="runtime",
+                )
+            if old_status is not None and old_status != status:
+                _append_execution_event_conn(
+                    conn,
+                    job_id,
+                    "status_change",
+                    {
+                        "old_status": old_status,
+                        "new_status": status,
+                        "output": output,
+                        "error": error,
+                    },
+                    source="runtime",
+                )
 
 def empty_task_context() -> dict[str, Any]:
     """Empty task context function."""
@@ -2640,6 +2928,36 @@ def submit_human_response(
     if updated_job and steering_queued:
         updated_job["steering_queued"] = True
     return updated_job
+
+
+def retry_failed_job(db_path: str, job_id: str) -> dict[str, Any] | None:
+    """Transition a failed job back to queued status while preserving its history.
+
+    Returns the updated job dict, or None if the job does not exist or is not
+    currently in ``failed`` status.
+    """
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return None
+        job = dict(row)
+        if job["status"] != "failed":
+            return None
+        conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'queued',
+                error = NULL,
+                output = 'Retrying failed request.',
+                pending_question = NULL,
+                pending_tool_call_id = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (_utc_now_iso(), job_id),
+        )
+    return get_job(db_path, job_id)
 
 def cancel_pending_question(db_path: str, job_id: str) -> dict[str, Any] | None:
     """Discard an unanswered question and queue the conversation."""

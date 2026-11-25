@@ -20,6 +20,17 @@ AWAITING_INPUT_MARKER = "need_input"
 MODEL_NOT_FOUND_ERROR = "llm_model_not_found"
 CONTEXT_LIMIT_ERROR = "context_window_limit_exceeded"
 
+def _is_context_overflow_error(exc: Exception) -> bool:
+    """Return True when an exception looks like a provider context-window overflow."""
+    text = str(exc).lower()
+    return (
+        CONTEXT_LIMIT_ERROR in text
+        or "context length" in text
+        or "maximum context" in text
+        or "too many tokens" in text
+        or "prompt is too long" in text
+    )
+
 class ConversationIntegrityError(ValueError):
     """Raised when conversation history violates tool call/result pairing or objective retention."""
 
@@ -449,8 +460,27 @@ def _messages_within_context_limit(
     messages: list[dict[str, Any]],
     limit: int,
     tools: list[dict[str, Any]] | None = None,
+    config_path: str | None = None,
+    model_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return a pruned request copy that fits the configured input-token budget."""
+    """Return a pruned request copy that fits the configured input-token budget.
+
+    Normal path:
+    - Partitions non-system messages into interaction groups and removes oldest
+      completed groups first while preserving system messages, incomplete tool
+      groups, and the final live interaction group.
+
+    Two-tier automatic recovery when normal pruning raises `context_window_limit_exceeded`:
+    1. Config Adjustment (`auto_adjust_context_window`): If the model's known
+       maximum (`get_model_max_context`) exceeds `limit / 0.95` and `config_path`
+       + `model_id` resolve, increases `context_window_tokens` up to
+       `min(int(estimated_tokens * 1.2), model_max)` atomically and retries.
+    2. Middle-Out Stripping (`apply_middle_out_stripping`): If config adjustment
+       is skipped, fails, or is still insufficient, strips and summarizes middle
+       interaction groups (targeting `int(limit * 0.9)`) and condenses oversized
+       message bodies if needed. Re-raises an enhanced `ValueError` if protected
+       messages alone still exceed `limit`.
+    """
     request_messages = list(messages)
 
     def count() -> int:
@@ -510,32 +540,268 @@ def _messages_within_context_limit(
         }
         return calls == results
 
-    removed_groups: set[int] = set()
-    while count() > limit:
-        # The last interaction is the live request, even when already answered.
-        candidate = next(
-            (
-                group
-                for group_index, group in enumerate(groups[:-1])
-                if group_index not in removed_groups and group_is_removable(group)
-            ),
-            None,
-        )
-        if candidate is None:
-            raise ValueError(
-                f"{CONTEXT_LIMIT_ERROR}: request requires more than {limit} tokens "
-                "with protected messages retained"
+    try:
+        removed_groups: set[int] = set()
+        while count() > limit:
+            # The last interaction is the live request, even when already answered.
+            candidate = next(
+                (
+                    group
+                    for group_index, group in enumerate(groups[:-1])
+                    if group_index not in removed_groups and group_is_removable(group)
+                ),
+                None,
             )
-        removed_messages: set = {id(messages[i]) for i in candidate}
-        request_messages: list = [
-            message
-            for message in request_messages
-            if id(message) not in removed_messages
-        ]
-        removed_groups.add(
-            next(i for i, group in enumerate(groups[:-1]) if group is candidate)
+            if candidate is None:
+                raise ValueError(
+                    f"{CONTEXT_LIMIT_ERROR}: request requires more than {limit} tokens "
+                    "with protected messages retained"
+                )
+            removed_messages: set = {id(messages[i]) for i in candidate}
+            request_messages: list = [
+                message
+                for message in request_messages
+                if id(message) not in removed_messages
+            ]
+            removed_groups.add(
+                next(i for i, group in enumerate(groups[:-1]) if group is candidate)
+            )
+        return request_messages
+    except ValueError as exc:
+        if CONTEXT_LIMIT_ERROR not in str(exc):
+            raise
+
+        logger = logging.getLogger(__name__)
+        logger.info(
+            "Context window limit exceeded (%d tokens > limit %d). Initiating automatic recovery.",
+            count(),
+            limit,
         )
-    return request_messages
+
+        import os
+        from pathlib import Path
+
+        # Strategy 1: Config Adjustment Attempt
+        estimated_tokens = count()
+        resolved_config_path = config_path or os.getenv(
+            "NEXUS_CONFIG_PATH", os.path.join(os.getcwd(), "config.json")
+        )
+
+        from ..llm import auto_adjust_context_window, get_model_max_context
+
+        resolved_model_id = model_id
+        provider: str = ""
+        model_name = model
+
+        if not resolved_config_path or not os.path.exists(resolved_config_path):
+            logger.warning(
+                "Config file not found at %r; using default model maximums for %s.",
+                resolved_config_path,
+                model,
+            )
+        else:
+            try:
+                raw_cfg = json.loads(
+                    Path(resolved_config_path).read_text(encoding="utf-8-sig")
+                )
+                if not isinstance(raw_cfg, dict):
+                    raise ValueError("Config root must be a JSON object")
+                llm_list = raw_cfg.get("llm", [])
+                model_no_prefix = (
+                    model.split("/")[-1]
+                    if isinstance(model, str) and "/" in model
+                    else model
+                )
+                for entry in llm_list:
+                    if isinstance(entry, dict):
+                        entry_model = entry.get("model")
+                        entry_id = entry.get("id")
+                        if resolved_model_id and entry_id == resolved_model_id:
+                            provider = entry.get("provider", "")
+                            model_name = entry_model or model
+                            break
+                        elif not resolved_model_id and (
+                            entry_model in (model, model_no_prefix)
+                            or entry_id in (model, model_no_prefix)
+                        ):
+                            resolved_model_id = entry_id
+                            provider = entry.get("provider", "")
+                            model_name = entry_model or model
+                            break
+                if not resolved_model_id and raw_cfg.get("selected_model"):
+                    sel_id = raw_cfg.get("selected_model")
+                    for entry in llm_list:
+                        if isinstance(entry, dict) and entry.get("id") == sel_id:
+                            if (
+                                entry.get("model") in (model, model_no_prefix)
+                                or not model
+                            ):
+                                resolved_model_id = sel_id
+                                provider = entry.get("provider", "")
+                                model_name = entry.get("model", model)
+                                break
+            except (json.JSONDecodeError, ValueError) as cfg_err:
+                logger.error(
+                    "Corrupted or invalid config JSON at %s; using safe defaults: %s",
+                    resolved_config_path,
+                    cfg_err,
+                )
+                provider: str = ""
+                model_name = model
+                resolved_model_id = model_id
+            except Exception as cfg_err:
+                logger.error(
+                    "Failed to inspect config at %s; using safe defaults: %s",
+                    resolved_config_path,
+                    cfg_err,
+                )
+                provider: str = ""
+                model_name = model
+                resolved_model_id = model_id
+
+        model_max = get_model_max_context(model_name, provider)
+        if model_max is None and model != model_name:
+            model_max = get_model_max_context(model, provider)
+
+        if model_max is None:
+            logger.info(
+                "Unknown model %r (provider=%r); skipping config adjustment and proceeding to middle-out stripping.",
+                model_name,
+                provider,
+            )
+        elif limit >= model_max * 0.95:
+            logger.info(
+                "Context limit (%d) is already near or at model maximum (%d) for %r; skipping config adjustment.",
+                limit,
+                model_max,
+                model_name,
+            )
+        elif not resolved_model_id:
+            logger.info(
+                "No model_id resolved for %r; skipping config adjustment and proceeding to middle-out stripping.",
+                model_name,
+            )
+        elif not resolved_config_path or not os.path.exists(resolved_config_path):
+            logger.info(
+                "Config file unavailable at %r; skipping config adjustment and proceeding to middle-out stripping.",
+                resolved_config_path,
+            )
+        else:
+            new_limit = min(int(estimated_tokens * 1.2), model_max)
+            if new_limit > limit:
+                logger.info(
+                    "Attempting to auto-adjust context window for %s from %d to %d (max: %d)",
+                    resolved_model_id,
+                    limit,
+                    new_limit,
+                    model_max,
+                )
+                success = auto_adjust_context_window(
+                    resolved_config_path, resolved_model_id, new_limit
+                )
+                if success:
+                    logger.info(
+                        "Successfully adjusted context window for %s to %d tokens. Retrying with new limit.",
+                        resolved_model_id,
+                        new_limit,
+                    )
+                    try:
+                        return _messages_within_context_limit(
+                            model=model,
+                            messages=messages,
+                            limit=new_limit,
+                            tools=tools,
+                            config_path=resolved_config_path,
+                            model_id=resolved_model_id,
+                        )
+                    except ValueError:
+                        logger.warning(
+                            "Pruning still failed after config adjustment. Falling back to middle-out stripping."
+                        )
+                        limit = new_limit
+                else:
+                    logger.warning(
+                        "Auto-adjustment of context window for %s to %d failed or was rejected; falling back to middle-out stripping.",
+                        resolved_model_id,
+                        new_limit,
+                    )
+            else:
+                logger.info(
+                    "Calculated new_limit (%d) does not exceed current limit (%d); proceeding to middle-out stripping.",
+                    new_limit,
+                    limit,
+                )
+
+        # Strategy 2: Middle-Out Stripping Attempt
+        logger.info(
+            "Applying middle-out context stripping to fit within limit %d (current=%d tokens, messages=%d).",
+            limit,
+            estimated_tokens,
+            len(request_messages),
+        )
+        try:
+            from .context import estimate_tokens
+            from .context_recovery import apply_middle_out_stripping
+
+            target_tokens = int(limit * 0.9)
+            stripped = apply_middle_out_stripping(
+                request_messages,
+                target_tokens=target_tokens,
+                groups=groups,
+                model=model,
+                tools=tools,
+            )
+            final_tokens = estimate_tokens(stripped, model=model, tools=tools)
+            if final_tokens <= limit:
+                logger.info(
+                    "Middle-out stripping succeeded: final_messages=%d, final_tokens=%d <= limit=%d.",
+                    len(stripped),
+                    final_tokens,
+                    limit,
+                )
+                return stripped
+
+            logger.error(
+                "Middle-out stripping failed to reduce context below limit: original_tokens=%d, final_tokens=%d, limit=%d, final_messages=%d. All remaining messages are protected and cannot be reduced further.",
+                estimated_tokens,
+                final_tokens,
+                limit,
+                len(stripped),
+            )
+            raise ValueError(
+                f"{CONTEXT_LIMIT_ERROR}: request still requires {final_tokens} tokens "
+                f"(limit {limit}, original {estimated_tokens}) after middle-out stripping; "
+                "all remaining messages are protected and cannot be reduced further. "
+                "Consider upgrading to a model with a larger context window."
+            ) from exc
+        except ValueError as strip_val_err:
+            if CONTEXT_LIMIT_ERROR in str(strip_val_err):
+                raise
+            logger.error(
+                "Middle-out stripping encountered a ValueError (original_tokens=%d, limit=%d, messages=%d): %s",
+                estimated_tokens,
+                limit,
+                len(request_messages),
+                strip_val_err,
+            )
+            raise ValueError(
+                f"{CONTEXT_LIMIT_ERROR}: middle-out stripping failed ({strip_val_err}) "
+                f"with {estimated_tokens} tokens exceeding limit {limit}. "
+                "Consider upgrading to a model with a larger context window."
+            ) from strip_val_err
+        except Exception as strip_err:
+            logger.error(
+                "Middle-out stripping encountered an error (original_tokens=%d, limit=%d, messages=%d): %s",
+                estimated_tokens,
+                limit,
+                len(request_messages),
+                strip_err,
+            )
+            raise ValueError(
+                f"{CONTEXT_LIMIT_ERROR}: middle-out stripping failed ({strip_err}) "
+                f"with {estimated_tokens} tokens exceeding limit {limit}. "
+                "Consider upgrading to a model with a larger context window."
+            ) from strip_err
 
 _PROVIDER_MESSAGE_FIELDS = {
     "role",
@@ -2052,6 +2318,8 @@ def run_agent_loop(
     mode_provider: Callable[[], str] | None = None,
     thinking_level_updater: Callable[[str | None], Any] | None = None,
     stale_goal_warning_state_provider: Callable[[], bool] | None = None,
+    compaction_trigger_ratio: float = 0.6,
+    overflow_compaction_retries: int = 1,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
     # Legacy direct callers that identify a root coordinator retain that role;
@@ -2401,6 +2669,16 @@ def run_agent_loop(
             )
             effective_compaction_budget = compaction_request_budget_tokens or 8000
 
+            # Compute effective_limit once here so both compact_if_needed
+            # and the per-provider overflow retry path use the same value.
+            _first_entry = providers[0]
+            _first_context_limit = _first_entry.get("context_window_tokens")
+            effective_limit_for_compaction = (
+                min(filter(None, [_first_context_limit, effective_model_budget]))
+                if (_first_context_limit or effective_model_budget)
+                else None
+            )
+
             active_context, active_checkpoint = compact_if_needed(
                 model_entry=providers[0],
                 providers=providers,
@@ -2418,6 +2696,8 @@ def run_agent_loop(
                 if model_request_recorder
                 else None,
                 tool_result_preview_chars=tool_result_preview_chars,
+                effective_request_limit=effective_limit_for_compaction,
+                compaction_trigger_ratio=compaction_trigger_ratio,
             )
             if context_updater is not None:
                 context_updater(active_context, active_checkpoint)
@@ -2541,6 +2821,7 @@ def run_agent_loop(
                             messages=request_messages,
                             limit=effective_limit,
                             tools=request_tools or None,
+                            model_id=entry.get("id"),
                         )
                     request_messages = _provider_messages(
                         request_messages,
@@ -2608,8 +2889,100 @@ def run_agent_loop(
                         completion_kwargs["messages"],
                         task_context=active_context,
                     )
-                    with suppress_provider_output():
-                        response = completion(**completion_kwargs)
+                    _overflow_retries_remaining = overflow_compaction_retries
+                    while True:
+                        with suppress_provider_output():
+                            try:
+                                response = completion(**completion_kwargs)
+                                break
+                            except Exception as _overflow_exc:
+                                if (
+                                    _is_context_overflow_error(_overflow_exc)
+                                    and _overflow_retries_remaining > 0
+                                ):
+                                    _overflow_retries_remaining -= 1
+                                    MODEL_LOG.warning(
+                                        "model=%s provider=%s context overflow, "
+                                        "forcing compaction and retrying "
+                                        "(retries_remaining=%d): %s",
+                                        entry.get("id", entry.get("model")),
+                                        entry.get("provider"),
+                                        _overflow_retries_remaining,
+                                        _overflow_exc,
+                                    )
+                                    context_limit = entry.get("context_window_tokens")
+                                    _retry_limit = (
+                                        min(
+                                            filter(
+                                                None,
+                                                [context_limit, effective_model_budget],
+                                            )
+                                        )
+                                        if (context_limit or effective_model_budget)
+                                        else None
+                                    )
+                                    active_context, active_checkpoint = (
+                                        compact_if_needed(
+                                            model_entry=entry,
+                                            providers=providers,
+                                            context=active_context,
+                                            checkpoint=active_checkpoint,
+                                            history=messages,
+                                            budget=effective_compaction_budget,
+                                            thinking_level=thinking_level,
+                                            agent_prompt=agent_prompt,
+                                            recorder=(
+                                                lambda payload: model_request_recorder(
+                                                    {
+                                                        "request_type": "context_compaction",
+                                                        **payload,
+                                                    }
+                                                )
+                                            )
+                                            if model_request_recorder
+                                            else None,
+                                            tool_result_preview_chars=tool_result_preview_chars,
+                                            effective_request_limit=_retry_limit,
+                                            compaction_trigger_ratio=compaction_trigger_ratio,
+                                        )
+                                    )
+                                    if context_updater is not None:
+                                        context_updater(
+                                            active_context, active_checkpoint
+                                        )
+                                    # Rebuild request messages after forced compaction.
+                                    request_messages = _interaction_aware_window(
+                                        messages,
+                                        checkpoint=active_checkpoint,
+                                        target_recent=8,
+                                        task_context=active_context,
+                                    )
+                                    request_messages = _prune_superseded_tool_attempts(
+                                        request_messages
+                                    )
+                                    request_messages = _prune_duplicate_tool_calls(
+                                        request_messages
+                                    )
+                                    request_messages = _strip_internal_meta_tool_turns(
+                                        request_messages
+                                    )
+                                    if _retry_limit is not None:
+                                        request_messages = (
+                                            _messages_within_context_limit(
+                                                model=litellm_model,
+                                                messages=request_messages,
+                                                limit=_retry_limit,
+                                                tools=request_tools or None,
+                                                model_id=entry.get("id"),
+                                            )
+                                        )
+                                    request_messages = _provider_messages(
+                                        request_messages,
+                                        tool_result_preview_chars=tool_result_preview_chars,
+                                    )
+                                    completion_kwargs["messages"] = request_messages
+                                else:
+                                    raise
                     if model_usage_recorder is not None:
                         usage = (
                             response.get("usage", {})

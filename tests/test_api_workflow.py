@@ -1178,3 +1178,31 @@ def test_substantive_respond_does_update_objective(app_client, monkeypatch) -> N
         payload["active_task"]["task_context"]["goal"]
         == "now implement the payment module"
     )
+
+
+def test_database_locked_returns_503(app_client, monkeypatch) -> None:
+    """Test database lock error returns 503 with retry_after guidance."""
+    import sqlite3
+    import agent_backend.app.routes as routes_module
+
+    app, client = app_client
+
+    # 1. GET /jobs/<id> returns 503 when lock contention occurs
+    def mock_get_job(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(routes_module, "get_job", mock_get_job)
+
+    resp = client.get("/jobs/nonexistent")
+    assert resp.status_code == 503
+    payload = resp.get_json()
+    assert payload["error"] == "Database temporarily unavailable due to high load"
+    assert payload["retry_after"] == 5
+
+    # 2. POST /jobs/<id>/cancel returns 503 (NOT 409) when lock contention occurs
+    resp = client.post("/jobs/nonexistent/cancel")
+    assert resp.status_code == 503
+    payload = resp.get_json()
+    assert payload["error"] == "Database temporarily unavailable due to high load"
+    assert payload["retry_after"] == 5
+

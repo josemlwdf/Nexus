@@ -1956,3 +1956,123 @@ def test_record_model_request_handles_non_serialisable_messages(tmp_path) -> Non
     # Both rows must appear in the export — no gap.
     rows = list_model_requests(db_path, job_id)
     assert len(rows) == 2, f"Expected 2 recorded requests, got {len(rows)}"
+
+
+def test_db_connection_configurable_timeout(tmp_path) -> None:
+    """Test db_connection accepts configurable timeout and defaults to 30.0 seconds."""
+    from agent_backend.app.database import db_connection
+    import inspect
+    import pytest
+    import time
+
+    db_path = str(tmp_path / "timeout-test.db")
+
+    # Check signature default timeout value
+    sig = inspect.signature(db_connection)
+    assert "timeout" in sig.parameters
+    assert sig.parameters["timeout"].default == 30.0
+
+    # Default timeout connection works
+    with db_connection(db_path) as conn:
+        conn.execute("CREATE TABLE test_tbl (id INTEGER PRIMARY KEY, val TEXT)")
+        conn.execute("INSERT INTO test_tbl VALUES (1, 'hello')")
+
+    # Custom timeout connection works
+    with db_connection(db_path, timeout=10.0) as conn:
+        row = conn.execute("SELECT val FROM test_tbl WHERE id=1").fetchone()
+        assert row["val"] == "hello"
+
+    # Verify timeout behavior when database is locked
+    # Open exclusive transaction on raw connection
+    raw_conn = sqlite3.connect(db_path, timeout=0.1, check_same_thread=False)
+    raw_conn.execute("BEGIN EXCLUSIVE")
+    raw_conn.execute("INSERT INTO test_tbl VALUES (2, 'locked')")
+
+    try:
+        start_time = time.time()
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            with db_connection(db_path, timeout=0.2) as conn:
+                conn.execute("INSERT INTO test_tbl VALUES (3, 'should_fail')")
+        elapsed = time.time() - start_time
+        assert "database is locked" in str(exc_info.value).lower()
+        # Should have waited around 0.2s, definitely less than 2s
+        assert elapsed < 2.0
+    finally:
+        raw_conn.rollback()
+        raw_conn.close()
+
+
+def test_retry_on_lock_decorator() -> None:
+    """Test retry_on_lock decorator for exponential backoff, retry exhaustion, and non-lock errors."""
+    from unittest.mock import MagicMock, call, patch
+    from agent_backend.app.database import retry_on_lock
+    import pytest
+
+    # 1. Success on first attempt: no sleep, returns result
+    mock_sleep = MagicMock()
+    with patch("time.sleep", mock_sleep):
+        @retry_on_lock(max_attempts=3, backoff_factor=0.1)
+        def succeeds_immediately():
+            return "ok"
+
+        assert succeeds_immediately() == "ok"
+        mock_sleep.assert_not_called()
+
+    # 2. Transient lock failure: retries with exponential backoff (0.1, 0.2) then succeeds
+    calls = 0
+    mock_sleep = MagicMock()
+    with patch("time.sleep", mock_sleep):
+        @retry_on_lock(max_attempts=3, backoff_factor=0.1)
+        def succeeds_on_third_attempt():
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise sqlite3.OperationalError("database is locked")
+            return "recovered"
+
+        assert succeeds_on_third_attempt() == "recovered"
+        assert calls == 3
+        assert mock_sleep.call_count == 2
+        # Backoff: 0.1 * (2**0) = 0.1, 0.1 * (2**1) = 0.2
+        mock_sleep.assert_any_call(0.1)
+        mock_sleep.assert_any_call(0.2)
+
+    # 3. Exhausting retries: raises OperationalError after 3 sleeps (0.1, 0.2, 0.4)
+    exhaust_calls = 0
+    mock_sleep = MagicMock()
+    with patch("time.sleep", mock_sleep):
+        @retry_on_lock(max_attempts=3, backoff_factor=0.1)
+        def always_locked():
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            raise sqlite3.OperationalError("database is locked")
+
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            always_locked()
+        assert "database is locked" in str(exc_info.value).lower()
+        assert mock_sleep.call_count == 3
+        mock_sleep.assert_has_calls([
+            call(0.1),
+            call(0.2),
+            call(0.4),
+        ])
+
+    # 4. Non-lock OperationalError or other exceptions: no retries, raises immediately
+    mock_sleep = MagicMock()
+    with patch("time.sleep", mock_sleep):
+        @retry_on_lock(max_attempts=3, backoff_factor=0.1)
+        def syntax_error():
+            raise sqlite3.OperationalError("syntax error near WHERE")
+
+        with pytest.raises(sqlite3.OperationalError):
+            syntax_error()
+        mock_sleep.assert_not_called()
+
+    # 5. Bare decorator @retry_on_lock works
+    @retry_on_lock
+    def bare_decorated():
+        return 42
+
+    assert bare_decorated() == 42
+
+

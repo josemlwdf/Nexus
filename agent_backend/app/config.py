@@ -40,6 +40,8 @@ class RuntimeConfig:
     task_context_budget_tokens: int
     session_context_budget_tokens: int
     tool_result_preview_chars: int
+    compaction_trigger_ratio: float
+    overflow_compaction_retries: int
     extras: dict[str, Any]
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -147,6 +149,31 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
     )
     tool_result_preview_chars = positive_app_int("tool_result_preview_chars", 8000)
 
+    # compaction_trigger_ratio: fraction of effective limit at which compaction fires.
+    _ctr_raw = app_cfg.get("compaction_trigger_ratio", 0.6)
+    if (
+        isinstance(_ctr_raw, bool)
+        or not isinstance(_ctr_raw, (int, float))
+        or not (0 < _ctr_raw < 1)
+    ):
+        raise ValueError(
+            "config.app.compaction_trigger_ratio must be a float strictly between 0 and 1"
+        )
+    compaction_trigger_ratio = float(_ctr_raw)
+
+    # overflow_compaction_retries: how many times the loop may force-compact and
+    # retry after a provider context-overflow error (min 0, max 3).
+    _ocr_raw = app_cfg.get("overflow_compaction_retries", 1)
+    if (
+        isinstance(_ocr_raw, bool)
+        or not isinstance(_ocr_raw, int)
+        or not (0 <= _ocr_raw <= 3)
+    ):
+        raise ValueError(
+            "config.app.overflow_compaction_retries must be an integer between 0 and 3"
+        )
+    overflow_compaction_retries = int(_ocr_raw)
+
     llm_providers: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     changed: bool = False
@@ -230,6 +257,8 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
         task_context_budget_tokens=task_context_budget_tokens,
         session_context_budget_tokens=session_context_budget_tokens,
         tool_result_preview_chars=tool_result_preview_chars,
+        compaction_trigger_ratio=compaction_trigger_ratio,
+        overflow_compaction_retries=overflow_compaction_retries,
         extras=extras,
     )
 

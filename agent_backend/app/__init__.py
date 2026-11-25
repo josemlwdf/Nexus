@@ -7,29 +7,63 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from flask import Flask
 
-
 def create_app() -> Flask:
     """Create app function."""
     import atexit
     import logging
     import os
+    import sqlite3
     import threading
 
-    from flask import Flask, got_request_exception, request
+    from flask import Flask, got_request_exception, jsonify, request
 
     from .agent.mcp_client import MCPClientManager
     from .config import load_runtime_config
+    from .database import (
+        delete_orphaned_subagent_jobs,
+        init_database_queue,
+        init_db,
+        shutdown_database_queue,
+    )
     from .prompts import load_agent_prompts
-    from .database import init_db
-    from .database import delete_orphaned_subagent_jobs
     from .routes import create_blueprint
     from .worker import BACKEND_LOG, JobWorkerManager, configure_logging
 
     app = Flask(__name__)
-    logging.basicConfig(level=logging.ERROR, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.ERROR, format="%(asctime)s %(levelname)s %(message)s"
+    )
+
+    @app.errorhandler(sqlite3.OperationalError)
+    def handle_database_lock_error(exc: sqlite3.OperationalError) -> tuple:
+        """Handle database lock error function."""
+        if "database is locked" in str(exc).lower():
+            BACKEND_LOG.warning(
+                "Database lock contention encountered on %s %s: %s",
+                request.method,
+                request.path,
+                exc,
+            )
+            return (
+                jsonify(
+                    {
+                        "error": "Database temporarily unavailable due to high load",
+                        "retry_after": 5,
+                    }
+                ),
+                503,
+            )
+        BACKEND_LOG.error(
+            "Unhandled SQLite OperationalError on %s %s: %s",
+            request.method,
+            request.path,
+            exc,
+        )
+        return jsonify({"error": "Internal database error"}), 500
 
     @app.after_request
     def log_failed_response(response):
+        """Log failed response function."""
         if response.status_code >= 400:
             BACKEND_LOG.error(
                 "HTTP %s %s returned %s",
@@ -39,7 +73,8 @@ def create_app() -> Flask:
             )
         return response
 
-    def log_unhandled_request_exception(sender, exception):
+    def log_unhandled_request_exception(sender, exception) -> None:
+        """Log unhandled request exception function."""
         BACKEND_LOG.error(
             "Unhandled request exception for %s %s (%s)",
             request.method,
@@ -70,6 +105,7 @@ def create_app() -> Flask:
         os.environ.setdefault("OPENAI_API_BASE", runtime_config.llm_base_url)
 
     init_db(db_path)
+    init_database_queue(db_path)
 
     cleanup_interval_raw = os.getenv("AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS", "3600")
     try:
@@ -78,11 +114,12 @@ def create_app() -> Flask:
         logging.getLogger(__name__).warning(
             "Invalid AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS; using 3600 seconds"
         )
-        cleanup_interval = 3600.0
+        cleanup_interval: float = 3600.0
 
     cleanup_stop = threading.Event()
 
     def cleanup_orphaned_subagents() -> None:
+        """Cleanup orphaned subagents function."""
         while not cleanup_stop.is_set():
             try:
                 removed = delete_orphaned_subagent_jobs(db_path)
@@ -130,6 +167,8 @@ def create_app() -> Flask:
         task_context_budget_tokens=runtime_config.task_context_budget_tokens,
         session_context_budget_tokens=runtime_config.session_context_budget_tokens,
         tool_result_preview_chars=runtime_config.tool_result_preview_chars,
+        compaction_trigger_ratio=runtime_config.compaction_trigger_ratio,
+        overflow_compaction_retries=runtime_config.overflow_compaction_retries,
         agent_prompts=agent_prompts,
     )
     worker_manager.start()
@@ -161,13 +200,23 @@ def create_app() -> Flask:
     @app.get("/health")
     def health() -> tuple[dict, int]:
         """Health function."""
-        return {
+        from .database import get_database_queue_metrics
+
+        health_data: dict = {
             "status": "ok",
             "workers": worker_manager.worker_count,
             "mcp_servers": mcp_client.list_servers(),
             "mcp_tools": mcp_client.list_tools(),
-        }, 200
+        }
+
+        # Add database queue metrics if available
+        queue_metrics = get_database_queue_metrics()
+        if queue_metrics:
+            health_data["database_queue"] = queue_metrics
+
+        return health_data, 200
 
     atexit.register(worker_manager.stop)
     atexit.register(cleanup_stop.set)
+    atexit.register(shutdown_database_queue)
     return app

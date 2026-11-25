@@ -4851,3 +4851,133 @@ def test_no_early_return_when_mixed_tool_calls_present(monkeypatch) -> None:
         f"Expected 'done' from second turn, got: {result['output']}"
     )
     assert calls == 2, f"Expected 2 model requests for mixed tool turn, got: {calls}"
+
+# ---------------------------------------------------------------------------
+# Tests for compaction trigger, overflow retry, and effective_request_limit
+# ---------------------------------------------------------------------------
+
+def test_compact_if_needed_called_with_effective_request_limit(monkeypatch) -> None:
+    """compact_if_needed receives effective_request_limit derived from the provider entry."""
+    from agent_backend.app.agent import context as ctx_module
+
+    captured: dict = {}
+
+    _original_compact = ctx_module.compact_if_needed
+
+    def _spy_compact(**kwargs):
+        """Spy compact function."""
+        captured.update(kwargs)
+        return _original_compact(**kwargs)
+
+    monkeypatch.setattr(ctx_module, "compact_if_needed", _spy_compact)
+
+    monkeypatch.setattr(
+        loop,
+        "completion",
+        lambda **_kw: {"choices": [{"message": {"content": "done"}}]},
+    )
+
+    run_agent_loop(
+        prompt="hello",
+        history=[{"role": "user", "content": "hello"}],
+        llm_providers=[
+            {
+                "id": "m1",
+                "model": "gpt-4o-mini",
+                "provider": "openai",
+                "context_window_tokens": 32000,
+            }
+        ],
+        context_budget_tokens=20000,
+        compaction_trigger_ratio=0.7,
+    )
+
+    # effective_request_limit should be min(context_window_tokens=32000, budget=20000)=20000
+    assert "effective_request_limit" in captured
+    assert captured["effective_request_limit"] == 20000
+    assert captured["compaction_trigger_ratio"] == 0.7
+
+def test_overflow_exception_triggers_compaction_and_retry(monkeypatch) -> None:
+    """A context overflow error from the provider causes one compaction+retry."""
+    from agent_backend.app.agent import context as ctx_module
+
+    compaction_calls: list[int] = []
+    _original_compact = ctx_module.compact_if_needed
+
+    def _spy_compact(**kwargs):
+        """Spy compact function."""
+        compaction_calls.append(1)
+        return _original_compact(**kwargs)
+
+    monkeypatch.setattr(ctx_module, "compact_if_needed", _spy_compact)
+
+    call_count: list[int] = [0]
+
+    def _fake_completion(**kwargs) -> dict:
+        """Fake completion function."""
+        call_count[0] += 1
+        if call_count[0] == 1:
+            # First real completion attempt: simulate overflow error
+            raise RuntimeError("context length exceeded the model maximum")
+        # Retry succeeds
+        return {"choices": [{"message": {"content": "recovered"}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    result = run_agent_loop(
+        prompt="hello",
+        history=[{"role": "user", "content": "hello"}],
+        llm_providers=[
+            {
+                "id": "m1",
+                "model": "gpt-4o-mini",
+                "provider": "openai",
+                "context_window_tokens": 8000,
+            }
+        ],
+        context_budget_tokens=8000,
+        overflow_compaction_retries=1,
+    )
+
+    assert result["status"] == "completed"
+    assert result["output"] == "recovered"
+    # Initial pre-loop compaction (1) + overflow-triggered compaction (1) = 2
+    assert len(compaction_calls) == 2
+    # completion() was called twice: overflow on first, success on second
+    assert call_count[0] == 2
+
+def test_no_overflow_retry_when_retries_zero(monkeypatch) -> None:
+    """When overflow_compaction_retries=0, context overflow propagates to provider fallback."""
+    from agent_backend.app.agent import context as ctx_module
+
+    _original_compact = ctx_module.compact_if_needed
+    monkeypatch.setattr(ctx_module, "compact_if_needed", _original_compact)
+
+    call_count: list[int] = [0]
+
+    def _fake_completion(**kwargs) -> None:
+        """Fake completion function."""
+        call_count[0] += 1
+        raise RuntimeError("context length exceeded the model maximum")
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    result = run_agent_loop(
+        prompt="hello",
+        history=[{"role": "user", "content": "hello"}],
+        llm_providers=[
+            {
+                "id": "m1",
+                "model": "gpt-4o-mini",
+                "provider": "openai",
+                "context_window_tokens": 8000,
+            }
+        ],
+        context_budget_tokens=8000,
+        overflow_compaction_retries=0,
+    )
+
+    # With retries=0 the overflow propagates; all providers fail → loop returns failed
+    assert result["status"] == "failed"
+    # completion was called exactly once (no retry)
+    assert call_count[0] == 1

@@ -184,6 +184,8 @@ class JobWorkerManager:
         task_context_budget_tokens: int = 4000,
         session_context_budget_tokens: int = 2000,
         tool_result_preview_chars: int = 8000,
+        compaction_trigger_ratio: float = 0.6,
+        overflow_compaction_retries: int = 1,
         agent_prompts: dict[str, str] | None = None,
         subagent_process_target: Any = None,
     ) -> None:
@@ -206,6 +208,8 @@ class JobWorkerManager:
         self.task_context_budget_tokens = task_context_budget_tokens
         self.session_context_budget_tokens = session_context_budget_tokens
         self.tool_result_preview_chars = tool_result_preview_chars
+        self.compaction_trigger_ratio = compaction_trigger_ratio
+        self.overflow_compaction_retries = overflow_compaction_retries
         if not agent_prompts and config_path is not None:
             # Keep the prompt source tied to the configured runtime even when
             # this manager is constructed outside the Flask app factory.
@@ -871,6 +875,8 @@ class JobWorkerManager:
                 context_budget_tokens=self.context_budget_tokens,
                 model_request_budget_tokens=self.model_request_budget_tokens,
                 compaction_request_budget_tokens=self.compaction_request_budget_tokens,
+                compaction_trigger_ratio=self.compaction_trigger_ratio,
+                overflow_compaction_retries=self.overflow_compaction_retries,
                 task_context_budget_tokens=self.task_context_budget_tokens,
                 session_context_budget_tokens=self.session_context_budget_tokens,
                 tool_result_preview_chars=self.tool_result_preview_chars,

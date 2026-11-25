@@ -43,7 +43,9 @@ class NexusHandlersMixin:
     - ``_model_button_map``            : dict[str, str]
     - ``_model_update_in_progress``    : bool
     - ``_last_failed_prompt``          : str | None
+    - ``_last_context_window_error_job_id`` : str | None
     - ``_pending_retry_prompt``        : str | None
+    - ``_retrying_job_ids``            : set[str]
     - ``_system_messages``             : dict[str, list[str]]
     - ``_slash_commands``              : list[tuple[str, str]]
     - ``_filtered_slash_commands``     : list[tuple[str, str]]
@@ -256,12 +258,19 @@ class NexusHandlersMixin:
         self._focus_prompt()
 
     async def _maybe_prompt_model_selection(self, job: JobState) -> None:
-        """Show a selectable model picker when the configured model is not found."""
-        if not self._job_requires_model_selection(job):
+        """Show a selectable model picker on model-not-found or context-window errors."""
+        is_context_error = self._job_has_context_window_error(job)
+        is_model_not_found = self._job_requires_model_selection(job)
+        if not is_context_error and not is_model_not_found:
             return
 
-        prompt = job.prompt.strip()
-        self._last_failed_prompt = prompt if prompt else None
+        if is_context_error:
+            self._last_context_window_error_job_id = job.id
+            self._last_failed_prompt = None
+        else:
+            prompt = job.prompt.strip()
+            self._last_failed_prompt = prompt if prompt else None
+            self._last_context_window_error_job_id = None
 
         log = self.query_one("#log-output", RichLog)
         try:
@@ -269,29 +278,85 @@ class NexusHandlersMixin:
             models = payload.get("models", [])
             selected_model = payload.get("selected_model")
             if not isinstance(models, list) or not models:
+                reason = (
+                    "Context window limit exceeded"
+                    if is_context_error
+                    else "Model not found"
+                )
                 log.write(
-                    f"[{STATUS_COLOR}]Model not found, but endpoint returned no models."
+                    f"[{STATUS_COLOR}]{reason}, but endpoint returned no models."
                     f"[/{STATUS_COLOR}]",
                     scroll_end=False,
                 )
                 return
             await self._show_model_picker(models=models, selected_model=selected_model)
-            log.write(
-                f"[{STATUS_COLOR}]Configured model was not found. "
-                f"Click a model below to switch.[/{STATUS_COLOR}]",
-                scroll_end=False,
-            )
+            if is_context_error:
+                log.write(
+                    f"[{STATUS_COLOR}]Context window limit exceeded. "
+                    f"Click a model with a larger context window below to switch and retry."
+                    f"[/{STATUS_COLOR}]",
+                    scroll_end=False,
+                )
+            else:
+                log.write(
+                    f"[{STATUS_COLOR}]Configured model was not found. "
+                    f"Click a model below to switch.[/{STATUS_COLOR}]",
+                    scroll_end=False,
+                )
         except Exception as exc:  # pragma: no cover - UI fallback path
             log.write(
                 f"[{ERROR_COLOR}]Failed to load model choices:[/{ERROR_COLOR}] {exc}",
                 scroll_end=False,
             )
 
+    def _job_has_context_window_error(self, job: JobState) -> bool:
+        """True when the backend reports a context-window-limit-exceeded error."""
+        return bool(job.error and "context_window_limit_exceeded" in job.error)
+
     def _job_requires_model_selection(self, job: JobState) -> bool:
         """True when the backend reports a model-not-found error."""
         from ..app import MODEL_NOT_FOUND_ERROR_PREFIX
 
         return bool(job.error and job.error.startswith(MODEL_NOT_FOUND_ERROR_PREFIX))
+
+    async def _retry_failed_job(self, job_id: str) -> None:
+        """Retry a failed job via POST /jobs/<job_id>/retry."""
+        if job_id in self._retrying_job_ids:
+            return
+        self._retrying_job_ids.add(job_id)
+        log = self.query_one("#log-output", RichLog)
+        try:
+            assert self.client is not None
+            response = await self.client.post(f"/jobs/{job_id}/retry")
+            if response.status_code == 404:
+                log.write(
+                    f"[{ERROR_COLOR}]Cannot retry job {job_id}: job not found.[/{ERROR_COLOR}]",
+                    scroll_end=False,
+                )
+                return
+            if response.status_code == 409:
+                log.write(
+                    f"[{STATUS_COLOR}]Job {job_id} is not in a failed state.[/{STATUS_COLOR}]",
+                    scroll_end=False,
+                )
+                return
+            response.raise_for_status()
+            updated = self._to_job_state(response.json())
+            self._upsert_job(updated)
+            self.active_job_id = updated.id
+            self._start_progress_listener(updated.id)
+            self._render_job(updated)
+            log.write(
+                f"[{STATUS_COLOR}]Retrying failed job...[/{STATUS_COLOR}]",
+                scroll_end=False,
+            )
+        except Exception as exc:
+            log.write(
+                f"[{ERROR_COLOR}]Failed to retry job:[/{ERROR_COLOR}] {exc}",
+                scroll_end=False,
+            )
+        finally:
+            self._retrying_job_ids.discard(job_id)
 
     def _on_retry_last_prompt_decision(self, should_retry: bool) -> None:
         """Handle retry decision from model-switch confirmation modal."""
@@ -491,6 +556,10 @@ class NexusHandlersMixin:
                     message.append(f"  - /service {action} — {action_description}\n")
                 continue
             message.append(f"- {command} — {description}\n")
+        message.append("\nSession commands\n\n")
+        message.append(
+            "- continue — Retry the active failed session with its preserved conversation history\n"
+        )
         self._write_system_message(message)
 
     def _write_system_message(self, content: Text) -> None:

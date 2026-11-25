@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 from flask import Blueprint, Response, jsonify, request, stream_with_context
@@ -18,6 +19,8 @@ from .database import (
     delete_job,
     get_job,
     list_jobs,
+    retry_failed_job,
+    retry_on_lock,
     submit_human_response,
     update_job_mode,
     update_session_context,
@@ -68,6 +71,33 @@ def create_blueprint(
 ) -> Blueprint:
     """Build and return API routes blueprint."""
     bp = Blueprint("jobs", __name__)
+
+    @bp.errorhandler(sqlite3.OperationalError)
+    def handle_database_lock_error(exc: sqlite3.OperationalError) -> tuple:
+        """Handle SQLite OperationalError, distinguishing lock contention (503) from others (500)."""
+        if "database is locked" in str(exc).lower():
+            BACKEND_LOG.warning(
+                "Database lock contention encountered on %s %s: %s",
+                request.method,
+                request.path,
+                exc,
+            )
+            return (
+                jsonify(
+                    {
+                        "error": "Database temporarily unavailable due to high load",
+                        "retry_after": 5,
+                    }
+                ),
+                503,
+            )
+        BACKEND_LOG.error(
+            "Unhandled SQLite OperationalError on %s %s: %s",
+            request.method,
+            request.path,
+            exc,
+        )
+        return jsonify({"error": "Internal database error"}), 500
 
     @bp.get("/mcp")
     def get_mcp_endpoint() -> tuple:
@@ -154,6 +184,7 @@ def create_blueprint(
             return jsonify({"error": "Failed to update model configuration."}), 500
 
     @bp.get("/jobs")
+    @retry_on_lock
     def list_jobs_endpoint() -> tuple:
         """List persisted jobs (newest first) so clients can restore history."""
         raw_limit = request.args.get("limit", "50")
@@ -166,12 +197,14 @@ def create_blueprint(
         return jsonify({"jobs": [_serialize_job(job) for job in jobs]}), 200
 
     @bp.delete("/jobs")
+    @retry_on_lock
     def delete_all_jobs_endpoint() -> tuple:
         """Delete every persisted conversation."""
         worker_manager.close_all_conversation_mcp()
         return jsonify({"deleted": delete_all_jobs(db_path)}), 200
 
     @bp.post("/jobs")
+    @retry_on_lock
     def create_job_endpoint() -> tuple:
         """Create job endpoint function."""
         body = request.get_json(silent=True)
@@ -225,6 +258,7 @@ def create_blueprint(
         ), 202
 
     @bp.get("/jobs/<job_id>")
+    @retry_on_lock
     def get_job_endpoint(job_id: str) -> tuple:
         """Get job endpoint function."""
         job = get_job(db_path, job_id)
@@ -234,6 +268,7 @@ def create_blueprint(
         return jsonify(_serialize_job(job)), 200
 
     @bp.post("/jobs/<job_id>/mode")
+    @retry_on_lock
     def set_job_mode_endpoint(job_id: str) -> tuple:
         """Set job mode endpoint function."""
         body = request.get_json(silent=True)
@@ -250,14 +285,36 @@ def create_blueprint(
         return jsonify(_serialize_job(job)), 200
 
     @bp.post("/jobs/<job_id>/cancel")
+    @retry_on_lock
     def cancel_job_endpoint(job_id: str) -> tuple:
-        """Request cooperative cancellation of a queued or running job."""
-        if not worker_manager.cancel_job(job_id):
-            if get_job(db_path, job_id) is None:
-                return jsonify({"error": "job_not_found"}), 404
-            return jsonify({"error": "job_not_running"}), 409
-        job = get_job(db_path, job_id)
-        return jsonify(_serialize_job(job)), 200
+        """Request cooperative cancellation of a queued or running job.
+        
+        Cancel operations use PRIORITY_STOP (highest priority) in the database queue
+        to ensure near-instantaneous response to user stop requests.
+        """
+        try:
+            if not worker_manager.cancel_job(job_id):
+                job = get_job(db_path, job_id)
+                if job is None:
+                    return jsonify({"error": "job_not_found"}), 404
+                return jsonify({"error": "job_not_running"}), 409
+            job = get_job(db_path, job_id)
+            return jsonify(_serialize_job(job)), 200
+        except sqlite3.OperationalError as exc:
+            if "database is locked" in str(exc).lower():
+                BACKEND_LOG.warning(
+                    "Database lock contention on cancel for job %s: %s", job_id, exc
+                )
+                return (
+                    jsonify(
+                        {
+                            "error": "Database temporarily unavailable due to high load",
+                            "retry_after": 5,
+                        }
+                    ),
+                    503,
+                )
+            raise
 
     @bp.get("/jobs/<job_id>/progress")
     def job_progress_endpoint(job_id: str) -> Response | tuple:
@@ -290,6 +347,7 @@ def create_blueprint(
         )
 
     @bp.delete("/jobs/<job_id>")
+    @retry_on_lock
     def delete_job_endpoint(job_id: str) -> tuple:
         """Delete one persisted conversation."""
         worker_manager.close_conversation_mcp(job_id)
@@ -298,6 +356,7 @@ def create_blueprint(
         return jsonify({"deleted": job_id}), 200
 
     @bp.post("/jobs/<job_id>/respond")
+    @retry_on_lock
     def respond_job_endpoint(job_id: str) -> tuple:
         """Respond job endpoint function."""
         body = request.get_json(silent=True) or {}
@@ -393,6 +452,7 @@ def create_blueprint(
         return jsonify(response_payload), 200
 
     @bp.post("/jobs/<job_id>/cancel-question")
+    @retry_on_lock
     def cancel_question_endpoint(job_id: str) -> tuple:
         """Cancel question endpoint function."""
         try:
@@ -404,7 +464,21 @@ def create_blueprint(
         worker_manager.enqueue(job_id)
         return jsonify(_serialize_job(updated_job)), 200
 
+    @bp.post("/jobs/<job_id>/retry")
+    @retry_on_lock
+    def retry_job_endpoint(job_id: str) -> tuple:
+        """Retry a failed job by transitioning it back to queued status."""
+        updated_job = retry_failed_job(db_path, job_id)
+        if not updated_job:
+            existing = get_job(db_path, job_id)
+            if not existing:
+                return jsonify({"error": "job_not_found"}), 404
+            return jsonify({"error": "job_not_failed"}), 409
+        worker_manager.enqueue(job_id)
+        return jsonify(_serialize_job(updated_job)), 200
+
     @bp.patch("/jobs/<job_id>/context/session")
+    @retry_on_lock
     def update_session_context_endpoint(job_id: str) -> tuple:
         """Update session context endpoint function."""
         body = request.get_json(silent=True) or {}
@@ -418,6 +492,7 @@ def create_blueprint(
         return jsonify(_serialize_job(get_job(db_path, job_id))), 200
 
     @bp.patch("/jobs/<job_id>/context/task")
+    @retry_on_lock
     def update_task_context_endpoint(job_id: str) -> tuple:
         """Update task context endpoint function."""
         body = request.get_json(silent=True) or {}
@@ -429,5 +504,77 @@ def create_blueprint(
             return jsonify({"error": "job_not_found"}), 404
         update_task_context(db_path, job_id, context, job.get("context_checkpoint", 0))
         return jsonify(_serialize_job(get_job(db_path, job_id))), 200
+
+    @bp.get("/admin/database/queue-stats")
+    def database_queue_stats() -> tuple:
+        """Get detailed database queue statistics for monitoring and debugging.
+        
+        Returns metrics about queue performance, pending operations, and worker health.
+        Only available when database queue is enabled.
+        """
+        from .database import get_database_queue_metrics, _db_queue_worker
+        
+        metrics = get_database_queue_metrics()
+        
+        if metrics is None:
+            return jsonify({
+                "error": "Database queue is not enabled",
+                "hint": "Set USE_DATABASE_QUEUE=true to enable"
+            }), 404
+        
+        # Add queue snapshot if requested
+        include_snapshot = request.args.get("include_snapshot", "false").lower() == "true"
+        if include_snapshot and _db_queue_worker is not None:
+            try:
+                metrics["pending_operations"] = _db_queue_worker.get_queue_snapshot()
+            except Exception as exc:
+                BACKEND_LOG.warning("Failed to get queue snapshot: %s", exc)
+                metrics["pending_operations"] = []
+        
+        return jsonify({
+            "enabled": True,
+            "metrics": metrics,
+            "recommendations": _get_queue_recommendations(metrics)
+        }), 200
+
+    def _get_queue_recommendations(metrics: dict) -> list[str]:
+        """Generate actionable recommendations based on queue metrics."""
+        recommendations = []
+        
+        queue_depth = metrics.get("queue_depth", 0)
+        if queue_depth > 100:
+            recommendations.append(
+                f"High queue depth ({queue_depth} operations pending). "
+                "Consider scaling up worker resources or optimizing slow operations."
+            )
+        
+        latency = metrics.get("latency_seconds", {})
+        p95 = latency.get("p95", 0)
+        if p95 > 1.0:
+            recommendations.append(
+                f"High operation latency (p95={p95:.2f}s). "
+                "Review slow operations and consider breaking them into smaller chunks."
+            )
+        
+        failed = metrics.get("operations_failed", 0)
+        completed = metrics.get("operations_completed", 1)
+        failure_rate = failed / max(completed, 1)
+        if failure_rate > 0.01:  # > 1% failure rate
+            recommendations.append(
+                f"High failure rate ({failure_rate*100:.1f}%). "
+                "Check logs for recurring errors."
+            )
+        
+        timed_out = metrics.get("operations_timed_out", 0)
+        if timed_out > 0:
+            recommendations.append(
+                f"{timed_out} operations timed out. "
+                "Consider increasing operation timeouts or optimizing slow queries."
+            )
+        
+        if not recommendations:
+            recommendations.append("Queue is healthy. No issues detected.")
+        
+        return recommendations
 
     return bp

@@ -13,6 +13,8 @@ Here is a comprehensive design plan for the future **Terminal User Interface (TU
 * Interactive pickers take focus while open; dismissing a picker or modal returns focus to the main prompt.
 * For an agent question, choose **Other (write your own)** to open the inline single-line answer panel above the prompt. `Enter` submits the answer and `Esc` returns focus to the main prompt. The prompt is single-line per submission.
 * `Ctrl+Delete` opens a focused confirmation for the selected session. `Enter` confirms and `Esc` cancels. The TUI deletes that session through `DELETE /jobs/<id>`; it has no delete-all shortcut.
+* Type `continue` (case-insensitive) when the active session is in `failed` status to retry it via `POST /jobs/<id>/retry` with its original conversation history preserved.
+* When a session fails with `context_window_limit_exceeded`, the TUI opens the model picker and automatically retries the failed session immediately after you switch to a model with a larger context window (without showing the confirmation modal).
 * The visible session list and status messages use “session” terminology. Backend routes and response fields retain their existing `/jobs` names.
 
 For the technology stack, **Python's `Textual` library** (by Textualize) is the ideal choice. It provides a modern, CSS-styled, widget-driven framework that natively supports reactive states, background workers, and asynchronous HTTP clients (like `httpx`).

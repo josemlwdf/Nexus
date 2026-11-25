@@ -345,6 +345,8 @@ def _safe_cut(messages: list[dict[str, Any]], checkpoint: int, retain: int = 6) 
         cut -= 1
     return checkpoint
 
+_COMPACT_LOG = __import__("logging").getLogger("nexus.backend")
+
 def compact_if_needed(
     *,
     model_entry: dict[str, Any],
@@ -357,16 +359,24 @@ def compact_if_needed(
     thinking_level: str | None = None,
     agent_prompt: str = "",
     tool_result_preview_chars: int = 8000,
+    effective_request_limit: int | None = None,
+    compaction_trigger_ratio: float = 0.6,
 ) -> tuple[dict[str, Any], int]:
     """Summarize the transcript in bounded chunks using the configured provider sequence."""
     current_context = normalize_context(context)
     model = _resolve_litellm_model(
         model=model_entry["model"], provider=model_entry["provider"]
     )
-    trigger = (
-        int(model_entry.get("context_window_tokens") * 0.6)
-        if model_entry.get("context_window_tokens")
-        else 20000
+    base_limit = (
+        effective_request_limit or model_entry.get("context_window_tokens") or 20000
+    )
+    trigger = int(base_limit * compaction_trigger_ratio)
+    _COMPACT_LOG.debug(
+        "compact_if_needed: model=%s base_limit=%d trigger=%d ratio=%.2f",
+        model_entry.get("model", "unknown"),
+        base_limit,
+        trigger,
+        compaction_trigger_ratio,
     )
 
     def get_valid_cuts(start_cp: int) -> list[int]:
@@ -534,10 +544,23 @@ def compact_if_needed(
                 current_checkpoint = chosen_cut
                 chunk_success: bool = True
                 break
-            except Exception:
+            except Exception as _chunk_exc:
+                _COMPACT_LOG.warning(
+                    "compact_if_needed: provider=%s model=%s chunk summarization failed: %s: %s",
+                    entry.get("provider", "unknown"),
+                    entry.get("model", "unknown"),
+                    type(_chunk_exc).__name__,
+                    _chunk_exc,
+                )
                 continue
 
         if not chunk_success:
+            _COMPACT_LOG.warning(
+                "compact_if_needed: all providers failed to summarize chunk "
+                "(checkpoint=%d, chosen_cut=%d); stopping compaction.",
+                current_checkpoint,
+                chosen_cut,
+            )
             break
 
     return current_context, current_checkpoint

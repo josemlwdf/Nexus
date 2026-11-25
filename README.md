@@ -184,6 +184,69 @@ The models response contains every configured entry with its `id`, provider, mod
 
 Backend exceptions and runtime failures are written to `logs/backend.log`; per-model probe and request failures are written to `logs/models.log` with the exception type and sanitized provider message. The `logs` directory is created beside the active config file (including when `NEXUS_CONFIG_PATH` is set). Common credential patterns, including API keys and bearer tokens, are redacted. LiteLLM output written to stdout or stderr is suppressed during probes and requests; application file logging remains available.
 
+## Database Queue for Lock-Free Concurrency
+
+The backend uses a database queue system to eliminate SQLite "database is locked" errors and improve performance under concurrent load. This system serializes all database operations through a dedicated worker thread with a priority queue.
+
+### Features
+
+- **Zero lock contention** - Single writer thread eliminates database lock conflicts
+- **Priority-based execution** - Critical operations (status checks, cancellations) execute before bulk operations (history sync, listings)
+- **WAL mode** - Write-Ahead Logging enables better read concurrency
+- **Automatic fallback** - Falls back to original lock-based implementation if disabled
+
+### Configuration
+
+The database queue is **enabled by default**. To disable it:
+
+```bash
+export USE_DATABASE_QUEUE=false
+```
+
+When disabled, the system uses the original `threading.RLock` with retry logic.
+
+### Monitoring
+
+Check queue health via the `/health` endpoint:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+The response includes database queue metrics:
+
+```json
+{
+  "status": "ok",
+  "database_queue": {
+    "queue_depth": 5,
+    "operations_completed": 1234,
+    "operations_failed": 0,
+    "worker_alive": true,
+    "latency_seconds": {
+      "p50": 0.002,
+      "p95": 0.015,
+      "p99": 0.045
+    }
+  }
+}
+```
+
+For detailed statistics and recommendations:
+
+```bash
+curl http://127.0.0.1:8000/admin/database/queue-stats
+```
+
+### Documentation
+
+See [docs/database-queue-architecture.md](docs/database-queue-architecture.md) for:
+- Architecture diagrams
+- Operation priority guidelines
+- Performance tuning recommendations
+- Troubleshooting guide
+- Migration guide for custom operations
+
 ## Test (CI-friendly)
 
 ```bash

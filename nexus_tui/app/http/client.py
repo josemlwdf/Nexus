@@ -37,6 +37,7 @@ class NexusHttpMixin:
     - ``_selected_model_name`` : str | None
     - ``_model_button_map``    : dict[str, str]
     - ``_last_failed_prompt``  : str | None
+    - ``_last_context_window_error_job_id`` : str | None
     - ``_pending_retry_prompt``: str | None
     - ``_model_update_in_progress`` : bool
     - ``_jobs_loaded``    : bool
@@ -320,7 +321,16 @@ class NexusHttpMixin:
                 scroll_end=False,
             )
 
-            if self._last_failed_prompt:
+            if self._last_context_window_error_job_id:
+                retry_job_id = self._last_context_window_error_job_id
+                self._last_context_window_error_job_id = None
+                log.write(
+                    f"[{STATUS_COLOR}]Retrying failed request with larger context window..."
+                    f"[/{STATUS_COLOR}]",
+                    scroll_end=False,
+                )
+                await self._retry_failed_job(retry_job_id)
+            elif self._last_failed_prompt:
                 self._pending_retry_prompt = self._last_failed_prompt
                 from ..ui.screens import ModelSwitchRetryScreen
 

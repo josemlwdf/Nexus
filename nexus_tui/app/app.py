@@ -93,7 +93,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._consecutive_request_failures = 0
         self._model_button_map: dict[str, str] = {}
         self._last_failed_prompt: str | None = None
+        self._last_context_window_error_job_id: str | None = None
         self._pending_retry_prompt: str | None = None
+        self._retrying_job_ids: set[str] = set()
         self._jobs_loaded = False
         self._displayed_job_id: str | None = None
         self._rendered_scroll_messages: list[tuple[str, str]] = []
@@ -687,6 +689,14 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 )
                 return
 
+            if text.strip().lower() == "continue":
+                selected_job = self.jobs.get(self.active_job_id or "")
+                if selected_job and selected_job.status == "failed":
+                    if self._last_context_window_error_job_id == selected_job.id:
+                        self._last_context_window_error_job_id = None
+                    await self._retry_failed_job(selected_job.id)
+                    return
+
             self._log_view_mode = "conversation"
             if text.strip():
                 self._transient_command_output = None
@@ -968,7 +978,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         """Start a fresh conversation while keeping known sessions visible."""
         self.active_job_id = None
         self._last_failed_prompt = None
+        self._last_context_window_error_job_id = None
         self._pending_retry_prompt = None
+        self._retrying_job_ids.clear()
         question_panel = self._safe_query_one("#question-panel", QuestionPanel)
         if question_panel is not None:
             question_panel.display = False
