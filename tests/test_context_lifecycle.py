@@ -289,6 +289,262 @@ def test_parse_git_state_from_status_structured() -> None:
     assert "src/main.py" in snapshot["modified_files"]
 
 # ---------------------------------------------------------------------------
+# Task 1: Comprehensive test cases for corrected behavior
+# ---------------------------------------------------------------------------
+
+def test_parse_git_state_modified_files_reports_dirty() -> None:
+    """Status with modified files should report working_tree_clean: False."""
+    result: dict = {
+        "branch": "main",
+        "modified": ["src/app.py", "tests/test_app.py"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False, "modified files should mark tree as dirty"
+    assert "src/app.py" in snapshot["modified_files"]
+    assert "tests/test_app.py" in snapshot["modified_files"]
+
+def test_parse_git_state_deleted_files_reports_dirty() -> None:
+    """Status with deleted files should report working_tree_clean: False."""
+    result: dict = {
+        "branch": "main",
+        "deleted": ["old_file.py", "legacy.txt"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False, "deleted files should mark tree as dirty"
+    assert "old_file.py" in snapshot["modified_files"]
+    assert "legacy.txt" in snapshot["modified_files"]
+
+def test_parse_git_state_untracked_files_reports_dirty() -> None:
+    """Status with untracked_files should report working_tree_clean: False."""
+    result: dict = {
+        "branch": "feature",
+        "untracked_files": ["new_feature.py", "temp.log"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False, "untracked files should mark tree as dirty"
+    assert "new_feature.py" in snapshot["modified_files"]
+    assert "temp.log" in snapshot["modified_files"]
+
+def test_parse_git_state_multiple_change_types_aggregates_all() -> None:
+    """Status with multiple change types should aggregate all into modified_files."""
+    result: dict = {
+        "branch": "develop",
+        "modified": ["src/main.py"],
+        "deleted": ["old.py"],
+        "untracked": ["new.py"],
+        "staged": ["ready.py"],
+        "unstaged": ["work_in_progress.py"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False, "any changes should mark tree as dirty"
+    # All files from all categories should be present
+    assert "src/main.py" in snapshot["modified_files"]
+    assert "old.py" in snapshot["modified_files"]
+    assert "new.py" in snapshot["modified_files"]
+    assert "ready.py" in snapshot["modified_files"]
+    assert "work_in_progress.py" in snapshot["modified_files"]
+    # Each file should appear only once
+    assert len(snapshot["modified_files"]) == 5
+
+def test_parse_git_state_all_empty_lists_reports_clean() -> None:
+    """Status with ALL change fields explicitly empty should report working_tree_clean: True."""
+    result: dict = {
+        "branch": "main",
+        "modified": [],
+        "deleted": [],
+        "untracked": [],
+        "staged": [],
+        "unstaged": [],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is True, "all empty lists should mark tree as clean"
+    assert snapshot["modified_files"] == []
+
+def test_parse_git_state_no_change_fields_reports_unknown() -> None:
+    """Status with no change fields present should report working_tree_clean: None."""
+    result: dict = {
+        "branch": "main",
+        "head": "abc123",
+        "ahead": 0,
+        "behind": 0,
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is None, "missing change fields should leave clean status unknown"
+    assert snapshot["modified_files"] == []
+
+def test_parse_git_state_explicit_clean_false_overrides() -> None:
+    """Explicit clean: False should override field inspection."""
+    result: dict = {
+        "branch": "main",
+        "clean": False,
+        "modified": [],  # Empty but clean flag says dirty
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False, "explicit clean flag should take precedence"
+
+def test_parse_git_state_explicit_dirty_true_overrides() -> None:
+    """Explicit dirty: True should override field inspection."""
+    result: dict = {
+        "branch": "main",
+        "dirty": True,
+        # No change fields, but dirty flag says dirty
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False, "explicit dirty flag should take precedence"
+
+def test_parse_git_state_modified_files_field_variant() -> None:
+    """Status using 'modified_files' instead of 'modified' should work correctly."""
+    result: dict = {
+        "branch": "main",
+        "modified_files": ["src/util.py"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False
+    assert "src/util.py" in snapshot["modified_files"]
+
+def test_parse_git_state_deleted_files_field_variant() -> None:
+    """Status using 'deleted_files' instead of 'deleted' should work correctly."""
+    result: dict = {
+        "branch": "main",
+        "deleted_files": ["removed.py"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False
+    assert "removed.py" in snapshot["modified_files"]
+
+def test_parse_git_state_untracked_field_variant() -> None:
+    """Status using 'untracked' instead of 'untracked_files' should work correctly."""
+    result: dict = {
+        "branch": "main",
+        "untracked": ["temp.txt"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False
+    assert "temp.txt" in snapshot["modified_files"]
+
+def test_parse_git_state_changes_field_variant() -> None:
+    """Status using 'changes' field should work correctly."""
+    result: dict = {
+        "branch": "main",
+        "changes": ["modified.py"],
+    }
+    snapshot = parse_git_state_from_status(result)
+    assert snapshot["working_tree_clean"] is False
+    assert "modified.py" in snapshot["modified_files"]
+
+# ---------------------------------------------------------------------------
+# Task 5: Integration test covering dirty working tree scenarios
+# ---------------------------------------------------------------------------
+
+def test_integration_dirty_working_tree_through_auto_record() -> None:
+    """Integration test: dirty working tree status correctly updates task context.
+    
+    This validates the full call path from _maybe_auto_record_context through
+    parse_git_state_from_status, ensuring the bug fix works end-to-end.
+    """
+    ctx = empty_context()
+    
+    # Scenario 1: Initial dirty status with modified + untracked files
+    result: dict = {
+        "branch": "main",
+        "ahead": 2,
+        "behind": 0,
+        "modified": ["src/app.py"],
+        "untracked_files": ["temp.log"],
+    }
+    patch = _maybe_auto_record_context(
+        "git_manage",
+        result,
+        ctx,
+        failed=False,
+        tool_arguments={"action": "status"},
+    )
+    
+    assert patch is not None, "Expected auto-patch from dirty status"
+    assert "git_state" in patch
+    gs = patch["git_state"]
+    assert gs["working_tree_clean"] is False, "Dirty tree should report clean=False"
+    assert "src/app.py" in gs["modified_files"]
+    assert "temp.log" in gs["modified_files"]
+    assert len(gs["modified_files"]) == 2
+    
+    # Apply patch
+    ctx = apply_task_context_patch(ctx, patch)
+    assert ctx["git_state"]["working_tree_clean"] is False
+    
+    # Scenario 2: Commit clears some files but tree remains dirty
+    commit_result: dict = {
+        "exit_code": 0,
+        "commit": "abc1234",
+        "staged_diff_summary": {
+            "files": ["src/app.py"],
+        },
+    }
+    commit_patch = _maybe_auto_record_context(
+        "git_manage",
+        commit_result,
+        ctx,
+        failed=False,
+        tool_arguments={"action": "commit", "message": "fix bug"},
+    )
+    
+    assert commit_patch is not None
+    # Commit invalidates git_state
+    assert commit_patch["git_state"] is None
+    # files_changed is populated
+    assert "files_changed" in commit_patch
+    assert "src/app.py" in commit_patch["files_changed"]
+    
+    # Apply commit patch
+    ctx = apply_task_context_patch(ctx, commit_patch)
+    assert "git_state" not in ctx  # Invalidated
+    
+    # Scenario 3: New status shows tree still dirty (untracked file remains)
+    status_after_commit: dict = {
+        "branch": "main",
+        "ahead": 3,
+        "behind": 0,
+        "untracked_files": ["temp.log"],
+    }
+    final_patch = _maybe_auto_record_context(
+        "git_manage",
+        status_after_commit,
+        ctx,
+        failed=False,
+        tool_arguments={"action": "status"},
+    )
+    
+    assert final_patch is not None
+    assert "git_state" in final_patch
+    final_gs = final_patch["git_state"]
+    assert final_gs["working_tree_clean"] is False, "Untracked file should keep tree dirty"
+    assert "temp.log" in final_gs["modified_files"]
+    assert final_gs["ahead"] == 3
+    
+    # Scenario 4: Clean status after adding and committing the untracked file
+    clean_status: dict = {
+        "branch": "main",
+        "ahead": 4,
+        "modified": [],
+        "untracked": [],
+        "deleted": [],
+    }
+    clean_patch = _maybe_auto_record_context(
+        "git_manage",
+        clean_status,
+        ctx,
+        failed=False,
+        tool_arguments={"action": "status"},
+    )
+    
+    assert clean_patch is not None
+    assert "git_state" in clean_patch
+    clean_gs = clean_patch["git_state"]
+    assert clean_gs["working_tree_clean"] is True, "All empty lists should report clean"
+    assert clean_gs["modified_files"] == []
+    assert clean_gs["ahead"] == 4
+
+# ---------------------------------------------------------------------------
 # Step 3: mutating git_manage actions -> invalidate git_state
 # ---------------------------------------------------------------------------
 

@@ -155,6 +155,18 @@ class NexusHttpMixin:
         data = response.json()
         return str(data["job_id"])
 
+    async def doctor(self, prompt: str) -> dict[str, Any]:
+        """POST /doctor and return its response payload."""
+        assert self.client is not None
+        response = await self.client.post("/doctor", json={"prompt": prompt})
+        if response.status_code != 200:
+            try:
+                details = response.json().get("error", response.text)
+            except (ValueError, AttributeError):
+                details = response.text
+            raise RuntimeError(f"doctor failed ({response.status_code}): {details}")
+        return response.json()
+
     async def _respond_to_job(self, job_id: str, response_text: str) -> JobState:
         """POST /jobs/<id>/respond and return updated job."""
         assert self.client is not None

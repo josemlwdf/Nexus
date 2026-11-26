@@ -92,6 +92,23 @@ def parse_git_state_from_status(
     Accepts either a parsed JSON dict (preferred) or falls back to scanning
     *raw_text* for common textual patterns when the dict lacks keys.
 
+    Working tree clean detection follows this priority:
+    1. Explicit flags (clean, is_clean, dirty) override all field inspection
+    2. If no explicit flag, inspect change-indicating fields:
+       - modified, modified_files, changes
+       - deleted, deleted_files
+       - untracked, untracked_files
+       - staged, unstaged
+    3. Derivation rules:
+       - ANY non-empty field → working_tree_clean = False
+       - ALL present fields explicitly empty lists → working_tree_clean = True
+       - No change fields present → working_tree_clean = None (unknown)
+
+    Modified files aggregation:
+    - Collects files from ALL change-indicating fields
+    - Maintains order: modified first, then deleted, untracked, staged, unstaged
+    - Deduplicates: each file appears only once
+
     Returns a dict with keys:
         branch, head, ahead, behind, working_tree_clean, modified_files,
         last_verified_at.
@@ -135,20 +152,77 @@ def parse_git_state_from_status(
             except (TypeError, ValueError):
                 pass
         # Working tree clean flag
+        # Priority 1: Explicit clean/dirty flags override all field inspection
         if "clean" in result:
             snapshot["working_tree_clean"] = bool(result["clean"])
         elif "is_clean" in result:
             snapshot["working_tree_clean"] = bool(result["is_clean"])
         elif "dirty" in result:
             snapshot["working_tree_clean"] = not bool(result["dirty"])
-        elif result.get("changes") == [] or result.get("modified") == []:
-            snapshot["working_tree_clean"] = True
-        # Modified file list
-        for key in ("modified", "modified_files", "changes", "unstaged", "staged"):
-            val = result.get(key)
-            if isinstance(val, list) and val:
-                snapshot["modified_files"] = [str(f) for f in val]
-                break
+        else:
+            # Priority 2: Inspect all change-indicating fields
+            # Field list: modified, modified_files, changes, deleted, deleted_files,
+            # untracked, untracked_files, staged, unstaged
+            change_field_names = (
+                "modified", "modified_files", "changes",
+                "deleted", "deleted_files",
+                "untracked", "untracked_files",
+                "staged", "unstaged",
+            )
+            # Collect fields that are present and their values
+            has_any_field = False
+            has_non_empty_field = False
+            all_present_are_empty = True
+            
+            for field_name in change_field_names:
+                if field_name in result:
+                    has_any_field = True
+                    val = result[field_name]
+                    if isinstance(val, list):
+                        if len(val) > 0:
+                            has_non_empty_field = True
+                            all_present_are_empty = False
+                    elif val:  # Non-list, non-empty value
+                        has_non_empty_field = True
+                        all_present_are_empty = False
+            
+            # Derive working_tree_clean based on aggregated inspection:
+            # - If ANY field has changes → dirty (False)
+            # - If ALL present fields are explicitly empty lists → clean (True)
+            # - If no change fields present → unknown (None)
+            if has_non_empty_field:
+                snapshot["working_tree_clean"] = False
+            elif has_any_field and all_present_are_empty:
+                snapshot["working_tree_clean"] = True
+            # else: working_tree_clean remains None (no change fields found)
+        
+        # Modified file list - aggregate ALL change-indicating fields
+        # Order: modified, deleted, untracked, staged, unstaged
+        # Ensure each file appears only once (deduplicate)
+        all_changed_files: list[str] = []
+        seen_files: set[str] = set()
+        
+        # Priority order for aggregation
+        aggregation_fields = [
+            ("modified", "modified_files", "changes"),
+            ("deleted", "deleted_files"),
+            ("untracked", "untracked_files"),
+            ("staged",),
+            ("unstaged",),
+        ]
+        
+        for field_group in aggregation_fields:
+            for key in field_group:
+                val = result.get(key)
+                if isinstance(val, list) and val:
+                    for f in val:
+                        file_str = str(f)
+                        if file_str not in seen_files:
+                            all_changed_files.append(file_str)
+                            seen_files.add(file_str)
+                    break  # Only use first matching field in each group
+        
+        snapshot["modified_files"] = all_changed_files
 
     # Text-pattern fallback using raw_text or serialized result
     text = raw_text or (

@@ -72,6 +72,29 @@ def create_blueprint(
     """Build and return API routes blueprint."""
     bp = Blueprint("jobs", __name__)
 
+    @bp.post("/doctor")
+    def doctor_endpoint() -> tuple:
+        """Run the independent doctor agent against the configured model."""
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return jsonify({"error": "'prompt' (non-empty string) is required."}), 400
+        try:
+            from doctor.doctor import log_doctor_failure, run_doctor
+
+            response = run_doctor(prompt.strip(), config_path)
+        except Exception as exc:
+            BACKEND_LOG.exception("POST /doctor failed (%s)", type(exc).__name__)
+            try:
+                log_doctor_failure(exc, config_path)
+            except Exception:
+                # Keep the API error useful even if Doctor logging itself fails.
+                pass
+            return jsonify({"error": str(exc) or type(exc).__name__}), 502
+        return jsonify({"response": response}), 200
+
     @bp.errorhandler(sqlite3.OperationalError)
     def handle_database_lock_error(exc: sqlite3.OperationalError) -> tuple:
         """Handle SQLite OperationalError, distinguishing lock contention (503) from others (500)."""

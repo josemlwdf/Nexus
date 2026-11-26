@@ -87,6 +87,8 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self.job_order: list[str] = []
         self.active_job_id: str | None = None
         self._busy = False
+        self._doctor_prompt_pending = False
+        self._doctor_mode = False
         self._deferred_steering: list[str] = []
         self._progress_tasks: dict[str, asyncio.Task[Any]] = {}
         self._is_connected: bool | None = None
@@ -122,6 +124,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             ("/models", "List and select an available LLM model"),
             ("/mode", "Change the conversation mode: agent, multiagent, plan"),
             ("/mcp", "Show configured MCP servers and tools"),
+            ("/doctor", "Diagnose or repair Nexus or Handy Coder"),
             ("/refresh", "Refresh known sessions"),
             ("/clear", "Clear TUI and start a new conversation"),
             ("/new", "Alias for /clear"),
@@ -603,6 +606,20 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         log = self.query_one("#log-output", RichLog)
 
         try:
+            if self._doctor_prompt_pending and not is_slash_command(text):
+                prompt = text.strip()
+                if not prompt:
+                    log.write(
+                        f"[{ERROR_COLOR}]Enter a diagnostic prompt for Doctor.[/{ERROR_COLOR}]",
+                        scroll_end=False,
+                    )
+                    return
+                self._doctor_prompt_pending = False
+                command_input = self._safe_query_one("#command-input", TextArea)
+                if command_input is not None:
+                    command_input.placeholder = "Type a prompt or /help..."
+                await self._run_doctor(prompt, log)
+                return
             if text == "/stop":
                 await self._stop_active_job()
                 return
@@ -633,6 +650,21 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 return
             if text in {"/mcp", ":mcp"}:
                 await self._show_mcp_info()
+                return
+            if text == "/doctor" or text.startswith("/doctor "):
+                self._doctor_mode = True
+                prompt = text[len("/doctor"):].strip()
+                if not prompt:
+                    self._doctor_prompt_pending = True
+                    command_input = self._safe_query_one("#command-input", TextArea)
+                    if command_input is not None:
+                        command_input.placeholder = "Describe the issue for Doctor..."
+                    log.write(
+                        f"[{STATUS_COLOR}]Doctor ready. Enter your diagnostic prompt and press Enter.[/{STATUS_COLOR}]",
+                        scroll_end=False,
+                    )
+                    return
+                await self._run_doctor(prompt, log)
                 return
             if text == "/copy":
                 self._open_copy_message_panel()
@@ -668,6 +700,8 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 )
                 return
             if text in {"/clear", "/new"}:
+                self._doctor_mode = False
+                self._doctor_prompt_pending = False
                 self._log_view_mode = "conversation"
                 self._clear_local_workspace_state()
                 self._system_messages.pop("__new_conversation__", None)
@@ -687,6 +721,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     f"{text} (try /help)",
                     scroll_end=False,
                 )
+                return
+
+            if self._doctor_mode:
+                if text.strip():
+                    await self._run_doctor(text.strip(), log)
                 return
 
             if text.strip().lower() == "continue":
@@ -756,6 +795,20 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._busy = False
             self._update_status_hints()
             self._focus_prompt_if_no_interactive_panel()
+
+    async def _run_doctor(self, prompt: str, log: RichLog) -> None:
+        """Submit a diagnostic prompt and display the doctor result or API error."""
+        try:
+            payload = await self.doctor(prompt)
+            log.write(
+                f"[{STATUS_COLOR}]Doctor:[/{STATUS_COLOR}] {payload['response']}",
+                scroll_end=False,
+            )
+        except Exception as exc:
+            log.write(
+                f"[{ERROR_COLOR}]Doctor request failed:[/{ERROR_COLOR}] {exc}",
+                scroll_end=False,
+            )
 
     async def _fetch_and_store_job(self, job_id: str) -> None:
         """GET job status and render if active."""

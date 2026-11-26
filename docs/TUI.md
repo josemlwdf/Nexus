@@ -4,6 +4,7 @@ Here is a comprehensive design plan for the future **Terminal User Interface (TU
 
 * `Enter` submits the prompt once and clears the editor. `/stop` requests cancellation of the selected active session; it takes effect after any current model or tool call returns.
 * `/service` shows the service management group; use `/service install`, `/service uninstall`, `/service start`, or `/service restart`.
+* `/doctor <prompt>` sends a diagnostic request to the independent doctor agent and displays its response or API error in the log.
 * `/mode` shows the conversation mode group; use `/mode agent`, `/mode multiagent`, or `/mode plan`.
 * Submitting another prompt while a session is running steers that session.
 * The prompt header shows current context-window usage and the cumulative token usage for the selected session. A `~` marks estimated usage.
