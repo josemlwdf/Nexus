@@ -23,6 +23,25 @@ TUI MCP view options:
 - Type `/mcp` in the command input to display configured MCP servers and available tools.
 - Type `/models` to list configured provider/model choices; green and red dots show whether each model passed or failed its latest availability probe, and the selected entry is marked in the picker.
 - If a job fails because the configured LLM model is not found, the TUI offers the configured entries. Selecting one saves its ID in `selected_model` for future jobs.
+- Type `/doctor` to enter Doctor mode, then send diagnostic messages normally. `/new` starts a fresh conversation and exits Doctor mode.
+
+## Nexus Doctor
+
+The doctor runs outside Nexus's job system and uses the configured selected model, `terminal_exec`, and a persistent scratchpad at `doctor/scratchpad.md`. It reads `NEXUS_CONFIG_PATH` or `./config.json`. Doctor starts a fresh model conversation for each request and carries useful findings forward in the scratchpad. From the Nexus checkout, run it with the project virtual environment when present:
+
+```bash
+.venv/bin/python doctor/doctor.py "Diagnose why the API service will not start"
+```
+
+On Windows, use `.venv\Scripts\python.exe doctor\doctor.py "Diagnose the issue"`. The configured Handy Coder command and arguments are included in the model context to help locate that installation. The API provides the same agent while Nexus is running:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/doctor \\
+  -H 'Content-Type: application/json' \\
+  -d '{"prompt":"Diagnose why Handy Coder is unavailable"}'
+```
+
+The endpoint returns `{"response":"..."}`. The standalone CLI is the recovery path when the Nexus API is unavailable.
 
 TUI redesign interactions (`docs/TUI_REDESIGN.md`) now available:
 
@@ -182,7 +201,7 @@ curl -sS -X POST http://127.0.0.1:8000/llm/model \
 
 The models response contains every configured entry with its `id`, provider, model name, display label, and `available` boolean, plus the `selected_model` ID. `available` is false until a probe succeeds and becomes false again if the latest probe fails. The worker manager probes every configured entry at startup and retries unresponsive entries every 3 minutes while none respond, or hourly once at least one responds. Probe health is kept in memory and rebuilt on restart. Jobs start with the selected entry and fall back through configured entries.
 
-Backend exceptions and runtime failures are written to `logs/backend.log`; per-model probe and request failures are written to `logs/models.log` with the exception type and sanitized provider message. The `logs` directory is created beside the active config file (including when `NEXUS_CONFIG_PATH` is set). Common credential patterns, including API keys and bearer tokens, are redacted. LiteLLM output written to stdout or stderr is suppressed during probes and requests; application file logging remains available.
+Backend exceptions and runtime failures are written to `logs/backend.log`; per-model probe and request failures are written to `logs/models.log` with the exception type and sanitized provider message. Doctor failures include a traceback in `logs/doctor.log`. The `logs` directory is created beside the active config file (including when `NEXUS_CONFIG_PATH` is set). Common credential patterns, including API keys and bearer tokens, are redacted. LiteLLM output written to stdout or stderr is suppressed during probes and requests; application file logging remains available.
 
 ## Database Queue for Lock-Free Concurrency
 
