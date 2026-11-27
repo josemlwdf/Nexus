@@ -16,6 +16,15 @@ except Exception:  # pragma: no cover
     completion = None
     token_counter = None
 
+# Register Puter CustomLLM provider so puter/* model strings route to
+# /drivers/call (free-tier) instead of the blocked /puterai/openai/v1 gateway.
+try:
+    import agent_backend.app.puter_provider as _puter_provider  # noqa: F401
+    _PUTER_PROVIDER_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _puter_provider = None  # type: ignore[assignment]
+    _PUTER_PROVIDER_AVAILABLE = False
+
 AWAITING_INPUT_MARKER = "need_input"
 MODEL_NOT_FOUND_ERROR = "llm_model_not_found"
 CONTEXT_LIMIT_ERROR = "context_window_limit_exceeded"
@@ -75,12 +84,32 @@ def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
         if entry.get("registration") == "builtin"
     ]
 
-def _resolve_litellm_model(*, model: str, provider: str) -> str:
+def _resolve_litellm_model(
+    *, model: str, provider: str, base_url: str | None = None
+) -> str:
     """Build a LiteLLM model selector with provider prefix when needed."""
     cleaned_model = model.strip()
     cleaned_provider = provider.strip()
     if not cleaned_model:
         return cleaned_model
+    # Puter model IDs often contain a slash (for example
+    # ``deepseek/deepseek-v4-pro``), but LiteLLM still needs the custom
+    # provider prefix to select Nexus's /drivers/call handler.
+    if cleaned_provider.casefold() == "puter":
+        return (
+            cleaned_model
+            if cleaned_model.casefold().startswith("puter/")
+            else f"puter/{cleaned_model}"
+        )
+    # OpenAI-compatible endpoints still need their LiteLLM provider prefix.
+    # OpenRouter model IDs commonly contain a slash themselves, so detect the
+    # endpoint before the generic already-qualified-model check below.
+    if base_url and "openrouter.ai" in base_url.casefold():
+        return (
+            cleaned_model
+            if cleaned_model.startswith("openrouter/")
+            else f"openrouter/{cleaned_model}"
+        )
     if not cleaned_provider:
         return cleaned_model
     if "/" in cleaned_model:
@@ -2662,15 +2691,16 @@ def run_agent_loop(
 
             if steering_message_consumer is not None:
                 incoming_steering = steering_message_consumer(messages)
-                if incoming_steering:
-                    stale_goal_warning_cleared: bool = False
                 messages.extend(incoming_steering)
                 if task_context_provider is not None:
+                    prior_goal = active_context.get("goal")
                     task_context, context_checkpoint = task_context_provider()
                     from .context import normalize_context
 
                     active_context = normalize_context(task_context)
                     active_checkpoint = context_checkpoint
+                    if incoming_steering and active_context.get("goal") != prior_goal:
+                        stale_goal_warning_cleared: bool = True
 
             providers = llm_providers or [{"provider": provider, "model": model}]
             from .context import compact_if_needed
@@ -2739,7 +2769,9 @@ def run_agent_loop(
                                 "error": None,
                             }
                     litellm_model = _resolve_litellm_model(
-                        model=entry["model"], provider=entry["provider"]
+                        model=entry["model"],
+                        provider=entry["provider"],
+                        base_url=entry.get("base_url"),
                     )
                     completion_kwargs: dict[str, Any] = {
                         "model": litellm_model,
@@ -2817,9 +2849,12 @@ def run_agent_loop(
                             }
                         )
                     warning_cleared = (
-                        stale_goal_warning_state_provider()
-                        if stale_goal_warning_state_provider is not None
-                        else stale_goal_warning_cleared
+                        stale_goal_warning_cleared
+                        or (
+                            stale_goal_warning_state_provider()
+                            if stale_goal_warning_state_provider is not None
+                            else False
+                        )
                     )
                     if not warning_cleared and is_goal_likely_stale(
                         active_context, len(messages), active_checkpoint
@@ -2886,7 +2921,19 @@ def run_agent_loop(
 
                         completion_kwargs["api_key"] = api_key or os.getenv(key_env)
                     if entry.get("base_url"):
-                        completion_kwargs["api_base"] = entry["base_url"]
+                        _raw_base_url = entry["base_url"]
+                        # Puter URL conversion: the config may still reference the
+                        # blocked /puterai/openai/v1 gateway.  When the puter
+                        # CustomLLM handler is active it ignores api_base entirely
+                        # (it always posts to /drivers/call), but we also skip
+                        # setting api_base so LiteLLM doesn't forward a stale URL
+                        # to the custom handler's kwargs.
+                        if not (
+                            _PUTER_PROVIDER_AVAILABLE
+                            and _puter_provider is not None
+                            and _puter_provider.is_puter_blocked_base_url(_raw_base_url)
+                        ):
+                            completion_kwargs["api_base"] = _raw_base_url
                     if request_tools:
                         completion_kwargs["tools"] = request_tools
                     request_id: None = None

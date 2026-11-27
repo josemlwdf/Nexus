@@ -13,10 +13,16 @@ from typing import Any
 try:
     from .tools.terminal_exec import terminal_exec, tool_schema
     from .tools.scratchpad import scratchpad, tool_schema as scratchpad_tool_schema
+    from .tools.py_compile_check import py_compile_check, tool_schema as py_compile_tool_schema
 except ImportError:  # direct ``python doctor/doctor.py`` execution
     from tools.terminal_exec import terminal_exec, tool_schema
-    from tools.scratchpad import scratchpad, tool_schema as scratchpad_tool_schema
-
+    try:
+        from tools.scratchpad import scratchpad, tool_schema as scratchpad_tool_schema
+        from tools.py_compile_check import py_compile_check, tool_schema as py_compile_tool_schema
+    except Exception as e:
+        SCRATCHPAD_PATH = Path(__file__).resolve().parents[0] / "scratchpad.md"
+        with open(SCRATCHPAD_PATH, "a") as file:
+            file.write(f"\nDoctor own tools import error: {e}\n")
 SYSTEM_PROMPT = """You are the Nexus Doctor, an independent diagnostic and repair agent.
 Diagnose the user's issue by checking relevant services, configuration, and logs.
 You may run shell commands and make repairs when needed. Explain findings and
@@ -89,8 +95,24 @@ def run_doctor(prompt: str, config_path: str | None = None, *, completion_fn=Non
         raise ValueError("prompt must be a non-empty string")
     model_cfg, handy = load_doctor_config(config_path)
     if completion_fn is None:
-        from litellm import completion as completion_fn
-    model_name = f"{model_cfg['provider']}/{model_cfg['model']}"
+        import litellm
+
+        if model_cfg["provider"].casefold() == "puter":
+            # The standalone Doctor does not load the Nexus agent loop, which
+            # normally registers the custom Puter /drivers/call provider.
+            project_root = str(Path(__file__).resolve().parents[1])
+            if project_root not in sys.path:
+                sys.path.insert(0, project_root)
+            from agent_backend.app import puter_provider  # noqa: F401
+
+        completion_fn = litellm.completion
+    provider_prefix = f"{model_cfg['provider']}/"
+    configured_model = model_cfg["model"]
+    model_name = (
+        configured_model
+        if configured_model.casefold().startswith(provider_prefix.casefold())
+        else f"{provider_prefix}{configured_model}"
+    )
     system = SYSTEM_PROMPT.format(
         handy_command=handy.get("command", "(not configured)"),
         handy_args=json.dumps(handy.get("args", []), ensure_ascii=False),
@@ -101,7 +123,7 @@ def run_doctor(prompt: str, config_path: str | None = None, *, completion_fn=Non
         {"role": "system", "content": f"Doctor scratchpad:\n{scratchpad_content}"},
         {"role": "user", "content": prompt.strip()},
     ]
-    tools = [tool_schema(), scratchpad_tool_schema()]
+    tools = [tool_schema(), scratchpad_tool_schema(), py_compile_tool_schema()]
     budget = model_cfg.get("context_window_tokens") or 20000
     for _ in range(40):
         kwargs: dict[str, Any] = {
@@ -126,12 +148,17 @@ def run_doctor(prompt: str, config_path: str | None = None, *, completion_fn=Non
             assistant_calls.append({"id": call.id, "type": "function", "function": {"name": function.name, "arguments": function.arguments}})
         messages.append({"role": "assistant", "content": content, "tool_calls": assistant_calls})
         for call in calls:
-            if call.function.name not in {"terminal_exec", "scratchpad"}:
+            if call.function.name not in {"terminal_exec", "scratchpad", "py_compile_check"}:
                 result = {"error": "Unknown Doctor tool."}
             else:
                 try:
                     arguments = json.loads(call.function.arguments or "{}")
-                    result = terminal_exec(**arguments) if call.function.name == "terminal_exec" else scratchpad(**arguments)
+                    if call.function.name == "terminal_exec":
+                        result = terminal_exec(**arguments)
+                    elif call.function.name == "scratchpad":
+                        result = scratchpad(**arguments)
+                    else:
+                        result = py_compile_check(handy_config=handy, **arguments)
                 except Exception as exc:
                     result = {"error": f"{type(exc).__name__}: {exc}"}
             messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, ensure_ascii=False)})
@@ -187,8 +214,28 @@ def prune_messages(messages: list[dict[str, Any]], budget: int, model: str, tool
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Diagnose and repair Nexus or Handy Coder.")
-    parser.add_argument("prompt", help="Issue to diagnose")
+    parser.add_argument("prompt", nargs="?", help="Issue to diagnose")
+    parser.add_argument(
+        "--check-syntax", action="store_true",
+        help="Run py_compile on all application Python files and print results.",
+    )
     args = parser.parse_args(argv)
+
+    if args.check_syntax:
+        _, handy = load_doctor_config()
+        result = {"total_errors": 0}
+        try:
+            result = py_compile_check(handy_config=handy)
+        except Exception as e:
+            print(f"Doctor failed: {e}")
+            result = {"total_errors": 1}
+        import json as _json
+        print(_json.dumps(result, indent=2, ensure_ascii=False))
+        return 1 if result["total_errors"] > 0 else 0
+
+    if not args.prompt:
+        parser.error("prompt is required unless --check-syntax is used")
+
     try:
         print(run_doctor(args.prompt))
     except Exception as exc:

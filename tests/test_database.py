@@ -1270,7 +1270,7 @@ def test_accepted_actionable_turn_seeds_contract_and_archives_passed_criteria(
         },
         {
             "id": "open",
-            "description": "Still needed",
+            "description": "Add a regression test",
             "status": "pending",
             "evidence": None,
         },
@@ -1297,7 +1297,9 @@ def test_clarification_turn_resets_warning_state_without_seeding_criterion(
     job = create_job(db_path, "initial task")
     update_job(db_path, job["id"], status="completed")
 
-    submitted = submit_human_response(db_path, job["id"], "What does that mean?")
+    submitted = submit_human_response(
+        db_path, job["id"], "What does that mean?", requires_verification=False
+    )
     assert submitted["goal_contract"]["criteria"] == job["goal_contract"]["criteria"]
     assert submitted["active_task"]["turn_state"]["stale_goal_warning_cleared"] is False
 
@@ -1621,6 +1623,76 @@ def test_submit_human_response_substantive_does_mutate_contract(tmp_path) -> Non
 
     assert result is not None
     assert result["task_context"]["goal"] == "now implement the payment module"
+
+def test_direct_steering_replaces_stale_fallback_and_obsolete_work(tmp_path) -> None:
+    db_path = str(tmp_path / "direct-steering-contract.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="commit all")
+    contract = job["goal_contract"]
+    contract.update(
+        pending_work=["stage the changes", "verify payment parser"],
+        blockers=["old staging blocker"],
+    )
+    from agent_backend.app.database import update_goal_contract
+
+    update_goal_contract(db_path, job["id"], contract)
+    update_job(db_path, job["id"], status="completed")
+
+    result = submit_human_response(
+        db_path, job["id"], "implement the payment parser"
+    )
+
+    descriptions = [item["description"] for item in result["goal_contract"]["criteria"]]
+    assert "Fulfill objective: commit all" not in descriptions
+    assert "Fulfill objective: implement the payment parser" in descriptions
+    assert result["goal_contract"]["pending_work"] == ["verify payment parser"]
+    assert result["goal_contract"]["blockers"] == []
+    assert result["active_task"]["turn_state"]["stale_goal_warning_cleared"] is True
+
+def test_queued_steering_refreshes_contract_and_warning_state(tmp_path) -> None:
+    db_path = str(tmp_path / "queued-steering-contract.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="commit all")
+    contract = job["goal_contract"]
+    contract.update(
+        pending_work=["stage the changes"], blockers=["old blocker"]
+    )
+    from agent_backend.app.database import update_goal_contract
+
+    update_goal_contract(db_path, job["id"], contract)
+    update_job(db_path, job["id"], status="running")
+    submit_human_response(db_path, job["id"], "implement the payment parser")
+    consume_steering_messages(
+        db_path, job["id"], [{"role": "user", "content": "commit all"}]
+    )
+
+    stored = get_job(db_path, job["id"])
+    descriptions = [item["description"] for item in stored["goal_contract"]["criteria"]]
+    assert "Fulfill objective: commit all" not in descriptions
+    assert "Fulfill objective: implement the payment parser" in descriptions
+    assert stored["goal_contract"]["pending_work"] == []
+    assert stored["goal_contract"]["blockers"] == []
+    assert stored["active_task"]["turn_state"]["stale_goal_warning_cleared"] is True
+
+def test_steering_preserves_explicit_current_objective_work(tmp_path) -> None:
+    db_path = str(tmp_path / "current-steering-work.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="implement payment parser with regression tests")
+    contract = job["goal_contract"]
+    contract["criteria"] = [
+        {"id": "tests", "description": "Add regression tests", "status": "pending"}
+    ]
+    contract["pending_work"] = ["write regression tests"]
+    from agent_backend.app.database import update_goal_contract
+
+    update_goal_contract(db_path, job["id"], contract)
+    update_job(db_path, job["id"], status="completed")
+    result = submit_human_response(
+        db_path, job["id"], "implement payment parser and add regression tests"
+    )
+
+    assert any(c["id"] == "tests" for c in result["goal_contract"]["criteria"])
+    assert result["goal_contract"]["pending_work"] == ["write regression tests"]
 
 def test_queued_steering_mixed_flags_updates_from_last_substantive(tmp_path) -> None:
     """consume_steering_messages must derive goal from the last requires_verification=1 message."""

@@ -14,6 +14,7 @@ import pytest
 import httpx
 
 from doctor.doctor import prune_messages, run_doctor
+from doctor.tools.py_compile_check import py_compile_check
 from doctor.tools.terminal_exec import terminal_exec
 from doctor.tools.scratchpad import scratchpad
 from nexus_tui.app.app import NexusTUI
@@ -65,11 +66,30 @@ def test_doctor_uses_selected_credentials_handy_path_and_only_shell_tool(tmp_pat
     assert result == "diagnosis complete"
     assert received["model"] == "anthropic/chosen-model"
     assert received["api_key"] == "configured-test-key"
-    assert [tool["function"]["name"] for tool in received["tools"]] == ["terminal_exec", "scratchpad"]
+    assert [tool["function"]["name"] for tool in received["tools"]] == ["terminal_exec", "scratchpad", "py_compile_check"]
     assert [m["role"] for m in received["messages"]] == ["system", "system", "user"]
     system_prompt = received["messages"][0]["content"]
     assert "/opt/handy-coder/server.py" in system_prompt
     assert "--stdio" in system_prompt
+
+
+def test_doctor_does_not_duplicate_provider_prefix(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({
+            "llm": [{"id": "nvidia", "provider": "nvidia", "model": "nvidia/nemotron-test"}],
+            "selected_model": "nvidia",
+        }),
+        encoding="utf-8",
+    )
+    received = {}
+
+    def fake_completion(**kwargs):
+        received.update(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))])
+
+    assert run_doctor("diagnose", str(config_path), completion_fn=fake_completion) == "ok"
+    assert received["model"] == "nvidia/nemotron-test"
 
 
 def test_standalone_cli_runs_outside_checkout_without_nexus_or_handy(tmp_path):
@@ -104,7 +124,7 @@ def test_standalone_cli_runs_outside_checkout_without_nexus_or_handy(tmp_path):
 def completion(**kwargs):
     assert kwargs['model'] == 'openai/test-model'
     assert kwargs['api_key'] == 'configured-credential'
-    assert [tool['function']['name'] for tool in kwargs['tools']] == ['terminal_exec', 'scratchpad']
+    assert [tool['function']['name'] for tool in kwargs['tools']] == ['terminal_exec', 'scratchpad', 'py_compile_check']
     assert '/missing/handy/server.py' in kwargs['messages'][0]['content']
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='standalone ready', tool_calls=None))])
 """,
@@ -387,3 +407,160 @@ def test_bare_doctor_command_requests_prompt_in_existing_input(monkeypatch):
             assert not app._doctor_mode
 
     asyncio.run(run_test())
+
+
+def test_py_compile_check_no_errors(tmp_path):
+    nexus_dir = tmp_path / "nexus"
+    handy_dir = tmp_path / "handy"
+    (nexus_dir / "app").mkdir(parents=True)
+    (nexus_dir / ".venv" / "lib").mkdir(parents=True)
+    (handy_dir / "lib").mkdir(parents=True)
+
+    valid_nexus = nexus_dir / "app" / "main.py"
+    valid_nexus.write_text("x = 1 + 2\n", encoding="utf-8")
+    (nexus_dir / ".venv" / "lib" / "ignored.py").write_text("def broken(:\n", encoding="utf-8")
+    (nexus_dir / "app" / "test_ignored.py").write_text("def broken(:\n", encoding="utf-8")
+    (nexus_dir / "app" / "conftest.py").write_text("def broken(:\n", encoding="utf-8")
+
+    valid_handy = handy_dir / "lib" / "helper.py"
+    valid_handy.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    handy_entry = handy_dir / "handy_coder_mcp.py"
+    handy_entry.write_text("import sys\n", encoding="utf-8")
+
+    result = py_compile_check(
+        nexus_root=str(nexus_dir),
+        handy_config={"command": "/usr/bin/python3", "args": [str(handy_entry), "--root", str(nexus_dir)]},
+    )
+
+    assert result["total_errors"] == 0
+    assert result["total_files"] == 3
+    assert result["projects"]["nexus"]["unreachable"] is False
+    assert result["projects"]["nexus"]["files"] == [str(valid_nexus.resolve())]
+    assert result["projects"]["handy_coder"]["unreachable"] is False
+    assert result["projects"]["handy_coder"]["root"] == str(handy_dir.resolve())
+    assert set(result["projects"]["handy_coder"]["files"]) == {
+        str(handy_entry.resolve()),
+        str(valid_handy.resolve()),
+    }
+
+
+def test_py_compile_check_detects_error(tmp_path):
+    nexus_dir = tmp_path / "nexus"
+    nexus_dir.mkdir()
+    bad_file = nexus_dir / "broken.py"
+    bad_file.write_text("def broken(:\n    pass\n", encoding="utf-8")
+
+    result = py_compile_check(nexus_root=str(nexus_dir), handy_config={})
+
+    assert result["total_files"] == 1
+    assert result["total_errors"] == 1
+    assert str(bad_file.resolve()) in result["projects"]["nexus"]["errors"]
+
+
+def test_py_compile_check_handy_unreachable(tmp_path):
+    nexus_dir = tmp_path / "nexus"
+    nexus_dir.mkdir()
+
+    missing_result = py_compile_check(
+        nexus_root=str(nexus_dir),
+        handy_config={"args": [str(tmp_path / "does_not_exist" / "handy_coder_mcp.py")]},
+    )
+    handy_info = missing_result["projects"]["handy_coder"]
+    assert handy_info["unreachable"] is True
+    assert handy_info["root"] is None
+    assert "does not exist" in handy_info["unreachable_reason"]
+
+    empty_result = py_compile_check(nexus_root=str(nexus_dir), handy_config={})
+    assert empty_result["projects"]["handy_coder"]["unreachable"] is True
+    assert "No args configured" in empty_result["projects"]["handy_coder"]["unreachable_reason"]
+
+
+def test_py_compile_check_registered_in_doctor(tmp_path, monkeypatch):
+    handy_dir = tmp_path / "handy"
+    handy_dir.mkdir()
+    handy_entry = handy_dir / "handy_coder_mcp.py"
+    handy_entry.write_text("x = 1\n", encoding="utf-8")
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "llm": [{"id": "m", "provider": "openai", "model": "m"}],
+                "selected_model": "m",
+                "mcp": [{"name": "handy-coder", "command": "python", "args": [str(handy_entry)]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls = iter([
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                id="call-1",
+                                function=SimpleNamespace(name="py_compile_check", arguments="{}"),
+                            )
+                        ],
+                    )
+                )
+            ]
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="syntax check complete", tool_calls=None)
+                )
+            ]
+        ),
+    ])
+    recorded_messages = []
+
+    def fake_completion(**kwargs):
+        recorded_messages.append(kwargs["messages"])
+        return next(calls)
+
+    result = run_doctor("run pycompile check", str(config_path), completion_fn=fake_completion)
+    assert result == "syntax check complete"
+    tool_msg = next(m for m in recorded_messages[-1] if m.get("role") == "tool")
+    payload = json.loads(tool_msg["content"])
+    assert payload["projects"]["handy_coder"]["unreachable"] is False
+    assert payload["projects"]["handy_coder"]["root"] == str(handy_dir.resolve())
+
+
+def test_doctor_cli_check_syntax(tmp_path):
+    handy_dir = tmp_path / "handy"
+    handy_dir.mkdir()
+    handy_entry = handy_dir / "handy_coder_mcp.py"
+    handy_entry.write_text("ok = True\n", encoding="utf-8")
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "llm": [{"id": "m", "provider": "openai", "model": "m"}],
+                "selected_model": "m",
+                "mcp": [{"name": "handy-coder", "command": "python", "args": [str(handy_entry)]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["NEXUS_CONFIG_PATH"] = str(config_path)
+    process = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parents[1] / "doctor" / "doctor.py"), "--check-syntax"],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    payload = json.loads(process.stdout)
+    assert payload["projects"]["handy_coder"]["unreachable"] is False
+    assert payload["projects"]["handy_coder"]["root"] == str(handy_dir.resolve())
+    assert payload["total_errors"] == 0

@@ -271,6 +271,110 @@ def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> Non
     assert stored is not None
     assert stored["status"] == "completed"
 
+def test_evaluator_receives_refreshed_contract_after_recovered_steering(
+    tmp_path, monkeypatch
+) -> None:
+    db_path, manager = _make_manager(tmp_path)
+    manager.llm_providers = [{"id": "configured-test", "provider": "openai", "model": "gpt-test"}]
+    manager.selected_model = "configured-test"
+    job = create_job(db_path, prompt="commit all")
+    contract = job["goal_contract"]
+    contract["pending_work"] = [
+        "stage the old changes",
+        "commit the old changes",
+        "write regression tests",
+    ]
+    contract["blockers"] = ["old staging blocker"]
+    from agent_backend.app.database import update_goal_contract
+
+    update_goal_contract(db_path, job["id"], contract)
+    evaluator_contracts: list[dict] = []
+    evaluator_histories: list[list[dict]] = []
+    contracts_after_steering: list[dict] = []
+
+    def evaluate(**kwargs):
+        import copy
+
+        evaluator_contracts.append(copy.deepcopy(kwargs["contract"]))
+        evaluator_histories.append(kwargs["history"])
+        return {
+            "criteria": [
+                {**item, "status": "passed", "evidence": "recovered execution"}
+                for item in kwargs["contract"].get("criteria", [])
+            ],
+            "pending_work": [],
+            "blockers": [],
+            "complete": True,
+        }
+
+    monkeypatch.setattr(goals_module, "evaluate_goal", evaluate)
+
+    def fake_run_agent_loop(*, history, steering_message_consumer, **kwargs):
+        del kwargs
+        objective = "Revise the feature workflow:\n- Add regression tests\n- Preserve backward compatibility"
+        submit_human_response(db_path, job["id"], objective)
+        updated_history = history + steering_message_consumer(history)
+        contracts_after_steering.append(get_job(db_path, job["id"])["goal_contract"])
+        updated_history += [
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "stage-call",
+                    "type": "function",
+                    "function": {
+                        "name": "git_manage",
+                        "arguments": '{"action":"add","all":true}',
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "stage-call",
+                "content": '{"action":"add","status":"SUCCESS","staged_files":["src/feature.py"]}',
+            },
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "commit-call",
+                    "type": "function",
+                    "function": {
+                        "name": "git_manage",
+                        "arguments": '{"action":"commit","message":"complete feature workflow"}',
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "commit-call",
+                "content": '{"action":"commit","status":"SUCCESS","commit":"abc123"}',
+            },
+        ]
+        return {
+            "status": "completed",
+            "selected_model": "configured-test",
+            "history": updated_history + [{"role": "assistant", "content": "done"}],
+            "output": "done",
+            "error": None,
+        }
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
+    manager._run_job(job["id"])
+
+    assert len(evaluator_contracts) == 1
+    assert contracts_after_steering[0]["pending_work"] == ["write regression tests"]
+    evaluated = evaluator_contracts[0]
+    descriptions = [item["description"] for item in evaluated["criteria"]]
+    assert "Fulfill objective: commit all" not in descriptions
+    assert "Add regression tests" in descriptions
+    assert "Preserve backward compatibility" in descriptions
+    assert evaluated["pending_work"] == ["write regression tests"]
+    assert evaluated["blockers"] == []
+    evidence_history = evaluator_histories[0]
+    tool_results = [item for item in evidence_history if item.get("role") == "tool"]
+    assert [item["tool_call_id"] for item in tool_results] == ["stage-call", "commit-call"]
+    assert '"status":"SUCCESS"' in tool_results[0]["content"]
+    assert '"status":"SUCCESS"' in tool_results[1]["content"]
+
 
 def test_run_job_accepts_advertised_git_management_category(tmp_path, monkeypatch) -> None:
     db_path, manager = _make_manager(tmp_path)
@@ -618,7 +722,11 @@ def test_classified_new_objective_reaches_next_model_request(tmp_path, monkeypat
     manager._run_job(job["id"])
 
     request_messages = requests[-1]["messages"]
-    injected_context = request_messages[0]["content"]
+    injected_context = "\n".join(
+        message.get("content", "")
+        for message in request_messages
+        if message.get("role") == "system"
+    )
     assert "second objective" in injected_context
     assert "old episode decision" not in injected_context
     switched = get_job(db_path, job["id"])

@@ -544,6 +544,66 @@ def _initial_goal_contract(prompt: str) -> dict[str, Any]:
         "status": "active",
     }
 
+def _item_applies_to_objective(item: Any, objective: str) -> bool:
+    """Return whether an earlier explicit item still describes the new objective."""
+    if isinstance(item, dict):
+        value = (
+            item.get("description") or item.get("text") or item.get("item")
+            or item.get("issue") or item.get("action")
+        )
+    else:
+        value = item
+    text = str(value or "").strip()
+    if not text or text.casefold().startswith("fulfill objective:"):
+        return False
+    normalized_objective = re.sub(r"\s+", " ", objective.casefold()).strip()
+    normalized_text = re.sub(r"\s+", " ", text.casefold()).strip()
+    if normalized_text in normalized_objective:
+        return True
+    stop_words = {"the", "a", "an", "and", "or", "to", "for", "of", "in", "on", "with", "it", "this", "that", "still", "needed"}
+    words = {
+        word for word in re.findall(r"[a-z0-9]+", normalized_text)
+        if len(word) > 2 and word not in stop_words
+    }
+    if not words:
+        return False
+    objective_words = set(re.findall(r"[a-z0-9]+", normalized_objective))
+    return len(words & objective_words) / len(words) >= 0.5
+
+def _contract_for_steered_objective(
+    previous: dict[str, Any], objective: str
+) -> dict[str, Any]:
+    """Refresh objective criteria while retaining only applicable explicit work."""
+    if str(previous.get("objective") or "").strip() == objective:
+        return previous
+    refreshed = _initial_goal_contract(objective)
+    prior_criteria = previous.get("criteria") or []
+    new_criteria = list(refreshed.get("criteria") or [])
+    new_descriptions = {
+        str(item.get("description") or "").casefold()
+        for item in new_criteria if isinstance(item, dict)
+    }
+    retained: list = []
+    for item in prior_criteria:
+        if not isinstance(item, dict) or item.get("status") == "passed":
+            continue
+        description = str(item.get("description") or "")
+        if (
+            _item_applies_to_objective(item, objective)
+            and description.casefold() not in new_descriptions
+        ):
+            retained.append(item)
+    refreshed["criteria"] = retained + new_criteria
+    refreshed["pending_work"] = [
+        item for item in (previous.get("pending_work") or [])
+        if _item_applies_to_objective(item, objective)
+    ]
+    # Blockers and stop state belong to the prior objective and must be re-earned.
+    refreshed["blockers"] = []
+    refreshed["status"] = "active"
+    refreshed["stop_reason"] = None
+    return refreshed
+
 def init_db(db_path: str) -> None:
     """Init db function."""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -2772,60 +2832,31 @@ def submit_human_response(
         # Non-substantive turns (acks, flow-control) still get appended to history
         # but must not silently overwrite the active objective.
         if requires_verification:
+            previous_goal = str(
+                (json.loads(job.get("task_context") or "{}")).get("goal") or ""
+            ).strip()
+            objective = str(response_text or "").strip()
             context = _task_context_for_prompt(
-                json.loads(job.get("task_context") or "{}"), response_text
+                json.loads(job.get("task_context") or "{}"), objective
             )
+            if objective != previous_goal:
+                context["pending_work"] = []
+                context["blockers"] = []
+                active["turn_state"]["stale_goal_warning_cleared"] = True
+            passed = [
+                item for item in (contract.get("criteria") or [])
+                if isinstance(item, dict) and item.get("status") == "passed"
+            ]
+            if passed:
+                active.setdefault("turn_history", []).append(
+                    {"criteria": passed, "archived_at": _utc_now_iso()}
+                )
+            contract = _contract_for_steered_objective(contract, objective)
+            active["objective"] = objective
             active["task_context"] = {
                 key: value for key, value in context.items() if key != "project_facts"
             }
-            import re
-
-            actionable_verbs: set = {
-                "commit",
-                "push",
-                "modify",
-                "change",
-                "update",
-                "refactor",
-                "implement",
-                "fix",
-                "investigate",
-                "check",
-                "run",
-                "test",
-                "revert",
-                "delete",
-                "remove",
-                "add",
-                "create",
-                "move",
-            }
-            if set(re.findall(r"[a-z]+", response_text.casefold())) & actionable_verbs:
-                criteria = list(contract.get("criteria") or [])
-                passed: list = [
-                    item
-                    for item in criteria
-                    if isinstance(item, dict) and item.get("status") == "passed"
-                ]
-                if passed:
-                    active.setdefault("turn_history", []).append(
-                        {"criteria": passed, "archived_at": _utc_now_iso()}
-                    )
-                unresolved: list = [
-                    item
-                    for item in criteria
-                    if not isinstance(item, dict) or item.get("status") != "passed"
-                ]
-                unresolved.append(
-                    {
-                        "id": f"turn_{uuid.uuid4().hex[:12]}",
-                        "description": response_text.strip(),
-                        "status": "pending",
-                        "evidence": None,
-                    }
-                )
-                contract["criteria"] = unresolved
-                active["goal_contract"] = contract
+            active["goal_contract"] = contract
         else:
             # Non-substantive turn: preserve existing context unchanged.
             context = json.loads(job.get("task_context") or "{}")
@@ -3040,14 +3071,31 @@ def consume_steering_messages(
             (job_id,),
         ).fetchone()
         active = json.loads(active_row["active_task"] or "{}")
-        active["turn_state"] = {"stale_goal_warning_cleared": False}
+        previous_context = json.loads(active_row["task_context"] or "{}")
+        previous_goal = str(previous_context.get("goal") or "").strip()
 
         if substantive_rows:
             # Refresh goal/context/contract from the last substantive turn.
             last_substantive = substantive_rows[-1]["content"]
-            context = json.loads(active_row["task_context"] or "{}")
-            context = _task_context_for_prompt(context, last_substantive)
-            contract = _initial_goal_contract(last_substantive)
+            objective = str(last_substantive or "").strip()
+            context = _task_context_for_prompt(previous_context, objective)
+            previous_contract = json.loads(active_row["goal_contract"] or "{}")
+            passed = [
+                item for item in (previous_contract.get("criteria") or [])
+                if isinstance(item, dict) and item.get("status") == "passed"
+            ]
+            if passed:
+                active.setdefault("turn_history", []).append(
+                    {"criteria": passed, "archived_at": _utc_now_iso()}
+                )
+            contract = _contract_for_steered_objective(previous_contract, objective)
+            if objective != previous_goal:
+                context["pending_work"] = []
+                context["blockers"] = []
+                active["turn_state"] = {
+                    **(active.get("turn_state") or {}),
+                    "stale_goal_warning_cleared": True,
+                }
             active["objective"] = str(last_substantive or "").strip()
             active["goal_contract"] = contract
             active["task_context"] = {
@@ -3055,7 +3103,7 @@ def consume_steering_messages(
             }
         else:
             # All queued messages are non-substantive – keep current objective unchanged.
-            context = json.loads(active_row["task_context"] or "{}")
+            context = previous_context
             contract = json.loads(
                 conn.execute(
                     "SELECT goal_contract FROM jobs WHERE id=?", (job_id,)

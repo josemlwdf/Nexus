@@ -5002,3 +5002,63 @@ def test_strip_internal_meta_tool_turns_drops_unmatched_newer_context_call() -> 
     assert ids == ["paired"]
     assert any(msg.get("tool_call_id") == "paired" for msg in kept)
     assert not any(msg.get("tool_call_id") == "orphan" for msg in kept)
+
+def test_long_history_substantive_steering_suppresses_stale_warning(monkeypatch) -> None:
+    captured: list[dict] = []
+
+    def fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    history = [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": f"turn {index}"}
+        for index in range(12)
+    ]
+
+    result = run_agent_loop(
+        prompt="old objective",
+        history=history,
+        agent_prompt="ROLE\nCORE RULES\nBe safe.",
+        task_context={"goal": "old objective"},
+        steering_message_consumer=lambda _history: [
+            {"role": "user", "content": "implement the current objective"}
+        ],
+        task_context_provider=lambda: ({"goal": "implement the current objective"}, 0),
+        stale_goal_warning_state_provider=lambda: False,
+    )
+
+    assert result["status"] == "completed"
+    system_content = " ".join(
+        message["content"]
+        for message in captured[0]["messages"]
+        if message.get("role") == "system"
+    )
+    assert "goal may be stale" not in system_content
+
+def test_long_history_unchanged_goal_still_warns(monkeypatch) -> None:
+    captured: list[dict] = []
+
+    def fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    history = [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": f"turn {index}"}
+        for index in range(12)
+    ]
+    result = run_agent_loop(
+        prompt="old objective",
+        history=history,
+        agent_prompt="ROLE\nCORE RULES\nBe safe.",
+        task_context={"goal": "old objective"},
+    )
+
+    assert result["status"] == "completed"
+    system_content = " ".join(
+        message["content"]
+        for message in captured[0]["messages"]
+        if message.get("role") == "system"
+    )
+    assert "goal may be stale" in system_content

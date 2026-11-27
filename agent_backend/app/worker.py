@@ -484,6 +484,12 @@ class JobWorkerManager:
             litellm.drop_params = True
             from litellm import completion
 
+            # Ensure the Puter custom provider is registered before probing
+            try:
+                import agent_backend.app.puter_provider as _puter_prov
+            except Exception:
+                _puter_prov = None  # type: ignore[assignment]
+
             kwargs: dict[str, Any] = {
                 "model": f"{entry['provider']}/{entry['model']}",
                 "messages": [{"role": "user", "content": "Answer Literally with `OK`"}],
@@ -494,7 +500,14 @@ class JobWorkerManager:
                     entry["api_key_env"]
                 )
             if entry.get("base_url"):
-                kwargs["api_base"] = entry["base_url"]
+                # Skip forwarding the blocked Puter gateway URL — the custom
+                # handler always uses /drivers/call and ignores api_base.
+                _base = entry["base_url"]
+                if not (
+                    _puter_prov is not None
+                    and _puter_prov.is_puter_blocked_base_url(_base)
+                ):
+                    kwargs["api_base"] = _base
             with suppress_provider_output():
                 completion(**kwargs)
             return True
