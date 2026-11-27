@@ -4456,14 +4456,8 @@ def test_system_message_prefix_order_with_stale_warning(monkeypatch) -> None:
         f"stale warning expected at [3]: {system_msgs[3]['content'][:80]}"
     )
 
-def test_request_omits_update_task_context_turns_after_patch(monkeypatch) -> None:
-    """update_task_context call and tool-result must not appear in subsequent requests.
-
-    The canonical task state is already injected via the system-prompt
-    Structured task context block; retaining the raw patch history duplicates
-    the payload and can expose stale snapshots when only the system prompt
-    was refreshed (Defect 4).
-    """
+def test_request_keeps_latest_update_task_context_pair(monkeypatch) -> None:
+    """The newest context patch and matching result stay paired in history."""
     requests: list[dict] = []
     calls: int = 0
 
@@ -4491,7 +4485,8 @@ def test_request_omits_update_task_context_turns_after_patch(monkeypatch) -> Non
                                                 "arguments": {
                                                     "content": {
                                                         "project_facts": [
-                                                            "11 commits ahead of origin/main"
+                                                            "11 commits ahead of origin/main",
+                                                            "The application uses Flask",
                                                         ]
                                                     }
                                                 },
@@ -4527,25 +4522,18 @@ def test_request_omits_update_task_context_turns_after_patch(monkeypatch) -> Non
         for m in second_messages
     ), "Structured task context missing from second request system prompt"
 
-    # 2. The update_task_context assistant tool call must NOT appear
-    for msg in second_messages:
-        if msg.get("role") == "assistant":
-            for tc in msg.get("tool_calls") or []:
-                from agent_backend.app.agent import loop as _loop
-
-                name, _args, _proxy = _loop._extract_tool_call_info(tc)
-                assert name != "update_task_context", (
-                    "update_task_context tool call leaked into second request"
-                )
-
-    # 3. The tool result for ctx-1 must NOT appear
-    assert not any(
+    assert any(
+        call.get("id") == "ctx-1"
+        for msg in second_messages
+        for call in msg.get("tool_calls") or []
+    )
+    assert any(
         m.get("role") == "tool" and m.get("tool_call_id") == "ctx-1"
         for m in second_messages
-    ), "update_task_context tool result leaked into second request"
+    )
 
-def test_request_omits_update_task_context_called_directly(monkeypatch) -> None:
-    """update_task_context called directly (not via invoke_tool) is also stripped."""
+def test_request_keeps_direct_update_task_context_pair(monkeypatch) -> None:
+    """Direct update_task_context calls retain their matching tool result."""
     requests: list[dict] = []
     calls: int = 0
 
@@ -4593,20 +4581,15 @@ def test_request_omits_update_task_context_called_directly(monkeypatch) -> None:
         for m in second_messages
     ), "Structured task context missing from second request"
 
-    for msg in second_messages:
-        if msg.get("role") == "assistant":
-            for tc in msg.get("tool_calls") or []:
-                from agent_backend.app.agent import loop as _loop
-
-                name, _args, _proxy = _loop._extract_tool_call_info(tc)
-                assert name != "update_task_context", (
-                    "direct update_task_context call leaked into second request"
-                )
-
-    assert not any(
+    assert any(
+        call.get("id") == "ctx-direct"
+        for msg in second_messages
+        for call in msg.get("tool_calls") or []
+    )
+    assert any(
         m.get("role") == "tool" and m.get("tool_call_id") == "ctx-direct"
         for m in second_messages
-    ), "update_task_context tool result leaked into second request"
+    )
 
 def test_strip_internal_meta_tool_turns_drops_content_when_only_update_task_context() -> (
     None
@@ -4643,20 +4626,9 @@ def test_strip_internal_meta_tool_turns_drops_content_when_only_update_task_cont
 
     stripped = loop._strip_internal_meta_tool_turns(messages)
 
-    roles: list = [m["role"] for m in stripped]
-    assert roles == ["user", "user"], (
-        f"Expected only user messages after stripping, got: {roles}"
-    )
-
-    # No assistant message should survive -- neither as a tool turn nor
-    # as a plain-text narration turn.
-    for msg in stripped:
-        assert msg.get("role") != "assistant", (
-            f"Assistant turn leaked into stripped history: {msg}"
-        )
-        assert msg.get("role") != "tool", (
-            f"Tool result leaked into stripped history: {msg}"
-        )
+    assert [m["role"] for m in stripped] == ["user", "assistant", "tool", "user"]
+    assert stripped[1]["tool_calls"][0]["id"] == "ctx-1"
+    assert stripped[2]["tool_call_id"] == "ctx-1"
 
 def test_strip_internal_meta_tool_turns_keeps_mixed_calls() -> None:
     """Regression: non-internal tool calls must survive stripping.
@@ -4698,23 +4670,39 @@ def test_strip_internal_meta_tool_turns_keeps_mixed_calls() -> None:
 
     stripped = loop._strip_internal_meta_tool_turns(messages)
 
-    # The assistant turn must survive with only the non-internal call
+    # The assistant turn and both matching results must survive.
     assistant_turns: list = [m for m in stripped if m["role"] == "assistant"]
     assert len(assistant_turns) == 1, (
         f"Expected exactly one assistant turn, got: {assistant_turns}"
     )
     remaining_calls = assistant_turns[0]["tool_calls"]
-    assert len(remaining_calls) == 1, (
-        f"Expected exactly one tool call remaining, got: {remaining_calls}"
-    )
-    assert remaining_calls[0]["id"] == "read-1", (
-        "Expected the read_files call to survive, not the update_task_context one"
-    )
+    assert {call["id"] for call in remaining_calls} == {"read-1", "ctx-mix"}
 
-    # The tool result for read-1 must survive; the result for ctx-mix must not
+    # Results for both read_files and update_task_context must survive.
     tool_ids: list = [m["tool_call_id"] for m in stripped if m.get("role") == "tool"]
     assert "read-1" in tool_ids, "read_files tool result missing after strip"
-    assert "ctx-mix" not in tool_ids, "update_task_context result leaked"
+    assert "ctx-mix" in tool_ids, "update_task_context result missing"
+
+def test_strip_internal_meta_tool_turns_prunes_older_context_pairs() -> None:
+    """Only the most recent context call and its result remain in model history."""
+    messages = [
+        {"role": "user", "content": "update context"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "ctx-old", "type": "function", "function": {"name": "update_task_context", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "ctx-old", "content": "old result"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "ctx-new", "type": "function", "function": {"name": "update_task_context", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "ctx-new", "content": "new result"},
+    ]
+    kept = loop._strip_internal_meta_tool_turns(messages)
+    assert any(call.get("id") == "ctx-new" for msg in kept for call in msg.get("tool_calls", []))
+    assert any(msg.get("tool_call_id") == "ctx-new" for msg in kept)
+    assert not any(call.get("id") == "ctx-old" for msg in kept for call in msg.get("tool_calls", []))
+    assert not any(msg.get("tool_call_id") == "ctx-old" for msg in kept)
 
 def test_final_report_emitted_after_update_task_context_roundtrip(
     monkeypatch,
@@ -4981,3 +4969,36 @@ def test_no_overflow_retry_when_retries_zero(monkeypatch) -> None:
     assert result["status"] == "failed"
     # completion was called exactly once (no retry)
     assert call_count[0] == 1
+
+def test_git_state_requires_valid_structured_snapshot_and_marks_failures_stale() -> None:
+    """Git snapshots preserve structured fields and become stale on failures."""
+    snapshot = {
+        "head": "abc123", "ahead": 3, "behind": 1,
+        "working_tree_clean": False, "modified_files": ["src/app.py"],
+        "branch": "feature/x", "last_verified_at": "2026-11-27T10:00:00Z",
+    }
+    mapped = loop._maybe_auto_record_context(
+        "git_manage", {"git_state": snapshot}, {}, failed=False,
+        tool_arguments={"action": "status"},
+    )
+    assert mapped["git_state"] == snapshot
+    old_state = dict(snapshot, head="old")
+    failed = loop._maybe_auto_record_context(
+        "git_manage", {"error": "operation failed"}, {"git_state": old_state},
+        failed=True, tool_arguments={"action": "commit"},
+    )
+    assert failed["git_state"] == {**old_state, "stale": True}
+
+def test_strip_internal_meta_tool_turns_drops_unmatched_newer_context_call() -> None:
+    """A newer incomplete update cannot displace the latest complete pair."""
+    messages = [
+        {"role": "user", "content": "update"},
+        {"role": "assistant", "tool_calls": [{"id": "paired", "type": "function", "function": {"name": "update_task_context", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "paired", "content": "saved"},
+        {"role": "assistant", "tool_calls": [{"id": "orphan", "type": "function", "function": {"name": "update_task_context", "arguments": "{}"}}]},
+    ]
+    kept = loop._strip_internal_meta_tool_turns(messages)
+    ids = [call.get("id") for msg in kept for call in msg.get("tool_calls", [])]
+    assert ids == ["paired"]
+    assert any(msg.get("tool_call_id") == "paired" for msg in kept)
+    assert not any(msg.get("tool_call_id") == "orphan" for msg in kept)

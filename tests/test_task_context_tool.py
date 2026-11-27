@@ -346,3 +346,96 @@ def test_agent_loop_invoke_tool_unwrapping_task_context_string_end_to_end(monkey
         "arguments": {"content": {"kwargs": "unstructured progress note"}},
     }
     assert "kwargs" in tool_payload["fields"]
+
+def test_unchanged_context_patch_tells_model_to_respond_now(monkeypatch):
+    """A repeated patch is not persisted again and returns a stopping directive."""
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "repeat", "type": "function",
+            "function": {"name": TASK_CONTEXT_TOOL_NAME,
+                        "arguments": json.dumps({"content": {"decisions": ["use SQLite"]}})},
+        }]}}]},
+        {"choices": [{"message": {"content": "Finished."}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
+    persisted = []
+    result = run_agent_loop(
+        prompt="update context", history=[{"role": "user", "content": "update context"}],
+        task_context={"decisions": ["use SQLite"]},
+        context_updater=lambda ctx, _: persisted.append(ctx.copy()),
+    )
+    tool_result = next(m for m in result["history"] if m.get("role") == "tool")
+    assert "already persisted; respond now" in tool_result["content"]
+    # The loop still emits routine context checkpoints, but the unchanged
+    # patch must not add another persistence event.
+    assert len(persisted) <= 2
+    assert all(ctx.get("decisions") == ["use SQLite"] for ctx in persisted)
+
+
+def test_ephemeral_project_facts_are_rejected_with_corrective_feedback(monkeypatch):
+    """Git status claims are filtered and the model is told where they belong."""
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "facts", "type": "function",
+            "function": {"name": TASK_CONTEXT_TOOL_NAME,
+                        "arguments": json.dumps({"content": {"project_facts": [
+                            "11 commits ahead of origin/main", "The project uses Flask"
+                        ]}})},
+        }]}}]},
+        {"choices": [{"message": {"content": "Done."}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
+    persisted = []
+    result = run_agent_loop(
+        prompt="update facts", history=[{"role": "user", "content": "update facts"}],
+        context_updater=lambda ctx, _: persisted.append(ctx.copy()),
+    )
+    assert persisted[-1]["project_facts"] == ["The project uses Flask"]
+    tool_result = next(m for m in result["history"] if m.get("role") == "tool")
+    assert "rejected from project_facts" in tool_result["content"]
+    assert "git_state" in tool_result["content"]
+
+def test_immediately_repeated_context_patch_returns_respond_now(monkeypatch):
+    """A duplicate update is acknowledged once and lets the model finish."""
+    patch = {"content": {"decisions": ["use SQLite"]}}
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "first", "type": "function",
+            "function": {"name": TASK_CONTEXT_TOOL_NAME, "arguments": json.dumps(patch)},
+        }]}}]},
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "second", "type": "function",
+            "function": {"name": TASK_CONTEXT_TOOL_NAME, "arguments": json.dumps(patch)},
+        }]}}]},
+        {"choices": [{"message": {"content": "Finished."}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
+    result = run_agent_loop(
+        prompt="update context", history=[{"role": "user", "content": "update context"}],
+    )
+    tool_results = [m for m in result["history"] if m.get("role") == "tool"]
+    assert len(tool_results) == 2
+    assert json.loads(tool_results[0]["content"])["status"] == "updated"
+    assert "already persisted; respond now" in tool_results[1]["content"]
+    assert result["output"] == "Finished."
+
+def test_rejected_only_ephemeral_fact_preserves_existing_project_facts(monkeypatch):
+    """Rejecting volatile facts must not clear durable facts already stored."""
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "volatile", "type": "function",
+            "function": {"name": TASK_CONTEXT_TOOL_NAME,
+                        "arguments": json.dumps({"content": {"project_facts": [
+                            "3 commits ahead of origin/main"
+                        ]}})},
+        }]}}]},
+        {"choices": [{"message": {"content": "Done."}}]},
+    ])
+    monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
+    result = run_agent_loop(
+        prompt="update facts", history=[{"role": "user", "content": "update facts"}],
+        task_context={"project_facts": ["The codebase uses PostgreSQL"]},
+    )
+    tool_result = next(m for m in result["history"] if m.get("role") == "tool")
+    assert "rejected from project_facts" in tool_result["content"]
+    assert "already persisted; respond now" in tool_result["content"]

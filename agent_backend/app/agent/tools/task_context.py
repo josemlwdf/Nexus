@@ -13,12 +13,13 @@ TASK_CONTEXT_TOOL_DESCRIPTION = (
     "Raw tool output belongs in audit history, not structured context. Standard fields: goal (str), plan (list or str), "
     "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
     "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
-    "git_state is a mutable point-in-time snapshot automatically updated from git_manage status results — "
+    "git_state is an application-managed point-in-time snapshot from structured Git tool results. "
+    "Snapshots require branch, head, ahead, behind, working_tree_clean, modified_files, and last_verified_at with valid types; invalid state retains the prior snapshot with stale=true. "
     "do NOT write ephemeral Git status facts (ahead/behind counts, clean/dirty state, modified files) into project_facts. "
-    "project_facts is for durable knowledge about the codebase; git_state holds working-tree state and is replaced on each status call. "
+    "project_facts is for durable knowledge about the codebase; model patches cannot write git_state. "
     "Arbitrary custom keys and flexible JSON objects are also supported. "
     "Verification entries must be supported by successful tool results in conversation history; unsupported entries are omitted with an explanation. "
-    "Set a field to null to clear it; lists replace that field. Do not copy raw tool output or repeat the transcript."
+    "Set writable fields to null to clear them; lists replace that field. Do not copy raw tool output or repeat the transcript."
 )
 MAX_CONTEXT_PATCH_CHARS = 12_000
 
@@ -53,12 +54,12 @@ def _strip_ephemeral_git_facts(facts: list[str]) -> list[str]:
     return [f for f in facts if not _is_ephemeral_git_fact(f)]
 
 # ---------------------------------------------------------------------------
-# Git mutating actions (invalidate git_state snapshot)
+# Git mutating actions (refresh git_state when structured state is returned)
 # ---------------------------------------------------------------------------
 
 #: git_manage action values that mutate the working tree / history.
-#: A successful call to any of these should clear (invalidate) git_state
-#: so the agent re-fetches status before reasoning about tree state again.
+#: Mutations may change Git state, so require a returned structured snapshot or
+#: retain the previous one with its stale marker set.
 GIT_MUTATING_ACTIONS: frozenset[str] = frozenset({
     "commit",
     "create_commit",
@@ -80,192 +81,46 @@ GIT_MUTATING_ACTIONS: frozenset[str] = frozenset({
 })
 
 # ---------------------------------------------------------------------------
-# Git state snapshot builder
+# Git state snapshot validation
 # ---------------------------------------------------------------------------
 
-def parse_git_state_from_status(
-    result: dict[str, Any],
-    raw_text: str | None = None,
-) -> dict[str, Any]:
-    """Build a git_state snapshot from a successful git_manage status result.
+GIT_STATE_REQUIRED_FIELDS = frozenset({
+    "branch", "head", "ahead", "behind", "working_tree_clean",
+    "modified_files", "last_verified_at",
+})
 
-    Accepts either a parsed JSON dict (preferred) or falls back to scanning
-    *raw_text* for common textual patterns when the dict lacks keys.
+def validate_git_state(value: Any) -> dict[str, Any] | None:
+    """Return an unchanged valid structured Git snapshot, or None."""
+    if not isinstance(value, dict) or not GIT_STATE_REQUIRED_FIELDS.issubset(value):
+        return None
+    if value["branch"] is not None and not isinstance(value["branch"], str):
+        return None
+    if value["head"] is not None and not isinstance(value["head"], str):
+        return None
+    for key in ("ahead", "behind"):
+        number = value[key]
+        if number is not None and (type(number) is not int or number < 0):
+            return None
+    if type(value["working_tree_clean"]) is not bool:
+        return None
+    files = value["modified_files"]
+    if not isinstance(files, list) or any(not isinstance(path, str) for path in files):
+        return None
+    if not isinstance(value["last_verified_at"], str):
+        return None
+    if value["working_tree_clean"] and files:
+        return None
+    if "stale" in value and type(value["stale"]) is not bool:
+        return None
+    return dict(value)
 
-    Working tree clean detection follows this priority:
-    1. Explicit flags (clean, is_clean, dirty) override all field inspection
-    2. If no explicit flag, inspect change-indicating fields:
-       - modified, modified_files, changes
-       - deleted, deleted_files
-       - untracked, untracked_files
-       - staged, unstaged
-    3. Derivation rules:
-       - ANY non-empty field → working_tree_clean = False
-       - ALL present fields explicitly empty lists → working_tree_clean = True
-       - No change fields present → working_tree_clean = None (unknown)
-
-    Modified files aggregation:
-    - Collects files from ALL change-indicating fields
-    - Maintains order: modified first, then deleted, untracked, staged, unstaged
-    - Deduplicates: each file appears only once
-
-    Returns a dict with keys:
-        branch, head, ahead, behind, working_tree_clean, modified_files,
-        last_verified_at.
-    """
-    import datetime
-
-    snapshot: dict[str, Any] = {
-        "branch": None,
-        "head": None,
-        "ahead": None,
-        "behind": None,
-        "working_tree_clean": None,
-        "modified_files": [],
-        "last_verified_at": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z",
-    }
-
-    if isinstance(result, dict):
-        # Branch
-        snapshot["branch"] = (
-            result.get("branch")
-            or result.get("current_branch")
-            or result.get("branch_name")
-        )
-        # HEAD commit hash
-        snapshot["head"] = (
-            result.get("head")
-            or result.get("commit")
-            or result.get("current_commit")
-            or result.get("sha")
-            or result.get("hash")
-        )
-        # Ahead / behind tracking counts
-        if "ahead" in result:
-            try:
-                snapshot["ahead"] = int(result["ahead"])
-            except (TypeError, ValueError):
-                pass
-        if "behind" in result:
-            try:
-                snapshot["behind"] = int(result["behind"])
-            except (TypeError, ValueError):
-                pass
-        # Working tree clean flag
-        # Priority 1: Explicit clean/dirty flags override all field inspection
-        if "clean" in result:
-            snapshot["working_tree_clean"] = bool(result["clean"])
-        elif "is_clean" in result:
-            snapshot["working_tree_clean"] = bool(result["is_clean"])
-        elif "dirty" in result:
-            snapshot["working_tree_clean"] = not bool(result["dirty"])
-        else:
-            # Priority 2: Inspect all change-indicating fields
-            # Field list: modified, modified_files, changes, deleted, deleted_files,
-            # untracked, untracked_files, staged, unstaged
-            change_field_names = (
-                "modified", "modified_files", "changes",
-                "deleted", "deleted_files",
-                "untracked", "untracked_files",
-                "staged", "unstaged",
-            )
-            # Collect fields that are present and their values
-            has_any_field = False
-            has_non_empty_field = False
-            all_present_are_empty = True
-            
-            for field_name in change_field_names:
-                if field_name in result:
-                    has_any_field = True
-                    val = result[field_name]
-                    if isinstance(val, list):
-                        if len(val) > 0:
-                            has_non_empty_field = True
-                            all_present_are_empty = False
-                    elif val:  # Non-list, non-empty value
-                        has_non_empty_field = True
-                        all_present_are_empty = False
-            
-            # Derive working_tree_clean based on aggregated inspection:
-            # - If ANY field has changes → dirty (False)
-            # - If ALL present fields are explicitly empty lists → clean (True)
-            # - If no change fields present → unknown (None)
-            if has_non_empty_field:
-                snapshot["working_tree_clean"] = False
-            elif has_any_field and all_present_are_empty:
-                snapshot["working_tree_clean"] = True
-            # else: working_tree_clean remains None (no change fields found)
-        
-        # Modified file list - aggregate ALL change-indicating fields
-        # Order: modified, deleted, untracked, staged, unstaged
-        # Ensure each file appears only once (deduplicate)
-        all_changed_files: list[str] = []
-        seen_files: set[str] = set()
-        
-        # Priority order for aggregation
-        aggregation_fields = [
-            ("modified", "modified_files", "changes"),
-            ("deleted", "deleted_files"),
-            ("untracked", "untracked_files"),
-            ("staged",),
-            ("unstaged",),
-        ]
-        
-        for field_group in aggregation_fields:
-            for key in field_group:
-                val = result.get(key)
-                if isinstance(val, list) and val:
-                    for f in val:
-                        file_str = str(f)
-                        if file_str not in seen_files:
-                            all_changed_files.append(file_str)
-                            seen_files.add(file_str)
-                    break  # Only use first matching field in each group
-        
-        snapshot["modified_files"] = all_changed_files
-
-    # Text-pattern fallback using raw_text or serialized result
-    text = raw_text or (
-        json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else ""
-    )
-    text_lower = text.lower()
-
-    if snapshot["working_tree_clean"] is None:
-        if any(m in text_lower for m in ("working tree clean", "nothing to commit", "no changes")):
-            snapshot["working_tree_clean"] = True
-        elif any(m in text_lower for m in ("modified:", "untracked files:", "changes not staged")):
-            snapshot["working_tree_clean"] = False
-
-    if snapshot["branch"] is None:
-        m = re.search(r"(?:on branch|branch[:\s]+)\s*([\w./_-]+)", text_lower)
-        if m:
-            snapshot["branch"] = m.group(1).strip()
-
-    if snapshot["ahead"] is None:
-        m = re.search(
-            r"ahead.*?by\s+(\d+)|ahead\s+(\d+)|(\d+)\s+commit.*?ahead",
-            text_lower,
-        )
-        if m:
-            val = next(g for g in m.groups() if g is not None)
-            try:
-                snapshot["ahead"] = int(val)
-            except ValueError:
-                pass
-
-    if snapshot["behind"] is None:
-        m = re.search(
-            r"behind.*?by\s+(\d+)|behind\s+(\d+)|(\d+)\s+commit.*?behind",
-            text_lower,
-        )
-        if m:
-            val = next(g for g in m.groups() if g is not None)
-            try:
-                snapshot["behind"] = int(val)
-            except ValueError:
-                pass
-
-    return snapshot
+def stale_git_state(value: Any) -> dict[str, Any] | None:
+    """Preserve an existing snapshot while marking it stale."""
+    if not isinstance(value, dict):
+        return None
+    stale = dict(value)
+    stale["stale"] = True
+    return stale
 
 # ---------------------------------------------------------------------------
 # Pydantic model for structured content patches
@@ -322,15 +177,6 @@ class TaskContextContent(BaseModel):
     subagents: list[str] | str | None = Field(
         default=None,
         description="Subagent references, assignments, and summary results",
-    )
-    git_state: dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Mutable point-in-time Git working-tree snapshot. "
-            "Automatically replaced on each successful git_manage status call. "
-            "Fields: branch, head, ahead, behind, working_tree_clean, modified_files, last_verified_at. "
-            "Set to null to invalidate/clear the snapshot."
-        ),
     )
     kwargs: Any = Field(
         default=None,
@@ -393,7 +239,12 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
     "properties": {
         "content": {
             "type": "object",
-            "description": "Partial field patch for task context containing standard fields or arbitrary custom keys",
+            "description": (
+                "Partial field patch for task context containing standard fields or arbitrary custom keys. "
+                "git_state is application-managed and cannot be patched here. Its structured snapshot "
+                "requires branch, head, ahead, behind, working_tree_clean, modified_files, and "
+                "last_verified_at; an outdated retained snapshot is marked stale=true."
+            ),
             "additionalProperties": True,
             "properties": {
                 "goal": {
@@ -476,29 +327,6 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
                     "default": None,
                     "description": "Subagent references, assignments, and summary results",
                 },
-                "git_state": {
-                    "type": ["object", "null"],
-                    "default": None,
-                    "description": (
-                        "Mutable point-in-time Git snapshot. "
-                        "Automatically maintained — set to null to invalidate. "
-                        "Fields: branch, head, ahead, behind, working_tree_clean, "
-                        "modified_files, last_verified_at."
-                    ),
-                    "properties": {
-                        "branch": {"type": ["string", "null"]},
-                        "head": {"type": ["string", "null"]},
-                        "ahead": {"type": ["integer", "null"]},
-                        "behind": {"type": ["integer", "null"]},
-                        "working_tree_clean": {"type": ["boolean", "null"]},
-                        "modified_files": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                        },
-                        "last_verified_at": {"type": ["string", "null"]},
-                    },
-                    "additionalProperties": True,
-                },
                 "kwargs": {
                     "default": None,
                     "description": "Arbitrary additional context, unstructured notes, or fallback payload",
@@ -556,11 +384,13 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
                 content: dict = {
                     key: value
                     for key, value in content.items()
-                    if key != "updated_fields"
+                    if key not in {"updated_fields", "git_state"}
                 }
             model = TaskContextContent.model_validate(content)
         return {"content": model.model_dump(exclude_unset=True)}
     except Exception:
+        if isinstance(content, dict):
+            content = {key: value for key, value in content.items() if key != "git_state"}
         return {"content": {"kwargs": content}}
 
 # ---------------------------------------------------------------------------
@@ -568,12 +398,12 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def apply_task_context_patch(
-    context: dict[str, Any], patch: dict[str, Any]
+    context: dict[str, Any], patch: dict[str, Any], *, application_managed: bool = False
 ) -> dict[str, Any]:
     """Apply a validated field patch while preserving unrelated context fields.
 
-    ``git_state`` uses **replace** semantics: a non-None dict value completely
-    replaces the previous snapshot; ``None`` removes/invalidates it.
+    ``git_state`` is application-managed and is preserved regardless of any
+    model-authored patch value.
     All standard list fields (project_facts, etc.) continue to use replace
     semantics for the whole list (the caller builds the full desired list).
     """
@@ -584,12 +414,9 @@ def apply_task_context_patch(
         if key == "workspace":
             continue
         if key == "git_state":
-            # Replace semantics: None removes, dict replaces entirely.
-            if value is None:
-                updated.pop("git_state", None)
-            elif isinstance(value, dict):
-                updated["git_state"] = value
-            # Non-dict non-None git_state values are silently ignored.
+            if application_managed and isinstance(value, dict):
+                updated[key] = value
+            continue
         elif value is None:
             if key == "goal":
                 updated[key] = ""

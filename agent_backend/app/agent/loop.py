@@ -2034,12 +2034,33 @@ def _strip_internal_meta_tool_turns(
 ) -> list[dict[str, Any]]:
     """Remove update_task_context call/result pairs before a provider request.
 
-    The canonical task state is already injected as a system-prompt message;
-    keeping the raw patch payload in message history duplicates it on every
-    subsequent request and can expose stale snapshots when only the system
-    prompt was refreshed.
+    The canonical task state is injected as a system-prompt message. Keep the
+    latest paired patch as immediate evidence and prune older, superseded
+    patches so they do not duplicate canonical state indefinitely.
     """
-    hidden_call_ids: set[str] = set()
+    context_call_ids: list[str] = []
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            tool_name, _args, _proxy = _extract_tool_call_info(call)
+            call_id = str(call.get("id") or "")
+            if tool_name == TASK_CONTEXT_TOOL_NAME and call_id:
+                context_call_ids.append(call_id)
+    context_result_ids = {
+        str(message.get("tool_call_id") or "")
+        for message in messages
+        if message.get("role") == "tool"
+    }
+    keep_call_id = next(
+        (call_id for call_id in reversed(context_call_ids) if call_id in context_result_ids),
+        None,
+    )
+    hidden_call_ids: set[str] = {
+        call_id for call_id in context_call_ids if call_id != keep_call_id
+    }
     stripped: list[dict[str, Any]] = []
     for message in messages:
         if message.get("role") == "assistant" and message.get("tool_calls"):
@@ -2050,9 +2071,8 @@ def _strip_internal_meta_tool_turns(
                 tool_name, _args, _proxy = _extract_tool_call_info(call)
                 if tool_name == TASK_CONTEXT_TOOL_NAME:
                     call_id = str(call.get("id") or "")
-                    if call_id:
-                        hidden_call_ids.add(call_id)
-                    # do not keep this call in the outbound request
+                    if call_id == keep_call_id:
+                        kept_calls.append(call)
                 else:
                     kept_calls.append(call)
             if kept_calls:
@@ -2132,8 +2152,8 @@ def _maybe_auto_record_context(
     Patches fields that are otherwise frequently missed:
     - Persistent tool failures -> blockers
     - File write / commit successes -> files_changed
-    - successful ``git_manage status`` -> git_state snapshot (replace semantics)
-    - successful mutating ``git_manage`` actions -> invalidate git_state
+    - successful Git status/mutations -> validated structured git_state snapshot
+    - missing/invalid state or failed Git actions -> preserve prior state as stale
     - on status or mutation, strip ephemeral Git facts from project_facts
 
     For ``git_manage`` commit calls, committed file paths are sourced directly
@@ -2145,12 +2165,16 @@ def _maybe_auto_record_context(
     from .tools.task_context import (
         GIT_MUTATING_ACTIONS,
         _strip_ephemeral_git_facts,
-        parse_git_state_from_status,
+        stale_git_state,
+        validate_git_state,
     )
 
     if not isinstance(result, dict):
         result: dict = {"result": result}
     patch: dict[str, Any] = {}
+    _args = tool_arguments or {}
+    _action = str(_args.get("action") or _args.get("operation") or "").casefold()
+    _is_git = tool_name.casefold() == "git_manage"
     if failed:
         if isinstance(result, dict) and (
             result.get("error_code") == "capability_category_not_a_tool"
@@ -2164,25 +2188,23 @@ def _maybe_auto_record_context(
             existing = list(active_context.get("blockers") or [])
             if blocker not in existing:
                 patch["blockers"] = existing + [blocker]
+        if _is_git and active_context.get("git_state") is not None:
+            patch["git_state"] = stale_git_state(active_context["git_state"])
     else:
-        _args = tool_arguments or {}
-        _action = str(_args.get("action") or _args.get("operation") or "").casefold()
-        _is_git = tool_name.casefold() == "git_manage"
-
-        if _is_git and _action == "status":
-            # --- Step 2: replace git_state snapshot ---
-            snapshot = parse_git_state_from_status(result)
-            patch["git_state"] = snapshot
+        if _is_git and (_action == "status" or _action in GIT_MUTATING_ACTIONS):
+            snapshot = validate_git_state(result.get("git_state"))
+            if snapshot is not None:
+                snapshot.pop("stale", None)
+                patch["git_state"] = snapshot
+            elif active_context.get("git_state") is not None:
+                patch["git_state"] = stale_git_state(active_context["git_state"])
             # --- Step 4: strip stale ephemeral Git facts from project_facts ---
             existing_facts = list(active_context.get("project_facts") or [])
             cleaned_facts = _strip_ephemeral_git_facts(existing_facts)
             if len(cleaned_facts) != len(existing_facts):
                 patch["project_facts"] = cleaned_facts
 
-        elif _is_git and _action in GIT_MUTATING_ACTIONS:
-            # --- Step 3: invalidate git_state on mutating actions ---
-            if active_context.get("git_state") is not None:
-                patch["git_state"] = None
+        if _is_git and _action in GIT_MUTATING_ACTIONS:
             # Strip ephemeral Git facts after mutation too
             existing_facts = list(active_context.get("project_facts") or [])
             cleaned_facts = _strip_ephemeral_git_facts(existing_facts)
@@ -3273,6 +3295,22 @@ def run_agent_loop(
                             }
                         if raw_name == TASK_CONTEXT_TOOL_NAME:
                             patch = validate_task_context_arguments(args)["content"]
+                            rejected_git_facts: list[str] = []
+                            if patch.get("project_facts") is not None:
+                                from .tools.task_context import _is_ephemeral_git_fact
+
+                                facts = patch["project_facts"]
+                                facts = facts if isinstance(facts, list) else [facts]
+                                rejected_git_facts = [
+                                    str(item) for item in facts if _is_ephemeral_git_fact(str(item))
+                                ]
+                                accepted_git_facts = [
+                                    item for item in facts if not _is_ephemeral_git_fact(str(item))
+                                ]
+                                if rejected_git_facts and not accepted_git_facts:
+                                    patch.pop("project_facts", None)
+                                else:
+                                    patch["project_facts"] = accepted_git_facts
                             verification_note: None = None
                             if (
                                 "verification" in patch
@@ -3307,14 +3345,15 @@ def run_agent_loop(
                             from .tools.task_context import apply_task_context_patch
 
                             old_goal = active_context.get("goal")
-                            active_context = apply_task_context_patch(
-                                active_context, patch
-                            )
+                            updated_context = apply_task_context_patch(active_context, patch)
+                            unchanged = updated_context == active_context
+                            if not unchanged:
+                                active_context = updated_context
                             if active_context.get("goal") != old_goal:
                                 stale_goal_warning_cleared: bool = True
                             if active_context.get("subagents"):
                                 has_spawned_subagents: bool = True
-                            if context_updater is not None:
+                            if not unchanged and context_updater is not None:
                                 context_updater(active_context, active_checkpoint)
                             # Persist the canonical schema argument.  The
                             # historical updated_fields summary remains
@@ -3330,9 +3369,19 @@ def run_agent_loop(
                                 )
                             else:
                                 function["arguments"] = json.dumps(recorded)
-                            result: dict = {"status": "updated", "fields": list(patch)}
+                            result: dict = (
+                                {"status": "already persisted; respond now", "fields": list(patch)}
+                                if unchanged
+                                else {"status": "updated", "fields": list(patch)}
+                            )
                             if verification_note:
                                 result["verification_note"] = verification_note
+                            if rejected_git_facts:
+                                result["project_facts_feedback"] = (
+                                    "Ephemeral Git status entries were rejected from project_facts: "
+                                    + "; ".join(rejected_git_facts)
+                                    + ". Use git_state for the current Git snapshot; use decisions or blockers only when the entry describes a durable decision or an active issue."
+                                )
                             messages.append(
                                 {
                                     "role": "tool",
@@ -4006,7 +4055,7 @@ def run_agent_loop(
 
                         old_goal = active_context.get("goal")
                         active_context = apply_task_context_patch(
-                            active_context, auto_patch
+                            active_context, auto_patch, application_managed=True
                         )
                         if active_context.get("goal") != old_goal:
                             stale_goal_warning_cleared: bool = True

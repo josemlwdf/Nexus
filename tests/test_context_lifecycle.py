@@ -1,4 +1,4 @@
-"""Tests for structured context lifecycle hardening."""
+﻿"""Tests for structured context lifecycle hardening."""
 
 import pytest
 
@@ -12,11 +12,11 @@ from agent_backend.app.agent.loop import (
     run_agent_loop,
 )
 from agent_backend.app.agent.tools.task_context import (
-    GIT_MUTATING_ACTIONS,
     _is_ephemeral_git_fact,
     _strip_ephemeral_git_facts,
     apply_task_context_patch,
-    parse_git_state_from_status,
+    validate_git_state,
+    validate_task_context_arguments,
 )
 from agent_backend.app.database import (
     create_job,
@@ -156,435 +156,96 @@ def test_auto_files_changed_git_manage_commit_deduplicates_existing() -> None:
     assert patch["files_changed"].count("prompts/prompts.md") == 1
     assert "NEW.md" in patch["files_changed"]
 
-def test_git_manage_commit_no_staged_diff_summary_produces_no_patch() -> None:
-    """git_manage commit without staged_diff_summary does not produce a git_state
-    patch but DOES invalidate git_state if one existed."""
-    ctx = empty_context()
-    # No pre-existing git_state, no staged_diff_summary -> no patch at all
-    result: dict = {"exit_code": 0, "commit": "abc1234"}
+def _git_snapshot(**changes):
+    state = {
+        "branch": "feature/x",
+        "head": "deadbeef0123456789",
+        "ahead": 2,
+        "behind": 1,
+        "working_tree_clean": False,
+        "modified_files": ["src/app.py"],
+        "last_verified_at": "2026-11-27T10:00:00Z",
+    }
+    state.update(changes)
+    return state
+
+
+def test_git_manage_commit_without_snapshot_keeps_no_prior_state():
     patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "commit"},
+        "git_manage", {"exit_code": 0, "commit": "abc1234"}, empty_context(),
+        failed=False, tool_arguments={"action": "commit"},
     )
-    # No files_changed, no git_state to invalidate -> None
     assert patch is None
 
-def test_git_manage_commit_invalidates_existing_git_state() -> None:
-    """git_manage commit invalidates an existing git_state snapshot."""
+
+def test_status_add_commit_preserves_and_refreshes_structured_state():
     ctx = empty_context()
-    ctx["git_state"] = {"branch": "main", "ahead": 0, "working_tree_clean": True}
-    result: dict = {"exit_code": 0, "commit": "abc1234"}
+    status = _git_snapshot()
     patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "commit"},
+        "git_manage", {"git_state": status, "output": "ignored"}, ctx,
+        failed=False, tool_arguments={"action": "status"},
     )
-    assert patch is not None
-    assert patch["git_state"] is None, "commit should invalidate git_state"
+    ctx = apply_task_context_patch(ctx, patch, application_managed=True)
+    assert ctx["git_state"] == status
 
-# ---------------------------------------------------------------------------
-# Step 2: git_manage status -> git_state snapshot (replace semantics)
-# ---------------------------------------------------------------------------
-
-def test_git_manage_status_produces_git_state_patch() -> None:
-    """Successful git_manage status auto-produces a git_state snapshot patch."""
-    ctx = empty_context()
-    result: dict = {
-        "branch": "main",
-        "ahead": 3,
-        "behind": 0,
-        "clean": True,
-    }
     patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=False,
+        "git_manage", {"output": "staged"}, ctx, failed=False,
+        tool_arguments={"action": "add"},
+    )
+    ctx = apply_task_context_patch(ctx, patch, application_managed=True)
+    assert ctx["git_state"] == {**status, "stale": True}
+
+    refreshed = _git_snapshot(head="freshhead", ahead=4)
+    patch = _maybe_auto_record_context(
+        "git_manage", {"git_state": refreshed}, ctx, failed=False,
         tool_arguments={"action": "status"},
     )
-    assert patch is not None
-    assert "git_state" in patch
-    gs = patch["git_state"]
-    assert gs["branch"] == "main"
-    assert gs["ahead"] == 3
-    assert gs["behind"] == 0
-    assert gs["working_tree_clean"] is True
-    assert "last_verified_at" in gs
+    ctx = apply_task_context_patch(ctx, patch, application_managed=True)
+    assert ctx["git_state"] == refreshed
 
-def test_git_manage_status_replaces_previous_git_state() -> None:
-    """A second status call completely replaces the previous git_state snapshot."""
-    ctx = empty_context()
-    # Set a stale git_state with old ahead count
-    ctx["git_state"] = {
-        "branch": "main",
-        "ahead": 8,
-        "behind": 0,
-        "working_tree_clean": True,
-        "modified_files": [],
-        "last_verified_at": "2024-01-01T00:00:00Z",
-    }
-    # New status returns updated ahead count
-    result: dict = {"branch": "main", "ahead": 10, "behind": 0, "clean": True}
+    committed = _git_snapshot(
+        head="feedface9876543210", ahead=3, working_tree_clean=True,
+        modified_files=[], stale=False,
+    )
     patch = _maybe_auto_record_context(
         "git_manage",
-        result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "status"},
+        {"git_state": committed, "staged_diff_summary": {"files": ["src/app.py"]}},
+        ctx, failed=False, tool_arguments={"action": "commit"},
     )
-    assert patch is not None
-    assert patch["git_state"]["ahead"] == 10, "ahead count must be updated to 10"
-    # Apply and verify full replacement
-    new_ctx = apply_task_context_patch(ctx, patch)
-    assert new_ctx["git_state"]["ahead"] == 10
-    assert new_ctx["git_state"]["branch"] == "main"
+    ctx = apply_task_context_patch(ctx, patch, application_managed=True)
+    assert ctx["git_state"] == {k: v for k, v in committed.items() if k != "stale"}
+    assert ctx["files_changed"] == ["src/app.py"]
 
-def test_git_manage_status_failed_does_not_produce_git_state_patch() -> None:
-    """A failed git_manage status call does NOT update git_state."""
-    ctx = empty_context()
-    ctx["git_state"] = {"branch": "main", "ahead": 5}
-    result: dict = {"error": "not a git repository"}
+
+def test_missing_or_invalid_git_state_preserves_existing_as_stale():
+    existing = _git_snapshot()
+    for result in (
+        {"output": "On branch main; working tree clean"},
+        {"git_state": {**_git_snapshot(), "working_tree_clean": True}},
+        {"git_state": {**_git_snapshot(), "ahead": "2"}},
+    ):
+        patch = _maybe_auto_record_context(
+            "git_manage", result, {"git_state": existing}, failed=False,
+            tool_arguments={"action": "status"},
+        )
+        assert patch["git_state"] == {**existing, "stale": True}
+    assert validate_git_state({**existing, "working_tree_clean": True}) is None
+
+
+def test_failed_git_mutation_preserves_snapshot_as_stale():
+    existing = _git_snapshot()
     patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=True,
-        tool_arguments={"action": "status"},
+        "git_manage", {"error": "commit failed"}, {"git_state": existing},
+        failed=True, tool_arguments={"action": "commit"},
     )
-    # failed=True goes into blocker path, not git_state path
-    assert patch is None or "git_state" not in patch
+    assert patch["git_state"] == {**existing, "stale": True}
 
-def test_git_manage_status_text_fallback_parsing() -> None:
-    """parse_git_state_from_status falls back to text patterns when dict lacks keys."""
-    result: dict = {}  # empty dict — no structured fields
-    snapshot = parse_git_state_from_status(
-        result,
-        raw_text="On branch develop\nahead of 'origin/develop' by 2 commits\nworking tree clean",
-    )
-    assert snapshot["branch"] == "develop"
-    assert snapshot["ahead"] == 2
-    assert snapshot["working_tree_clean"] is True
 
-def test_parse_git_state_from_status_structured() -> None:
-    """parse_git_state_from_status correctly maps all structured JSON fields."""
-    result: dict = {
-        "branch": "feature/xyz",
-        "head": "a1b2c3d",
-        "ahead": 1,
-        "behind": 2,
-        "is_clean": False,
-        "modified": ["src/main.py", "tests/test_foo.py"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["branch"] == "feature/xyz"
-    assert snapshot["head"] == "a1b2c3d"
-    assert snapshot["ahead"] == 1
-    assert snapshot["behind"] == 2
-    assert snapshot["working_tree_clean"] is False
-    assert "src/main.py" in snapshot["modified_files"]
-
-# ---------------------------------------------------------------------------
-# Task 1: Comprehensive test cases for corrected behavior
-# ---------------------------------------------------------------------------
-
-def test_parse_git_state_modified_files_reports_dirty() -> None:
-    """Status with modified files should report working_tree_clean: False."""
-    result: dict = {
-        "branch": "main",
-        "modified": ["src/app.py", "tests/test_app.py"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False, "modified files should mark tree as dirty"
-    assert "src/app.py" in snapshot["modified_files"]
-    assert "tests/test_app.py" in snapshot["modified_files"]
-
-def test_parse_git_state_deleted_files_reports_dirty() -> None:
-    """Status with deleted files should report working_tree_clean: False."""
-    result: dict = {
-        "branch": "main",
-        "deleted": ["old_file.py", "legacy.txt"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False, "deleted files should mark tree as dirty"
-    assert "old_file.py" in snapshot["modified_files"]
-    assert "legacy.txt" in snapshot["modified_files"]
-
-def test_parse_git_state_untracked_files_reports_dirty() -> None:
-    """Status with untracked_files should report working_tree_clean: False."""
-    result: dict = {
-        "branch": "feature",
-        "untracked_files": ["new_feature.py", "temp.log"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False, "untracked files should mark tree as dirty"
-    assert "new_feature.py" in snapshot["modified_files"]
-    assert "temp.log" in snapshot["modified_files"]
-
-def test_parse_git_state_multiple_change_types_aggregates_all() -> None:
-    """Status with multiple change types should aggregate all into modified_files."""
-    result: dict = {
-        "branch": "develop",
-        "modified": ["src/main.py"],
-        "deleted": ["old.py"],
-        "untracked": ["new.py"],
-        "staged": ["ready.py"],
-        "unstaged": ["work_in_progress.py"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False, "any changes should mark tree as dirty"
-    # All files from all categories should be present
-    assert "src/main.py" in snapshot["modified_files"]
-    assert "old.py" in snapshot["modified_files"]
-    assert "new.py" in snapshot["modified_files"]
-    assert "ready.py" in snapshot["modified_files"]
-    assert "work_in_progress.py" in snapshot["modified_files"]
-    # Each file should appear only once
-    assert len(snapshot["modified_files"]) == 5
-
-def test_parse_git_state_all_empty_lists_reports_clean() -> None:
-    """Status with ALL change fields explicitly empty should report working_tree_clean: True."""
-    result: dict = {
-        "branch": "main",
-        "modified": [],
-        "deleted": [],
-        "untracked": [],
-        "staged": [],
-        "unstaged": [],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is True, "all empty lists should mark tree as clean"
-    assert snapshot["modified_files"] == []
-
-def test_parse_git_state_no_change_fields_reports_unknown() -> None:
-    """Status with no change fields present should report working_tree_clean: None."""
-    result: dict = {
-        "branch": "main",
-        "head": "abc123",
-        "ahead": 0,
-        "behind": 0,
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is None, "missing change fields should leave clean status unknown"
-    assert snapshot["modified_files"] == []
-
-def test_parse_git_state_explicit_clean_false_overrides() -> None:
-    """Explicit clean: False should override field inspection."""
-    result: dict = {
-        "branch": "main",
-        "clean": False,
-        "modified": [],  # Empty but clean flag says dirty
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False, "explicit clean flag should take precedence"
-
-def test_parse_git_state_explicit_dirty_true_overrides() -> None:
-    """Explicit dirty: True should override field inspection."""
-    result: dict = {
-        "branch": "main",
-        "dirty": True,
-        # No change fields, but dirty flag says dirty
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False, "explicit dirty flag should take precedence"
-
-def test_parse_git_state_modified_files_field_variant() -> None:
-    """Status using 'modified_files' instead of 'modified' should work correctly."""
-    result: dict = {
-        "branch": "main",
-        "modified_files": ["src/util.py"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False
-    assert "src/util.py" in snapshot["modified_files"]
-
-def test_parse_git_state_deleted_files_field_variant() -> None:
-    """Status using 'deleted_files' instead of 'deleted' should work correctly."""
-    result: dict = {
-        "branch": "main",
-        "deleted_files": ["removed.py"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False
-    assert "removed.py" in snapshot["modified_files"]
-
-def test_parse_git_state_untracked_field_variant() -> None:
-    """Status using 'untracked' instead of 'untracked_files' should work correctly."""
-    result: dict = {
-        "branch": "main",
-        "untracked": ["temp.txt"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False
-    assert "temp.txt" in snapshot["modified_files"]
-
-def test_parse_git_state_changes_field_variant() -> None:
-    """Status using 'changes' field should work correctly."""
-    result: dict = {
-        "branch": "main",
-        "changes": ["modified.py"],
-    }
-    snapshot = parse_git_state_from_status(result)
-    assert snapshot["working_tree_clean"] is False
-    assert "modified.py" in snapshot["modified_files"]
-
-# ---------------------------------------------------------------------------
-# Task 5: Integration test covering dirty working tree scenarios
-# ---------------------------------------------------------------------------
-
-def test_integration_dirty_working_tree_through_auto_record() -> None:
-    """Integration test: dirty working tree status correctly updates task context.
-    
-    This validates the full call path from _maybe_auto_record_context through
-    parse_git_state_from_status, ensuring the bug fix works end-to-end.
-    """
-    ctx = empty_context()
-    
-    # Scenario 1: Initial dirty status with modified + untracked files
-    result: dict = {
-        "branch": "main",
-        "ahead": 2,
-        "behind": 0,
-        "modified": ["src/app.py"],
-        "untracked_files": ["temp.log"],
-    }
-    patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "status"},
-    )
-    
-    assert patch is not None, "Expected auto-patch from dirty status"
-    assert "git_state" in patch
-    gs = patch["git_state"]
-    assert gs["working_tree_clean"] is False, "Dirty tree should report clean=False"
-    assert "src/app.py" in gs["modified_files"]
-    assert "temp.log" in gs["modified_files"]
-    assert len(gs["modified_files"]) == 2
-    
-    # Apply patch
-    ctx = apply_task_context_patch(ctx, patch)
-    assert ctx["git_state"]["working_tree_clean"] is False
-    
-    # Scenario 2: Commit clears some files but tree remains dirty
-    commit_result: dict = {
-        "exit_code": 0,
-        "commit": "abc1234",
-        "staged_diff_summary": {
-            "files": ["src/app.py"],
-        },
-    }
-    commit_patch = _maybe_auto_record_context(
-        "git_manage",
-        commit_result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "commit", "message": "fix bug"},
-    )
-    
-    assert commit_patch is not None
-    # Commit invalidates git_state
-    assert commit_patch["git_state"] is None
-    # files_changed is populated
-    assert "files_changed" in commit_patch
-    assert "src/app.py" in commit_patch["files_changed"]
-    
-    # Apply commit patch
-    ctx = apply_task_context_patch(ctx, commit_patch)
-    assert "git_state" not in ctx  # Invalidated
-    
-    # Scenario 3: New status shows tree still dirty (untracked file remains)
-    status_after_commit: dict = {
-        "branch": "main",
-        "ahead": 3,
-        "behind": 0,
-        "untracked_files": ["temp.log"],
-    }
-    final_patch = _maybe_auto_record_context(
-        "git_manage",
-        status_after_commit,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "status"},
-    )
-    
-    assert final_patch is not None
-    assert "git_state" in final_patch
-    final_gs = final_patch["git_state"]
-    assert final_gs["working_tree_clean"] is False, "Untracked file should keep tree dirty"
-    assert "temp.log" in final_gs["modified_files"]
-    assert final_gs["ahead"] == 3
-    
-    # Scenario 4: Clean status after adding and committing the untracked file
-    clean_status: dict = {
-        "branch": "main",
-        "ahead": 4,
-        "modified": [],
-        "untracked": [],
-        "deleted": [],
-    }
-    clean_patch = _maybe_auto_record_context(
-        "git_manage",
-        clean_status,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "status"},
-    )
-    
-    assert clean_patch is not None
-    assert "git_state" in clean_patch
-    clean_gs = clean_patch["git_state"]
-    assert clean_gs["working_tree_clean"] is True, "All empty lists should report clean"
-    assert clean_gs["modified_files"] == []
-    assert clean_gs["ahead"] == 4
-
-# ---------------------------------------------------------------------------
-# Step 3: mutating git_manage actions -> invalidate git_state
-# ---------------------------------------------------------------------------
-
-def test_git_mutating_actions_set_completeness() -> None:
-    """GIT_MUTATING_ACTIONS contains the expected high-level git operations."""
-    for action in ("commit", "push", "pull", "merge", "rebase", "stage", "reset"):
-        assert action in GIT_MUTATING_ACTIONS, f"{action!r} should be in GIT_MUTATING_ACTIONS"
-
-@pytest.mark.parametrize("action", ["push", "pull", "merge", "rebase", "stage", "reset", "revert"])
-def test_git_mutating_action_invalidates_git_state(action: str) -> None:
-    """Each mutating git_manage action clears an existing git_state snapshot."""
-    ctx = empty_context()
-    ctx["git_state"] = {"branch": "main", "ahead": 1, "working_tree_clean": True}
-    result: dict = {"exit_code": 0, "output": "done"}
-    patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": action},
-    )
-    assert patch is not None, f"Expected patch for mutating action {action!r}"
-    assert patch["git_state"] is None, f"git_state should be invalidated for {action!r}"
-
-def test_git_mutating_action_no_existing_git_state_produces_no_git_state_key() -> None:
-    """Mutating action when git_state is absent does not add a git_state key."""
-    ctx = empty_context()
-    # No git_state in context
-    result: dict = {"exit_code": 0}
-    patch = _maybe_auto_record_context(
-        "git_manage",
-        result,
-        ctx,
-        failed=False,
-        tool_arguments={"action": "push"},
-    )
-    # patch may be None or may contain project_facts but NOT git_state: None
-    if patch is not None:
-        assert "git_state" not in patch, "should not add git_state: None when none existed"
-
+def test_git_snapshot_validation_preserves_head_and_tracking_values():
+    state = _git_snapshot(head="0007", ahead=0, behind=12)
+    assert validate_git_state(state) == state
+    assert validate_git_state({**state, "head": 7}) is None
+    assert validate_git_state({**state, "ahead": "0"}) is None
 # ---------------------------------------------------------------------------
 # Step 4: strip ephemeral Git facts from project_facts
 # ---------------------------------------------------------------------------
@@ -661,7 +322,12 @@ def test_git_manage_status_no_ephemeral_facts_no_project_facts_patch() -> None:
     """If project_facts has no ephemeral entries, no project_facts key in patch."""
     ctx = empty_context()
     ctx["project_facts"] = ["uses Python 3.11", "SQLite database at agent.db"]
-    result: dict = {"branch": "main", "ahead": 1, "clean": True}
+    result: dict = {
+        "git_state": _git_snapshot(
+            branch="main", head="mainhead", ahead=1, behind=0,
+            working_tree_clean=True, modified_files=[],
+        )
+    }
     patch = _maybe_auto_record_context(
         "git_manage",
         result,
@@ -674,34 +340,15 @@ def test_git_manage_status_no_ephemeral_facts_no_project_facts_patch() -> None:
     assert "git_state" in patch
     assert "project_facts" not in patch
 
-# ---------------------------------------------------------------------------
-# apply_task_context_patch: git_state replace semantics
-# ---------------------------------------------------------------------------
-
-def test_apply_patch_git_state_replace_semantics() -> None:
-    """git_state uses full-replace semantics: new dict completely replaces old."""
-    ctx = empty_context()
-    ctx["git_state"] = {"branch": "old", "ahead": 5}
-    new_state = {"branch": "main", "ahead": 10, "working_tree_clean": True}
-    updated = apply_task_context_patch(ctx, {"git_state": new_state})
-    assert updated["git_state"] == new_state
-    assert updated["git_state"]["ahead"] == 10
-    assert "branch" in updated["git_state"]
-
-def test_apply_patch_git_state_none_removes_snapshot() -> None:
-    """Setting git_state to None removes the snapshot from context."""
-    ctx = empty_context()
-    ctx["git_state"] = {"branch": "main", "ahead": 3}
-    updated = apply_task_context_patch(ctx, {"git_state": None})
-    assert "git_state" not in updated
-
-def test_apply_patch_git_state_absent_no_effect() -> None:
-    """A patch without git_state key leaves any existing git_state untouched."""
-    ctx = empty_context()
-    ctx["git_state"] = {"branch": "main", "ahead": 2}
-    updated = apply_task_context_patch(ctx, {"goal": "do something"})
-    assert updated.get("git_state") == {"branch": "main", "ahead": 2}
-
+def test_model_context_patch_cannot_invent_overwrite_or_clear_git_state():
+    existing = _git_snapshot()
+    validated = validate_task_context_arguments({
+        "content": {"decisions": ["keep"], "git_state": _git_snapshot(head="spoofed")}
+    })
+    updated = apply_task_context_patch({"git_state": existing}, validated["content"])
+    assert updated["git_state"] == existing
+    cleared = apply_task_context_patch(updated, {"git_state": None, "plan": ["next"]})
+    assert cleared["git_state"] == existing
 # ---------------------------------------------------------------------------
 # Regression: stale Git facts scenario (the original defect)
 # ---------------------------------------------------------------------------
@@ -736,10 +383,15 @@ def test_regression_stale_git_facts_replaced_on_clean_status() -> None:
 
     # New status: 2 more commits pushed, still clean
     new_status_result: dict = {
-        "branch": "main",
-        "ahead": 10,
-        "behind": 0,
-        "clean": True,
+        "git_state": {
+            "branch": "main",
+            "head": "newhead",
+            "ahead": 10,
+            "behind": 0,
+            "working_tree_clean": True,
+            "modified_files": [],
+            "last_verified_at": "2026-11-27T10:00:00Z",
+        }
     }
     patch = _maybe_auto_record_context(
         "git_manage",
@@ -763,7 +415,7 @@ def test_regression_stale_git_facts_replaced_on_clean_status() -> None:
     assert not any("working tree clean" in f for f in cleaned), "stale clean fact must be removed"
 
     # Apply patch and verify final context
-    final_ctx = apply_task_context_patch(ctx, patch)
+    final_ctx = apply_task_context_patch(ctx, patch, application_managed=True)
     assert final_ctx["git_state"]["ahead"] == 10
     assert final_ctx["git_state"]["working_tree_clean"] is True
     assert len(final_ctx["project_facts"]) == 2

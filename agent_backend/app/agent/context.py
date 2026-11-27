@@ -252,7 +252,7 @@ def bound_structured_context(
 
     ctx["context_truncated"] = True
 
-    # 1. Custom / arbitrary keys and kwargs first (excluding git_state which is handled below)
+    # 1. Custom / arbitrary keys and kwargs first; Git state is application-owned.
     custom_keys: list = [
         k
         for k in list(ctx)
@@ -265,12 +265,6 @@ def bound_structured_context(
 
     if "kwargs" in ctx:
         ctx.pop("kwargs", None)
-        if current_tokens() <= budget_tokens:
-            return ctx
-
-    # git_state is a mutable snapshot — drop it after kwargs but before secondary FIELDS
-    if "git_state" in ctx:
-        ctx.pop("git_state", None)
         if current_tokens() <= budget_tokens:
             return ctx
 
