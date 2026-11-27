@@ -3159,7 +3159,7 @@ def finalize_job_or_continue(
             return True, _history_without_internal_control(
                 json.loads(latest["history"] or "[]") if latest else history
             )
-        if status in {"completed", "awaiting_input", "failed", "cancelled"}:
+        if status in {"completed", "awaiting_input", "failed", "blocked", "cancelled"}:
             active_task["result"] = output
             active_task["status"] = status
 

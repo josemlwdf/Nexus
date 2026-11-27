@@ -1140,24 +1140,12 @@ class JobWorkerManager:
                     else:
                         blockers = evaluation.get("blockers") or []
                         if blockers:
-                            first_blocker = blockers[0]
-                            question = (
-                                first_blocker.get("question")
-                                if isinstance(first_blocker, dict)
-                                else str(first_blocker)
-                            )
-                            question = question or "I need your input to continue."
                             contract.update(
                                 status="blocked",
-                                stop_reason="decision_required",
+                                stop_reason="evaluator_blocker",
                                 blockers=blockers,
                             )
-                            result["pending_question"] = {
-                                "question": question,
-                                "options": [],
-                            }
-                            result["output"] = question
-                            status: str = "awaiting_input"
+                            status = "blocked"
                             if not update_goal_contract_for_task(
                                 self.db_path, job_id, evaluation_task_id, contract
                             ):
@@ -1205,7 +1193,7 @@ class JobWorkerManager:
                 update_goal_contract_for_task(
                     self.db_path, job_id, evaluation_task_id, contract
                 )
-            if status not in {"awaiting_input", "completed", "failed", "cancelled"}:
+            if status not in {"awaiting_input", "completed", "failed", "blocked", "cancelled"}:
                 status: str = "failed"
 
             should_continue, history = finalize_job_or_continue(

@@ -145,21 +145,10 @@ def run_subagent_process(
             if evaluation["complete"]:
                 break
             if evaluation["blockers"]:
-                blocker = evaluation["blockers"][0]
-                question = (
-                    blocker.get("question")
-                    if isinstance(blocker, dict)
-                    else str(blocker)
-                )
-                contract.update(status="blocked", stop_reason="decision_required")
+                contract.update(status="blocked", stop_reason="evaluator_blocker")
                 update_goal_contract(db_path, child_job_id, contract)
                 result.update(
-                    status="awaiting_input",
-                    output=question or "Parent input is required.",
-                    pending_question={
-                        "question": question or "Parent input is required.",
-                        "options": [],
-                    },
+                    status="blocked",
                 )
                 break
             current_history = result.get("history", current_history)
@@ -178,7 +167,7 @@ def run_subagent_process(
                 error=None,
             )
         status = result.get("status", "failed")
-        if status not in {"completed", "failed", "awaiting_input", "cancelled"}:
+        if status not in {"completed", "failed", "blocked", "awaiting_input", "cancelled"}:
             status: str = "failed"
         update_job(
             db_path,

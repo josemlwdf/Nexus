@@ -2630,6 +2630,15 @@ def run_agent_loop(
         ]
         tool_lookup.pop(EXECUTION_REGISTRY_TOOL_NAME, None)
 
+    # Context writes are useful after work begins, but should not compete with
+    # the first action. They are added to individual requests once execution
+    # has produced an outcome (or existing blockers need final persistence).
+    litellm_tools = [
+        item for item in litellm_tools
+        if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
+    ]
+    task_execution_outcome_seen = False
+
     def resolve_provider_tool_name(function_name: Any) -> Any:
         """Resolve any invoke alias to the configured Handy Coder MCP ID."""
         resolved = tool_lookup.get(function_name) or function_name
@@ -2642,28 +2651,30 @@ def run_agent_loop(
 
     def record_progress(event: dict[str, Any] | None = None) -> None:
         """Record progress function."""
+        nonlocal task_execution_outcome_seen
+        if event and event.get("type") == "tool_outcome":
+            outcome_name = str(event.get("name") or "").casefold()
+            normalized_outcome_name = str(
+                _normalize_handy_coder_tool_name(outcome_name)
+            ).casefold()
+            is_meta_outcome = outcome_name in {
+                TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
+                "get_capabilities", "get_tool_details", "search_repository",
+                CHANGE_MODE_TOOL_NAME, THINKING_LEVEL_TOOL_NAME,
+                EXECUTION_REGISTRY_TOOL_NAME, "invoke_tool",
+            } and normalized_outcome_name not in {
+                "get_capabilities", "get_tool_details", "invoke_tool",
+            }
+            if any(name in outcome_name for name in (
+                "invoke_tool", "get_capabilities", "get_tool_details",
+            )):
+                is_meta_outcome = True
+            if not is_meta_outcome:
+                task_execution_outcome_seen = True
         if history_updater is not None:
             history_updater(messages)
         if event is not None and progress_publisher is not None:
             progress_publisher(event)
-
-    latest_user_text: str = ""
-    for msg in reversed(messages):
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            latest_user_text = _message_content_to_text(msg.get("content")).lower()
-            break
-
-    if AWAITING_INPUT_MARKER in latest_user_text:
-        question: str = (
-            "I need more information to continue. Please provide additional details."
-        )
-        messages.append({"role": "assistant", "content": question})
-        return {
-            "status": "awaiting_input",
-            "history": messages,
-            "output": question,
-            "error": None,
-        }
 
     while True:
         try:
@@ -2796,6 +2807,16 @@ def run_agent_loop(
                             agent_prompt,
                             litellm_tools,
                         )
+                    if task_execution_outcome_seen or bool(active_context.get("blockers")):
+                        context_tool = {
+                            "type": "function",
+                            "function": {
+                                "name": TASK_CONTEXT_TOOL_NAME,
+                                "description": NATIVE_TOOL_REGISTRY[TASK_CONTEXT_TOOL_NAME]["description"],
+                                "parameters": deepcopy(NATIVE_TOOL_REGISTRY[TASK_CONTEXT_TOOL_NAME]["schema"]),
+                            },
+                        }
+                        request_tools = list(request_tools or []) + [context_tool]
                     # Durable older state is represented by task_context; keep
                     # only the active checkpoint tail and a small recent window.
                     request_messages = _interaction_aware_window(

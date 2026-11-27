@@ -271,6 +271,41 @@ def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> Non
     assert stored is not None
     assert stored["status"] == "completed"
 
+
+def test_evaluator_blocker_is_terminal_without_pending_question(tmp_path, monkeypatch) -> None:
+    """Evaluator blockers persist on a blocked job without pausing for input."""
+    from agent_backend.app.agent import goals as goals_module
+    from agent_backend.app.agent import loop as loop_module
+
+    monkeypatch.setattr(
+        loop_module,
+        "completion",
+        lambda **_kwargs: {
+            "choices": [{"message": {"content": "Done. Anything else?"}}]
+        },
+    )
+    blocker = {"type": "security_policy", "question": "Policy prevents this action."}
+    monkeypatch.setattr(
+        goals_module,
+        "evaluate_goal",
+        lambda **_kwargs: {
+            "criteria": [], "pending_work": [], "blockers": [blocker], "complete": False
+        },
+    )
+    db_path, manager = _make_manager(tmp_path)
+    manager.llm_providers = [{"id": "configured-test", "provider": "openai", "model": "gpt-test"}]
+    manager.selected_model = "configured-test"
+    job = create_job(db_path, prompt="perform restricted task")
+
+    manager._run_job(job["id"])
+    stored = get_job(db_path, job["id"])
+
+    assert stored is not None
+    assert stored["status"] == "blocked"
+    assert stored["pending_question"] is None
+    assert stored["goal_contract"]["blockers"] == [blocker]
+    assert stored["goal_contract"]["status"] == "blocked"
+
 def test_evaluator_receives_refreshed_contract_after_recovered_steering(
     tmp_path, monkeypatch
 ) -> None:
@@ -582,16 +617,29 @@ def test_run_job_failure_handles_default_model_without_id(tmp_path, monkeypatch)
     assert stored["status"] == "failed"
 
 
-def test_run_job_marks_awaiting_input_when_marker_present(tmp_path) -> None:
-    """Test run job marks awaiting input when marker present function."""
+def test_run_job_does_not_pause_for_input_marker(tmp_path, monkeypatch) -> None:
+    """Text markers do not pause a job; explicit ask_question calls do."""
+    from agent_backend.app.agent import loop as loop_module
+    from agent_backend.app.agent import goals as goals_module
+
+    monkeypatch.setattr(
+        loop_module,
+        "completion",
+        lambda **_kwargs: {"choices": [{"message": {"content": "Finished."}}]},
+    )
+    monkeypatch.setattr(goals_module, "evaluate_goal", lambda **_kwargs: {
+        "criteria": [], "pending_work": [], "blockers": [], "complete": True,
+    })
     db_path, manager = _make_manager(tmp_path)
+    manager.llm_providers = [{"id": "configured-test", "provider": "openai", "model": "gpt-test"}]
+    manager.selected_model = "configured-test"
     job = create_job(db_path, prompt="need_input please")
 
     manager._run_job(job["id"])
     stored = get_job(db_path, job["id"])
 
     assert stored is not None
-    assert stored["status"] == "awaiting_input"
+    assert stored["status"] == "completed"
 
 
 def test_run_job_passes_configured_provider_to_agent_loop(

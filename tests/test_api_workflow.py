@@ -618,19 +618,30 @@ def test_respond_to_running_job_queues_and_processes_steering(
         "steer this turn",
     ]
 
-def test_hitl_resume_flow(app_client, wait_for_status) -> None:
-    """Test hitl resume flow function."""
+def test_hitl_resume_flow_uses_explicit_ask_question(app_client, wait_for_status, monkeypatch) -> None:
+    """An explicit ask_question call pauses and resumes with the user's reply."""
     _, client = app_client
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "question-1", "type": "function",
+            "function": {
+                "name": "ask_question",
+                "arguments": '{"question":"What detail should I use?","options":[]}',
+            },
+        }]}}]},
+        {"choices": [{"message": {"content": "Received your answer: the detail is 42"}}]},
+    ])
+    monkeypatch.setattr(loop_module, "completion", lambda **_kwargs: next(responses))
 
     create_response = client.post(
-        "/jobs", json={"prompt": "need_input for more details"}
+        "/jobs", json={"prompt": "Ask me for the missing detail"}
     )
     assert create_response.status_code == 202
     job_id = create_response.get_json()["job_id"]
 
     paused_job = wait_for_status(client, job_id, {"awaiting_input", "failed"})
     assert paused_job["status"] == "awaiting_input"
-    assert paused_job["goal"]["status"] == "blocked"
+    assert paused_job["pending_question"]["question"] == "What detail should I use?"
 
     respond_response = client.post(
         f"/jobs/{job_id}/respond", json={"response": "the detail is 42"}

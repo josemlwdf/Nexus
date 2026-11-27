@@ -28,15 +28,17 @@ def test_run_agent_loop_completes_with_fallback_response(monkeypatch) -> None:
     assert "Processed prompt: hello" in result["output"]
     assert result["history"][-1]["role"] == "assistant"
 
-def test_run_agent_loop_requests_input_when_marker_present() -> None:
-    """Test run agent loop requests input when marker present function."""
+def test_run_agent_loop_does_not_pause_for_input_marker(monkeypatch) -> None:
+    """Only an explicit ask_question tool call pauses the job."""
+    monkeypatch.setattr(
+        loop, "completion", lambda **_kwargs: {"choices": [{"message": {"content": "Could you share more?"}}]}
+    )
     result = run_agent_loop(
         prompt="ignored",
         history=[{"role": "user", "content": f"please {AWAITING_INPUT_MARKER}"}],
     )
-
-    assert result["status"] == "awaiting_input"
-    assert "more information" in result["output"]
+    assert result["status"] == "completed"
+    assert "Could you share more?" in result["output"]
     assert result["history"][-1]["role"] == "assistant"
 
 def test_run_agent_loop_applies_provider_prefix_to_unprefixed_model(
@@ -626,9 +628,9 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     assert result["status"] == "completed"
     assert isinstance(observed.get("tools"), list)
     function_names: list = [item["function"]["name"] for item in observed["tools"]]
-    assert function_names[0] == "update_task_context"
+    assert "update_task_context" not in function_names
     # Tool selection can omit MCP proxies when the task does not need them.
-    assert set(function_names[1:]).issubset(
+    assert set(function_names).issubset(
         {
             "mcp_handy_coder_get_capabilities",
             "mcp_handy_coder_get_tool_details",
@@ -636,11 +638,9 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
         }
     )
     assert "manage_execution_registry" not in function_names
-    context_tool = observed["tools"][0]["function"]
-    assert "Patch canonical task context" in context_tool["description"]
-    assert "meaningful milestones" in context_tool["description"]
-    assert context_tool["parameters"]["required"] == ["content"]
-    assert context_tool["parameters"]["properties"]["content"]["type"] == "object"
+    from agent_backend.app.agent.tools.task_context import TASK_CONTEXT_TOOL_DESCRIPTION
+
+    assert "after task execution has begun" in TASK_CONTEXT_TOOL_DESCRIPTION
 
 def test_agent_keeps_handy_coder_proxies_on_initial_and_followup_requests(
     monkeypatch,
@@ -805,7 +805,6 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     assert result["status"] == "completed"
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
-        "update_task_context",
         "mcp_handy_coder_get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
@@ -1414,7 +1413,7 @@ def test_removed_send_message_tool_is_not_dispatched(monkeypatch) -> None:
 
     def completion(**kwargs):
         """Completion function."""
-        advertised.extend(item["function"]["name"] for item in kwargs["tools"])
+        advertised.extend(item["function"]["name"] for item in kwargs.get("tools", []))
         return next(responses)
 
     monkeypatch.setattr(loop, "completion", completion)
@@ -1603,8 +1602,36 @@ def test_child_agent_has_native_tools_but_no_delegation(monkeypatch) -> None:
     )
     names: list = [item["function"]["name"] for item in observed["tools"]]
     assert "spawn_subagent" not in names
-    assert "update_task_context" in names
+    assert "update_task_context" not in names
     assert "ask_question" not in names
+
+
+def test_task_context_tool_appears_after_execution_outcome(monkeypatch) -> None:
+    """Context patching is offered after a real task tool returns."""
+    requests: list[list[str]] = []
+    responses = iter([
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "work-1", "type": "function",
+            "function": {"name": "mcp_example_do_work", "arguments": "{}"},
+        }]}}]},
+        {"choices": [{"message": {"content": "Finished."}}]},
+    ])
+
+    def completion(**kwargs):
+        requests.append([item["function"]["name"] for item in kwargs.get("tools", [])])
+        return next(responses)
+
+    monkeypatch.setattr(loop, "completion", completion)
+    result = run_agent_loop(
+        prompt="run do_work",
+        history=[{"role": "user", "content": "run do_work"}],
+        mcp_tool_schemas=[{"server": "example", "name": "do_work", "tool_id": "do_work"}],
+        tool_executor=lambda *_args: {"ok": True},
+    )
+
+    assert result["status"] == "completed"
+    assert "update_task_context" not in requests[0]
+    assert "update_task_context" in requests[1]
 
 def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) -> None:
     """Test run agent loop sends each server tool in provider order function."""
@@ -1677,13 +1704,13 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
     assert result["status"] == "completed"
     functions: list = [item["function"]["name"] for item in observed["tools"]]
     assert functions == [
-        "update_task_context",
         "mcp_handy_coder_get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
+        "update_task_context",
     ]
-    assert observed["tools"][-2]["function"]["name"] == "manage_execution_registry"
-    assert observed["tools"][-2]["function"]["parameters"]["required"] == ["action"]
+    assert observed["tools"][-3]["function"]["name"] == "manage_execution_registry"
+    assert observed["tools"][-3]["function"]["parameters"]["required"] == ["action"]
     assert tool_calls == []
 
 def test_provider_schemas_compact_titles_without_losing_validation() -> None:
