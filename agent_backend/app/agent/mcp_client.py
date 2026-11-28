@@ -299,7 +299,6 @@ class MCPClientManager:
                 self._tool_id(server, "get_capabilities"),
                 {
                     "categories": [
-                        "ai_coordination",
                         "workspace_context",
                         "file_management",
                         "code_analysis",

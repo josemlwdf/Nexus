@@ -18,7 +18,6 @@ Systematic, evidence-led workflow for diagnosing hard bugs and performance regre
 Execute the workflow end-to-end without pausing for user input between phases:
 - **No interactive prompts:** Make the strongest reasonable assumption, record it in working notes, and proceed. Never delegate manual tasks (clicking, commands, copying output) to the user.
 - **Autonomous discovery:** Inspect code, Git history, logs, configs, and documentation. Search the web when necessary.
-- **Parallelization:** Use subagents where available to parallelize independent probes (loop candidates, hypothesis tests, log searches, bisects). Isolate probes in separate copies or branches.
 - **Completion:** Stop only when the fix is verified or all viable avenues are exhausted (delivering a structured report under **When no tight loop exists**).
 
 ## Redaction & Security
@@ -56,10 +55,9 @@ Raise reproduction rate by repeating triggers (e.g., 100×), parallelizing, stre
 
 ### When No Tight Loop Exists
 If standard loops fail:
-1. Try every construction method above in parallel via subagents.
-2. Reconstruct missing data, services, config, or traffic from code/logs/Git history.
-3. Add temporary, tagged instrumentation (Phase 4).
-4. Build the closest possible **proxy loop** and label conclusions lower-confidence.
+1. Reconstruct missing data, services, config, or traffic from code/logs/Git history.
+2. Add temporary, tagged instrumentation (Phase 4).
+3. Build the closest possible **proxy loop** and label conclusions lower-confidence.
 
 ### Phase 1 Completion Gate
 Complete only when a **red-capable command** exists and has been verified:
@@ -82,7 +80,7 @@ Complete only when a **red-capable command** exists and has been verified:
 Formulate **3–5 ranked, falsifiable hypotheses** before testing. Every hypothesis must state a clear prediction:
 > *“If `<X>` causes the bug, changing `<Y>` makes it disappear; changing `<Z>` makes it worse.”*
 
-Test independent hypotheses in parallel using isolated subagents or branches.
+Test independent hypotheses.
 
 ---
 

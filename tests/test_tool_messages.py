@@ -66,7 +66,7 @@ def test_nested_invoke_tool_dispatch() -> None:
     )
     assert "read_files" in msg
     nested_text = Text.from_markup(msg).plain
-    assert nested_text.startswith("NEXUS used handy-coder / read_files:")
+    assert nested_text.startswith("NEXUS used native-tool / read_files:")
     assert "agent_backend/app/worker.py" in nested_text
 
 
@@ -82,6 +82,15 @@ def test_nested_invoke_tool_native_tool_formatting() -> None:
     assert "update_task_context" in msg
     nested_text = Text.from_markup(msg).plain
     assert nested_text.startswith("NEXUS used native-tool / update_task_context: saved notes")
+
+
+def test_native_mcp_event_uses_native_tool_label() -> None:
+    message = format_tool_usage_system_message(
+        '["nexus-native", "git_manage"]', {"action": "status"}
+    )
+    assert Text.from_markup(message).plain == (
+        "NEXUS used native-tool / git_manage: status"
+    )
 
 
 def test_legacy_json_array_tool_name_is_normalized() -> None:

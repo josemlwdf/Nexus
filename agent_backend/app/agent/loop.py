@@ -434,13 +434,9 @@ def _to_litellm_tool_schemas(
             continue
         if raw_name.casefold() == SEND_MESSAGE_TOOL_NAME:
             continue
-        # Handy Coder's underlying operations are descriptive capabilities,
-        # not provider-callable tools. Expose only its proxy entry points;
-        # operations must be reached through invoke_tool.
-        if (
-            server_name.casefold() == "handy-coder"
-            and raw_name not in HANDY_CODER_PROXY_NAMES
-        ):
+        # The agent-facing tool contract is the local nexus-native registry.
+        # Do not publish legacy Handy Coder aliases or wrapper entry points.
+        if server_name.casefold() == "handy-coder":
             continue
         tool_id = item.get("tool_id")
         if not isinstance(tool_id, str):
@@ -448,7 +444,7 @@ def _to_litellm_tool_schemas(
         if tool_id in published_tool_ids:
             continue
         published_tool_ids.add(tool_id)
-        # Qualify every MCP tool, including Handy Coder's proxy entry points.
+        # Qualify registered tools with the server namespace for provider calls.
         function_name_source = f"mcp_{server_name.replace('-', '_')}_{raw_name}"
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", function_name_source)
         name = re.sub(r"_+", "_", name).strip("_") or "mcp_tool"
@@ -2636,8 +2632,8 @@ def run_agent_loop(
         # Coordinators retain their assembled tools and may delegate bounded tasks.
         coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
         category_note: str = (
-            " Choose relevant Handy Coder categories to guide the child's work; "
-            "the child can invoke tools across all configured categories. Wait for child completion and "
+            " Choose relevant capability categories to guide the child's work; "
+            "the child receives and calls native tools directly. Wait for child completion and "
             "report only its actual result or failure."
         )
         if coordinator_working_path:

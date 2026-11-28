@@ -163,13 +163,10 @@ VALID_CATEGORIES = (
     "build_test",
     "web",
     "system",
-    "ai_coordination",
     "image",
     "git_management",
     "skills",
     "planning",
-    "documentation",
-    "communication",
 )
 
 SKILL_TAG_CATEGORIES = {
@@ -177,15 +174,15 @@ SKILL_TAG_CATEGORIES = {
     "backend": {"web"},
     "coding": {"code_analysis"},
     "communication": {"communication"},
-    "continuity": {"ai_coordination", "documentation"},
+    "continuity": {"documentation"},
     "critical-thinking": {"planning"},
     "debugging": {"code_analysis"},
     "decision-making": {"planning"},
-    "delegation": {"ai_coordination", "planning"},
+    "delegation": {"planning"},
     "diagnostics": {"code_analysis"},
     "documentation": {"documentation"},
     "evidence": {"code_analysis"},
-    "handoff": {"ai_coordination", "documentation"},
+    "handoff": {"documentation"},
     "interview": {"planning"},
     "mtp": {"build_test"},
     "modules": {"code_analysis"},
@@ -219,7 +216,7 @@ def get_capabilities(
         list[str] | None,
         Field(
             default=None,
-            description="Categories: ai_coordination (subagent tools and backend/models), workspace_context (root only), file_management, code_analysis, build_test, web, system, image, git_management, skills (skills management tool), planning, documentation, communication. Skills are included with matching categories. (Required: False)",
+            description="Categories: workspace_context (root only), file_management, code_analysis, build_test, web, system, image, git_management, skills (skills management tool), planning. Skills are included with matching categories. Omit or pass an empty list to receive core tools. (Required: False)",
         ),
     ] = None,
     file_management: Annotated[
@@ -239,10 +236,6 @@ def get_capabilities(
     ] = False,
     system: Annotated[
         bool, Field(description="Include system tool summaries. (Required: False)")
-    ] = False,
-    ai_coordination: Annotated[
-        bool,
-        Field(description="Include AI-coordination tool summaries. (Required: False)"),
     ] = False,
     image: Annotated[
         bool,
@@ -279,7 +272,6 @@ def get_capabilities(
         "build_test": build_test,
         "web": web,
         "system": system,
-        "ai_coordination": ai_coordination,
         "image": image,
         "git_management": git_management,
         "skills": skills,
@@ -290,16 +282,14 @@ def get_capabilities(
     }
     if categories:
         for cat in categories:
-            if cat in requested:
+            if cat in VALID_CATEGORIES:
                 requested[cat] = True
-    # Coordination discovery is available only to sessions that identified
-    # themselves as Continue. Missing or malformed request context fails closed.
-    if requested["ai_coordination"] and not _continue_client(mcp=_MCP):
-        requested["ai_coordination"] = False
     if not any(requested.values()):
-        return {
-            "_hint": "Specify one or more categories in 'categories' (e.g. ['file_management']) or set category flags to retrieve capability sections."
-        }
+        requested.update({
+            "file_management": True,
+            "git_management": True,
+            "system": True,
+        })
 
     summaries = _load_summaries()
     tool_summaries = summaries["tools"]
@@ -321,7 +311,6 @@ def get_capabilities(
         "build_test": ("build_project", "run_tests"),
         "web": ("web_search", "web_fetch_docs", "capture_url_screenshot"),
         "system": ("terminal_exec",),
-        "ai_coordination": ("orchestrator", "subagent_manage"),
         "image": ("inspect_image",),
         "git_management": ("git_manage",),
         "skills": ("skills_manage",),
@@ -367,22 +356,6 @@ def get_capabilities(
             }
     subagent_backend: None = None
     continue_info: None = None
-    if requested["ai_coordination"]:
-        subagent_backend = resolve_backend()
-        continue_models = resolve_continue_models()
-        if subagent_backend.startswith("continue:"):
-            resolved = resolve_continue()
-            if resolved is not None:
-                continue_info: dict = {
-                    **resolved.model.safe_summary(),
-                    "config_path": resolved.config_path,
-                }
-        if continue_models:
-            continue_info: dict = {
-                **(continue_info or {}),
-                "models": [item.model.safe_summary() for item in continue_models],
-                "config_path": continue_models[0].config_path,
-            }
 
     metadata: dict = {
         "read_files": {"available": True, "note": "always enabled"},
@@ -446,15 +419,6 @@ def get_capabilities(
             "indexer": indexer,
         },
         "web_fetch_docs": {"available": True, "note": "fetch public HTTP(S) text"},
-        "subagent_manage": {
-            "available": True,
-            **({"backend": subagent_backend} if requested["ai_coordination"] else {}),
-            "roles": {
-                name: {"result_format": role.result_format}
-                for name, role in ROLES.items()
-            },
-            "note": "manage subagents; actions: run, status, result, complete, cancel",
-        },
         "inspect_image": {
             "available": True,
             "note": "inspect workspace image via generalist multimodal backend",
@@ -462,8 +426,6 @@ def get_capabilities(
     }
     result: dict = {}
     tools_result: dict = {}
-    conditional: set = {"run_tests", "git_manage", "capture_url_screenshot"}
-    runtime_only = conditional | {"build_project", "code_intel", "subagent_manage"}
     for section, names in section_tools.items():
         if not requested[section]:
             continue
@@ -475,28 +437,13 @@ def get_capabilities(
                 "description": tool_summaries.get(
                     name, _five_words(item.get("note", name))
                 ),
-                "usage": _tool_usage_signature(name),
+                "available": item.get("available", True),
             }
-            if name == "git_manage":
-                entry["parameters"] = _tool_parameter_descriptions(name)
-            if name == "skills_manage":
-                entry["note"] = item["note"]
-            if name in runtime_only:
-                runtime[name] = {
-                    "description": entry["description"],
-                    "usage": entry["usage"],
-                    **{key: value for key, value in item.items() if key != "note"},
-                    **({'parameters': entry['parameters']} if 'parameters' in entry else {}),
-                }
-            else:
-                always[name] = entry
-        category: dict = {}
+            always[name] = entry
         if always:
-            category["always_enabled"] = always
-        if runtime:
-            category["runtime"] = runtime
-        tools_result[section] = category
-    result["tools"] = tools_result
+            tools_result[section] = always
+    if tools_result:
+        result["tools"] = tools_result
     if requested["workspace_context"]:
         result["workspace_root"] = str(support.ROOT)
     selected_categories: set = {
@@ -506,13 +453,10 @@ def get_capabilities(
         matched_skills: list = []
         for item in _list_skills()["skills"]:
             categories_for_skill = set()
-            if item.get("name") == "plan":
-                categories_for_skill.add("ai_coordination")
-            else:
-                for tag in item.get("tags", []):
-                    categories_for_skill.update(
-                        SKILL_TAG_CATEGORIES.get(tag.casefold(), set())
-                    )
+            for tag in item.get("tags", []):
+                categories_for_skill.update(
+                    SKILL_TAG_CATEGORIES.get(tag.casefold(), set())
+                )
             if categories_for_skill & selected_categories:
                 matched_skills.append(
                     {
@@ -524,15 +468,10 @@ def get_capabilities(
                 )
         if matched_skills:
             result["skills"] = matched_skills
-    if any(tools_result.values()) or result.get("skills"):
+    if tools_result or result.get("skills"):
         result["_hint"] = (
             "Call tools directly by name. Use get_tool_details when arguments, behavior, or constraints remain unclear; use skills_manage to retrieve full skill content."
         )
-    if requested["ai_coordination"]:
-        result["subagents"] = {
-            "backend": subagent_backend,
-            **({"continue": continue_info} if continue_info else {}),
-        }
     return result
 
 def register(mcp):
@@ -549,9 +488,13 @@ def register(mcp):
     )(get_capabilities)
     manager = getattr(mcp, "_tool_manager", None)
     tools = getattr(manager, "_tools", {})
+    props: dict = {}
     if "get_capabilities" in tools:
         tool = tools["get_capabilities"]
         props = tool.parameters.get("properties", {})
-        if "categories" in props:
-            tool.parameters["properties"] = {"categories": props["categories"]}
+    if "categories" in props:
+        props["categories"]["items"] = {
+            "type": "string",
+            "enum": list(VALID_CATEGORIES),
+        }
     return registered_tool

@@ -11,9 +11,6 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from ...utils import support
-from ...utils.subagents import loop, runtime
-from ...utils.subagents.resolve import resolve_continue
-from ...utils.subagents.roles import get_role
 from ...utils.support import describe, inside
 
 _SUPPORTED_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
@@ -37,6 +34,7 @@ _IMAGE_SIGNATURES: tuple[tuple[bytes, str], ...] = (
     (b"MM\x00*", "image/tiff"),
 )
 _IMAGE_MAX_BYTES: int = 20 * 1024 * 1024
+_DEFAULT_MAX_TOKENS: int = 1024
 
 
 def _detected_media_type(path: Path, content: bytes) -> str | None:
@@ -52,155 +50,129 @@ def _detected_media_type(path: Path, content: bytes) -> str | None:
     return None
 
 
-def _image_backend_setup_hint() -> str:
-    """Return actionable guidance when no image-capable subagent LLM is available."""
-    return (
-        "Image analysis is unavailable because no subagent LLM is configured. "
-        "Configure a model by either: "
-        "(1) setting OPENAI_API_KEY (and optional SUBAGENT_BACKEND=direct:openai), "
-        "(2) setting ANTHROPIC_API_KEY (and optional SUBAGENT_BACKEND=direct:anthropic), "
-        "(3) configuring Continue models for this workspace, or "
-        "(4) running a local Ollama vision model with SUBAGENT_BACKEND=local:ollama."
+def _load_nexus_model_entry() -> dict | None:
+    """Return the selected model entry from config.json, or None if unavailable."""
+    import json
+    config_path = os.environ.get(
+        "NEXUS_CONFIG_PATH", os.path.join(os.getcwd(), "config.json")
     )
-
-
-def _run_generalist_image_prompt(
-    *, prompt: str, image_base64: str, media_type: str, output_mode: str
-) -> tuple[str, str, dict[str, str] | None]:
-    """Run a one-shot generalist prompt with image input and return backend/model/result."""
-    backend = runtime._backend()
-    role = get_role("generalist")
-    if role is None:
-        raise RuntimeError("generalist role is not configured")
-
-    result_format = role.result_format
-    if output_mode == "concise":
-        result_format = (
-            "Answer the user's question directly in 1-3 sentences. "
-            "Do not return planning templates or multi-section frameworks unless explicitly requested."
-        )
-
-    system_prompt = "\n".join(
-        [
-            role.system_prompt,
-            f"Target result format: {result_format}",
-        ]
-    )
-    max_tokens = max(256, min(role.max_tokens, 4096))
-    message_content: list = [
-        {"type": "text", "text": prompt},
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:{media_type};base64,{image_base64}"},
-        },
-    ]
-    anthropic_content: list = [
-        {"type": "text", "text": prompt},
-        {
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": media_type,
-                "data": image_base64,
-            },
-        },
-    ]
-
-    if backend == "sampling":
-        if runtime._SAMPLING_CALLBACK is None:
-            raise ValueError("Sampling callback is not configured")
-        result = runtime._SAMPLING_CALLBACK(
-            system_prompt,
-            [{"role": "user", "content": message_content}],
-            max_tokens,
-        )
-        return backend, result, None
-
-    if backend == "cooperative" and not runtime._COOP_EXPLICIT:
-        raise ValueError("No subagent LLM available")
-    if backend == "cooperative":
-        raise RuntimeError("Image inspection is unsupported for cooperative backend")
-
-    if backend.startswith("continue:"):
-        resolved = resolve_continue()
-        if resolved is None:
-            raise ValueError("No subagent LLM available")
-        model = resolved.model
-        model_summary = model.safe_summary()
-        if model.provider == "anthropic":
-            result = loop._complete_anthropic(
-                model.api_key or "",
-                system_prompt,
-                [{"role": "user", "content": anthropic_content}],
-                max_tokens,
-                model=model.model,
-                base_url=model.api_base,
-                headers=model.headers,
-            )
-            return backend, result, model_summary
-        if not loop.continue_provider_supported(model.provider):
-            raise RuntimeError(f"Unsupported continue provider: {model.provider}")
-        result = loop._complete_openai_compatible(
-            loop._continue_base_url(model.provider, model.api_base),
-            model.model,
-            model.api_key,
-            system_prompt,
-            [{"role": "user", "content": message_content}],
-            max_tokens,
-            headers=model.headers,
-        )
-        return backend, result, model_summary
-
-    if backend == "direct:openai":
-        key = os.environ.get("OPENAI_API_KEY", "").strip()
-        if not key:
-            raise ValueError("OPENAI_API_KEY is not set")
-        model = os.environ.get("SUBAGENT_MODEL_OPENAI", "gpt-4o-mini")
-        result = loop._complete_openai_compatible(
-            "https://api.openai.com/v1",
-            model,
-            key,
-            system_prompt,
-            [{"role": "user", "content": message_content}],
-            max_tokens,
-        )
-        return backend, result, {"provider": "openai", "model": model, "name": model}
-
-    if backend == "direct:anthropic":
-        key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-        if not key:
-            raise ValueError("ANTHROPIC_API_KEY is not set")
-        model = os.environ.get("SUBAGENT_MODEL_ANTHROPIC", "claude-3-5-haiku-latest")
-        result = loop._complete_anthropic(
-            key,
-            system_prompt,
-            [{"role": "user", "content": anthropic_content}],
-            max_tokens,
-            model=model,
-        )
-        return (
-            backend,
-            result,
-            {
-                "provider": "anthropic",
-                "model": model,
-                "name": model,
-            },
-        )
-
-    if backend == "local:ollama":
-        model = os.environ.get("SUBAGENT_MODEL_LOCAL", "llama3.2-vision")
-        result = loop._complete_openai_compatible(
-            "http://127.0.0.1:11434/v1",
-            model,
+    try:
+        raw = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    selected_id = raw.get("selected_model")
+    llm_list = raw.get("llm", [])
+    if not isinstance(llm_list, list):
+        return None
+    if selected_id:
+        entry = next(
+            (e for e in llm_list if isinstance(e, dict) and e.get("id") == selected_id),
             None,
-            system_prompt,
-            [{"role": "user", "content": message_content}],
-            max_tokens,
         )
-        return backend, result, {"provider": "ollama", "model": model, "name": model}
+        if entry:
+            return entry
+    return next((e for e in llm_list if isinstance(e, dict)), None)
 
-    raise RuntimeError(f"Unsupported subagent backend: {backend}")
+
+def _call_vision_model(
+    prompt: str, image_base64: str, media_type: str, output_mode: str
+) -> tuple[str, str]:
+    """Call the selected Nexus model via LiteLLM and return (model_id, result_text)."""
+    try:
+        from litellm import completion
+    except ImportError as exc:
+        raise ValueError("litellm is not installed") from exc
+
+    from ....agent.loop import _resolve_litellm_model
+    from ....llm import normalize_litellm_api_base
+    from ....provider_logging import suppress_provider_output
+
+    entry = _load_nexus_model_entry()
+    if not entry or not (entry.get("model") or "").strip():
+        raise ValueError(
+            "No model configured in Nexus. Select a model in settings."
+        )
+
+    model_name = entry["model"].strip()
+    provider = (entry.get("provider") or "").strip()
+    base_url: str | None = (entry.get("base_url") or "").strip() or None
+    api_key: str | None = (entry.get("api_key") or "").strip() or None
+    key_env = entry.get("api_key_env") or ""
+    if not api_key and key_env:
+        api_key = os.environ.get(key_env, "").strip() or None
+
+    litellm_model = _resolve_litellm_model(
+        model=model_name, provider=provider, base_url=base_url
+    )
+
+    system = (
+        "Answer the user's question directly in 1-3 sentences."
+        if output_mode == "concise"
+        else "You are a helpful image analyst. Answer clearly and completely."
+    )
+
+    # LiteLLM translates image_url data URIs to each provider's native format.
+    messages = [
+        {"role": "system", "content": system},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{media_type};base64,{image_base64}"},
+                },
+            ],
+        },
+    ]
+
+    kwargs: dict = {
+        "model": litellm_model,
+        "messages": messages,
+        "max_tokens": _DEFAULT_MAX_TOKENS,
+        "temperature": 0,
+    }
+    if api_key:
+        kwargs["api_key"] = api_key
+    if base_url:
+        normalized = normalize_litellm_api_base(provider=provider, base_url=base_url)
+        # Puter's CustomLLM handler ignores api_base; skip it to avoid forwarding
+        # a stale gateway URL (mirrors the same guard in the main agent loop).
+        try:
+            import agent_backend.app.puter_provider as _pp
+            if _pp.is_puter_blocked_base_url(normalized):
+                normalized = None
+        except Exception:
+            pass
+        if normalized:
+            kwargs["api_base"] = normalized
+
+    try:
+        with suppress_provider_output():
+            response = completion(**kwargs)
+    except Exception as exc:
+        raise RuntimeError(str(exc)) from exc
+
+    choices = (
+        response.get("choices") if isinstance(response, dict)
+        else getattr(response, "choices", None)
+    ) or []
+    first = choices[0] if choices else None
+    msg = (
+        (first.get("message") if isinstance(first, dict) else getattr(first, "message", None))
+        if first is not None else None
+    ) or {}
+    text = (
+        msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
+    ) or ""
+    if isinstance(text, list):
+        text = " ".join(
+            part.get("text", "") for part in text
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return litellm_model, str(text).strip()
 
 
 def inspect_image(
@@ -214,75 +186,50 @@ def inspect_image(
     prompt: Annotated[
         str,
         Field(
-            description="Prompt sent to the generalist subagent with the image input. (Required: True)"
+            description="Question or instruction to answer about the image. (Required: True)"
         ),
     ],
     output_mode: Annotated[
         Literal["concise", "detailed"],
         Field(
             description=(
-                "Output verbosity for the model response: concise returns a direct answer-first response, "
-                "while detailed allows longer structured output. (Required: False)"
+                "Output verbosity: concise returns a direct 1-3 sentence answer, "
+                "detailed allows longer structured output. (Required: False)"
             )
         ),
     ] = "concise",
 ) -> dict:
-    """Inspect an image by prompting the generalist role with multimodal input."""
+    """Inspect an image by sending it to the selected Nexus vision-capable model."""
     prompt_text = prompt.strip()
     if not prompt_text:
-        return {
-            "error_code": "empty_prompt",
-            "message": "prompt must not be empty.",
-        }
+        return {"error_code": "empty_prompt", "message": "prompt must not be empty."}
 
     mode = output_mode.strip().lower()
     if mode not in {"concise", "detailed"}:
-        return {
-            "error_code": "invalid_output_mode",
-            "message": "output_mode must be one of: concise, detailed.",
-        }
+        return {"error_code": "invalid_output_mode", "message": "output_mode must be concise or detailed."}
+
     try:
         path = inside(image_path, must_exist=True)
     except FileNotFoundError:
-        return {
-            "error_code": "not_found",
-            "path": image_path,
-            "message": f"File not found: {image_path}",
-        }
+        return {"error_code": "not_found", "path": image_path, "message": f"File not found: {image_path}"}
     except ValueError:
-        return {
-            "error_code": "path_escape",
-            "path": image_path,
-            "message": support.path_escape_message(image_path),
-        }
+        return {"error_code": "path_escape", "path": image_path, "message": support.path_escape_message(image_path)}
     except OSError as exc:
-        return {
-            "error_code": "io_error",
-            "path": image_path,
-            "message": f"{exc.strerror or 'Path could not be resolved'}: {image_path}",
-        }
+        return {"error_code": "io_error", "path": image_path, "message": f"{exc.strerror or 'Path error'}: {image_path}"}
 
     if not path.is_file():
-        return {
-            "error_code": "not_a_file",
-            "path": image_path,
-            "message": f"Not a file: {image_path}",
-        }
+        return {"error_code": "not_a_file", "path": image_path, "message": f"Not a file: {image_path}"}
+
     try:
         data = path.read_bytes()
     except OSError as exc:
-        return {
-            "error_code": "io_error",
-            "path": image_path,
-            "message": f"{exc.strerror or 'File could not be read'}: {image_path}",
-        }
+        return {"error_code": "io_error", "path": image_path, "message": f"{exc.strerror or 'Read error'}: {image_path}"}
+
     if len(data) > _IMAGE_MAX_BYTES:
         return {
             "error_code": "file_too_large",
             "path": image_path,
-            "message": (
-                f"Image exceeds {_IMAGE_MAX_BYTES // (1024 * 1024)} MiB limit: {image_path}"
-            ),
+            "message": f"Image exceeds {_IMAGE_MAX_BYTES // (1024 * 1024)} MiB limit: {image_path}",
         }
 
     media_type = _detected_media_type(path, data)
@@ -290,57 +237,36 @@ def inspect_image(
         return {
             "error_code": "unsupported_image",
             "path": image_path,
-            "message": (
-                "Unsupported image type. Supported formats: png, jpeg, gif, webp, bmp, tiff."
-            ),
+            "message": "Unsupported image type. Supported: png, jpeg, gif, webp, bmp, tiff.",
         }
 
     relative_path = str(path.relative_to(support.ROOT)).replace("\\", "/")
-    payload = base64.b64encode(data).decode("ascii")
+    image_base64 = base64.b64encode(data).decode("ascii")
+
     try:
-        backend, result, model = _run_generalist_image_prompt(
-            prompt=prompt_text,
-            image_base64=payload,
-            media_type=media_type,
-            output_mode=mode,
-        )
+        model_id, result = _call_vision_model(prompt_text, image_base64, media_type, mode)
     except ValueError as exc:
-        message = str(exc)
-        if message == "No subagent LLM available":
-            message = _image_backend_setup_hint()
-        return {
-            "status": "unavailable",
-            "backend": runtime._backend(),
-            "path": relative_path,
-            "message": message,
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "error_code": "backend_error",
-            "backend": runtime._backend(),
-            "path": relative_path,
-            "message": loop._redact(str(exc)),
-        }
+        return {"status": "unavailable", "path": relative_path, "message": str(exc)}
+    except RuntimeError as exc:
+        return {"error_code": "api_error", "path": relative_path, "message": str(exc)}
 
     return {
         "status": "completed",
-        "backend": backend,
-        **({"model": model} if model else {}),
+        "model": model_id,
         "path": relative_path,
         "media_type": media_type,
         "output_mode": mode,
-        "result": result.strip(),
+        "result": result,
     }
 
 
 def register(mcp):
     """Register inspect_image on the FastMCP server."""
-    runtime.configure_runtime(client_capabilities=None)
     return mcp.tool(
         description=describe(
-            "Inspect an image with the generalist subagent profile. "
-            "This tool accepts image_path, prompt, and optional output_mode, validates the workspace image file, "
-            "sends the image as multimodal input to the active LLM backend, and returns the model output. "
-            "When no LLM backend is available, the response uses status='unavailable'."
+            "Inspect an image by sending it to the selected Nexus model via LiteLLM. "
+            "Accepts image_path (workspace-relative), prompt, and optional output_mode. "
+            "Uses the same model, URL, and credentials as the main agent loop. "
+            "Returns status='unavailable' when no model is configured."
         )
     )(inspect_image)

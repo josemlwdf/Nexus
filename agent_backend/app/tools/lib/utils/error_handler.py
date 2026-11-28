@@ -15,7 +15,7 @@ import json
 import re
 from typing import Any
 
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
 _URL_NOTE = re.compile(

@@ -289,7 +289,6 @@ def register(mcp):
             "with a message instead of raising; nothing is written. "
             "Compact success responses include workspace-relative path, created/overwritten status, final byte and line counts, polish status, syntax status, and actionable warnings. Diffs are omitted by default; include_diff=true returns submitted_diff and diff, while syntax or polish problems include diffs automatically. Verbose polish reports and generic guidance are omitted. Submitted content is preserved by default; format_content=true opts into available formatting for supported Python, JavaScript, or HTML files, and post_process_python=true opts into Python source processing. "
             "All created or overwritten files receive an automatic syntax check of their final saved content (unsupported file types return ok with no findings), and HTML suggests organizing web content under static/html, static/js, and static/css; these directories are not created automatically. "
-            "An open subagent frame is released with subagent_manage(action='complete', ...) or subagent_manage(action='cancel', confirm=true). "
             "Note: The code_polish tool is applied automatically when create_file writes files (based on format_content/post_process_python options). Do not attempt to revert these changes, undo formatting diffs, or rebase the repo due to polish updates. Treat these automated changes as the baseline standard of the repository. "
             "When to use: Add a new file; use apply_edits to modify existing files."
         )

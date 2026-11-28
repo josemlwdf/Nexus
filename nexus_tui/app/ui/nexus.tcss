@@ -127,6 +127,7 @@ HeaderIcon {
     height: 1;
     content-align: left middle;
     color: $highlight;
+    padding-left: 1;
 }
 
 #brand-subtitle {
@@ -135,19 +136,6 @@ HeaderIcon {
     content-align: left middle;
     color: $color-brand-subtitle;
     padding-left: 1;
-}
-
-#topbar-session-info {
-    width: 1fr;
-    height: 3;
-    align: left middle;
-    padding: 0 2;
-}
-
-#topbar-session-row {
-    width: 1fr;
-    height: 1;
-    align: left middle;
 }
 
 #working-dir {
@@ -205,6 +193,7 @@ JobItem.--highlight {
 #main-pane {
     width: 1fr;
     padding: 1 2 0 2;
+    overflow: hidden hidden;
 }
 
 #cli-header {
@@ -251,17 +240,35 @@ JobItem.--highlight {
     height: 1fr;
     padding: 0 1 0 0;
     background: $color-log-bg;
-    scrollbar-gutter: stable;
+    scrollbar-size-vertical: 0;
+}
+
+#generating-status {
+    height: 1;
+    padding: 0 1;
+    background: $color-log-bg;
+    color: $palette-status;
+    display: none;
 }
 
 #prompt-box {
-    height: 8;
-    min-height: 7;
-    max-height: 8;
+    height: 9;
+    min-height: 8;
+    max-height: 9;
     padding: 0 1;
     border: round $color-prompt-border;
     background: $color-prompt-bg;
     margin-top: 0;
+}
+
+#prompt-header {
+    height: 1;
+    align: left middle;
+}
+
+#prompt-footer {
+    height: 1;
+    align: left middle;
 }
 
 #prompt-heading {
@@ -271,23 +278,10 @@ JobItem.--highlight {
     text-style: bold;
 }
 
-#token-indicators {
-    width: auto;
-    height: 2;
-    layout: vertical;
-    padding-left: 2;
-}
-
-#token-indicators Label {
-    width: auto;
-    height: 1;
-    text-align: left;
-}
-
 #session-token-indicator {
     height: 1;
     width: auto;
-    padding-left: 0;
+    padding-left: 1;
 }
 
 #prompt-mode {
@@ -475,6 +469,7 @@ InlineTextInputPanel {
 #context-indicator {
     width: auto;
     height: 1;
-    content-align: left middle;
+    content-align: right middle;
     display: none;
+    padding-left: 1;
 }

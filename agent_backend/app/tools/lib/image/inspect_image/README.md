@@ -2,15 +2,13 @@
 
 ## Purpose
 
-Ask the configured generalist subagent to inspect a workspace image.
+Send a workspace image to a configured vision-capable LLM and return its answer.
 
 ## When and how to call it
 
-Call through `invoke_tool` with `tool_name="inspect_image"`. Use `get_tool_details("inspect_image")` for the registered schema, including nested fields, defaults, and requiredness.
+Call through `invoke_tool` with `tool_name="inspect_image"`.
 
-## Parameters and defaults
-
-The JSON Schema below is the registered input contract. Required fields appear in `required`; optional fields use their declared defaults when omitted.
+## Parameters
 
 ```json
 {
@@ -18,42 +16,27 @@ The JSON Schema below is the registered input contract. Required fields appear i
     "image_path": {
       "description": "Workspace-relative image file path to inspect. (Required: True)",
       "minLength": 1,
-      "title": "Image Path",
       "type": "string"
     },
     "prompt": {
-      "description": "Prompt sent to the generalist subagent with the image input. (Required: True)",
-      "title": "Prompt",
+      "description": "Question or instruction to answer about the image. (Required: True)",
       "type": "string"
     },
     "output_mode": {
       "default": "concise",
-      "description": "Output verbosity for the model response: concise returns a direct answer-first response, while detailed allows longer structured output. (Required: False)",
-      "enum": [
-        "concise",
-        "detailed"
-      ],
-      "title": "Output Mode",
+      "description": "Output verbosity: concise returns a direct 1-3 sentence answer, detailed allows longer structured output. (Required: False)",
+      "enum": ["concise", "detailed"],
       "type": "string"
     }
   },
-  "required": [
-    "image_path",
-    "prompt"
-  ],
-  "title": "inspect_imageArguments",
-  "type": "object"
+  "required": ["image_path", "prompt"]
 }
 ```
 
-## Results
+## Backend priority
 
-Returns a structured status/result object. Check the returned status before assuming delegated work completed.
+1. `ANTHROPIC_API_KEY` → Anthropic API (model from `SUBAGENT_MODEL_ANTHROPIC`, default `claude-3-5-haiku-latest`)
+2. `OPENAI_API_KEY` → OpenAI API (model from `SUBAGENT_MODEL_OPENAI`, default `gpt-4o-mini`)
+3. `SUBAGENT_MODEL_LOCAL` set → Ollama at `http://127.0.0.1:11434/v1`
 
-## Side effects and runtime requirements
-
-A supported subagent backend is required. Loop backends can modify workspace files for write-capable roles.
-
-## Technical details
-
-The implementation and registration are maintained in [`tools.py`](../tools.py); the public name is `inspect_image`.
+Returns `status="unavailable"` when none of the above are configured.

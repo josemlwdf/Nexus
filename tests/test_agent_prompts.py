@@ -28,6 +28,15 @@ def test_main_prompt_explains_subagent_wait_controls():
     assert "send_message" not in main_prompt
 
 
+def test_model_prompts_use_native_discovery_contract():
+    prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
+    combined = "\n".join(prompts.values())
+    assert "mcp_nexus_native_get_capabilities" in combined
+    assert "mcp_handy_coder" not in combined
+    assert "invoke_tool" not in combined
+    assert "Handy Coder access" not in combined
+
+
 def test_mode_change_instruction_is_plan_only():
     prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
     assert "change_mode" not in prompts["agent"]
@@ -105,19 +114,25 @@ def test_plan_mode_exposes_plan_writer_without_handy_or_subagent(monkeypatch):
     assert "spawn_subagent" not in names
 
 
-def test_agent_mode_exposes_direct_handy_tools_and_optional_delegation(monkeypatch):
+def test_agent_mode_exposes_direct_native_tools_and_optional_delegation(monkeypatch):
     requests = []
     monkeypatch.setattr(loop, "completion", lambda **kwargs: (requests.append(kwargs) or {"choices": [{"message": {"content": "done"}}]}))
     run_agent_loop(
         prompt="work", history=[{"role": "user", "content": "work"}],
         mode="agent", allow_subagents=True,
         mcp_tool_schemas=[
+            {"server": "nexus-native", "name": name, "inputSchema": {"type": "object"}}
+            for name in ("get_capabilities", "get_tool_details", "read_files", "create_file", "apply_edits", "find_files", "list_dir", "git_manage", "terminal_exec")
+        ] + [
             {"server": "handy-coder", "name": name, "inputSchema": {"type": "object"}}
             for name in ("get_capabilities", "get_tool_details", "invoke_tool")
         ],
     )
     names = [item["function"]["name"] for item in requests[0]["tools"]]
-    assert "mcp_handy_coder_invoke_tool" in names
+    assert "mcp_nexus_native_read_files" in names
+    assert "mcp_nexus_native_git_manage" in names
+    assert "mcp_nexus_native_terminal_exec" in names
+    assert not any("handy_coder" in name or "invoke_tool" in name for name in names)
     assert "spawn_subagent" in names
     assert "manage_execution_registry" not in names
 

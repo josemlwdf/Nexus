@@ -98,7 +98,7 @@ SPAWN_SUBAGENT_TOOL_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "uniqueItems": True,
-            "description": "Handy Coder categories relevant to the task. The child retains access to all configured MCP tools.",
+            "description": "Capability categories relevant to the task. The child can call the tools discovered for its task directly.",
         },
         "working_path": {
             "type": "string",

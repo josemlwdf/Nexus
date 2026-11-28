@@ -1,4 +1,4 @@
-"""Native tool client: wraps tools from app/tools/lib as a local FastMCP server."""
+"""Native tool client: wraps tools from app/tools/lib as a local MCPServer."""
 
 from __future__ import annotations
 
@@ -8,23 +8,23 @@ import json
 import threading
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from ..tools.lib.utils import support
 from ..tools.lib.utils.tool_router import install
 
-_mcp: FastMCP | None = None
+_mcp: MCPServer | None = None
 _mcp_lock = threading.Lock()
 
 
-def _get_mcp() -> FastMCP:
+def _get_mcp() -> MCPServer:
     global _mcp
     if _mcp is not None:
         return _mcp
     with _mcp_lock:
         if _mcp is not None:
             return _mcp
-        mcp = FastMCP("nexus-native")
+        mcp = MCPServer("nexus-native")
         install(mcp)
 
         from ..tools.lib.workspace_context.get_capabilities.get_capabilities import (
@@ -109,8 +109,11 @@ def _get_mcp() -> FastMCP:
         return _mcp
 
 
-_ALWAYS_VISIBLE = frozenset({"get_capabilities"})
-_AFTER_DISCOVERY = frozenset({"get_tool_details", "get_tool_schema"})
+_CORE_TOOLS = frozenset({
+    "read_files", "create_file", "apply_edits", "find_files", "list_dir",
+    "git_manage", "terminal_exec",
+})
+_ALWAYS_VISIBLE = _CORE_TOOLS | {"get_capabilities"}
 
 
 def _get_capabilities_called(history: list[dict]) -> bool:
@@ -121,13 +124,13 @@ def _get_capabilities_called(history: list[dict]) -> bool:
         for call in (msg.get("tool_calls") or []):
             fn = call.get("function", {})
             name = fn.get("name", "")
-            if name == "get_capabilities" or name.endswith("__get_capabilities"):
+            if name in {"get_capabilities", "mcp_nexus_native_get_capabilities"}:
                 return True
     return False
 
 
 class NativeToolClient:
-    """Thin wrapper around the FastMCP server for native tool execution."""
+    """Thin wrapper around the MCPServer for native tool execution."""
 
     def __init__(self, workspace_root: str = "."):
         self._workspace_root = workspace_root
@@ -151,7 +154,7 @@ class NativeToolClient:
         return [s["name"] for s in self.tool_schemas(history)]
 
     def tool_schemas(self, history: list[dict] | None = None) -> list[dict]:
-        """Return tool schemas. get_tool_details is hidden until get_capabilities is called."""
+        """Expose core tools initially, then the full native registry after discovery."""
         self._ensure_root()
         mcp = _get_mcp()
         manager = getattr(mcp, "_tool_manager", None)
@@ -159,7 +162,7 @@ class NativeToolClient:
         capabilities_called = _get_capabilities_called(history or [])
         schemas = []
         for name, tool in all_tools.items():
-            if name in _AFTER_DISCOVERY and not capabilities_called:
+            if name not in _ALWAYS_VISIBLE and not capabilities_called:
                 continue
             schema = getattr(tool, "parameters", None)
             if schema is None:
@@ -180,11 +183,11 @@ class NativeToolClient:
         manager = getattr(mcp, "_tool_manager", None)
 
         try:
-            result = asyncio.run(manager.call_tool(name, args))
+            result = asyncio.run(manager.call_tool(name, args, None))
         except RuntimeError:
             loop = asyncio.new_event_loop()
             try:
-                result = loop.run_until_complete(manager.call_tool(name, args))
+                result = loop.run_until_complete(manager.call_tool(name, args, None))
             finally:
                 loop.close()
 

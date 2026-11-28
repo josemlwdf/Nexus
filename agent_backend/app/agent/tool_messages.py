@@ -1,4 +1,4 @@
-"""Formatters for Handy Coder tool-usage system messages in conversations."""
+"""Format native tool-usage system messages in conversations."""
 
 from __future__ import annotations
 
@@ -39,7 +39,6 @@ HANDY_CODER_CORE_TOOLS = {
     "skills_manage",
     "orchestrator",
     "web_fetch_docs",
-    "subagent_manage",
 }
 
 def _truncate(text: str, max_length: int = MAX_PARAM_LENGTH) -> str:
@@ -113,17 +112,18 @@ def format_tool_usage_system_message(
         if nested_tool_name:
             tool_name = nested_tool_name
 
+    if mcp_server == "nexus-native":
+        mcp_server = None
     if is_nested_invoke:
-        if tool_name not in NATIVE_TOOL_REGISTRY:
-            mcp_server = mcp_server or "handy-coder"
-    elif (
-        not mcp_server and tool_name in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS
-    ):
-        mcp_server: str = "handy-coder"
-    source = mcp_server or (
+        if tool_name in NATIVE_TOOL_REGISTRY or tool_name in HANDY_CODER_CORE_TOOLS:
+            mcp_server = None
+        else:
+            mcp_server = mcp_server or "nativetool"
+    native_tool_names = set(NATIVE_TOOL_REGISTRY) | HANDY_CODER_CORE_TOOLS
+    source = (
         "native-tool"
-        if tool_name in NATIVE_TOOL_REGISTRY or tool_name == "update_scratchpad"
-        else "nativetool"
+        if tool_name in native_tool_names or tool_name == "update_scratchpad"
+        else (mcp_server or "nativetool")
     )
 
     # Select the most useful identifying argument for the called operation.

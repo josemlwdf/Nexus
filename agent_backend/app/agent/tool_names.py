@@ -33,7 +33,6 @@ DISCOVERY_META_TOOLS = frozenset(
 
 HANDY_CODER_CAPABILITY_CATEGORIES = frozenset(
     {
-        "ai_coordination",
         "workspace_context",
         "file_management",
         "code_analysis",

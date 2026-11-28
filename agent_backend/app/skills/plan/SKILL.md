@@ -1,7 +1,7 @@
 ---
 name: plan
 description: Analyze feature, application, architectural change, or large code modification. Produce project-grounded, dependency-aware implementation plan. Use before substantial implementation needing investigation, design, sequencing, or risk analysis.
-tags: plan, architecture, requirements, implementation
+tags: plan, planning, architecture, requirements, implementation
 ---
 
 # Implementation Planning

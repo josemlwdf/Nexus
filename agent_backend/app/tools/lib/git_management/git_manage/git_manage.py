@@ -102,12 +102,6 @@ def _pending_change_summaries_for_paths(
         return []
     if not isinstance(payload, dict):
         return []
-    subagents = payload.get("subagents")
-    if not isinstance(subagents, dict):
-        return []
-    raw_summaries = subagents.get("pending_change_summaries")
-    if not isinstance(raw_summaries, list):
-        return []
 
     untracked_paths = set(paths)
     try:
@@ -117,22 +111,7 @@ def _pending_change_summaries_for_paths(
     if str(repo_prefix) != ".":
         untracked_paths.update((repo_prefix / path).as_posix() for path in paths)
     summaries: list = []
-    for item in raw_summaries:
-        if not isinstance(item, dict):
-            continue
-        summary = item.get("summary")
-        summary_paths = item.get("paths")
-        if (
-            not isinstance(summary, str)
-            or not summary.strip()
-            or not isinstance(summary_paths, list)
-        ):
-            continue
-        clean_paths: list = [
-            path for path in summary_paths if isinstance(path, str) and path
-        ]
-        if any(path in untracked_paths for path in clean_paths):
-            summaries.append({"summary": summary.strip(), "paths": clean_paths})
+    
     return summaries
 
 _LOG_REGEX_FLAG: str = "--path-regex"

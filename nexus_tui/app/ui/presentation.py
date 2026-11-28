@@ -68,30 +68,23 @@ class NexusPresentation(App):
         scroll_end: bool = False,
         style: str | None = None,
     ) -> None:
-        """Write a message to the conversation log as plain text."""
-        if isinstance(message, str):
+        """Write a styled message to the conversation log."""
+        if isinstance(message, Text):
+            log.write(message, scroll_end=scroll_end)
+        elif isinstance(message, str):
             try:
-                plain = Text.from_markup(message).plain
+                rich_text = Text.from_markup(message)
             except Exception:
-                plain = message
-        elif isinstance(message, Text):
-            plain = message.plain
+                rich_text = Text(message)
+            log.write(rich_text, scroll_end=scroll_end)
         else:
-            plain = str(message)
-        log.write(plain, scroll_end=scroll_end)
+            log.write(Text(str(message)), scroll_end=scroll_end)
 
     def compose(self) -> ComposeResult:
         """Compose TUI layout."""
         with Horizontal(id="topbar"):
             yield Label("NEXUS", id="brand-name")
             yield Label("AGENT CONTROL", id="brand-subtitle")
-            with Vertical(id="topbar-session-info"):
-                with Horizontal(id="topbar-session-row"):
-                    yield Label("", id="answer-model")
-                    with Vertical(id="token-indicators"):
-                        yield Label("", id="context-indicator")
-                        yield Label("", id="session-token-indicator")
-                yield Label("", id="working-dir")
             yield Label("Connecting", id="connection-status")
         with Horizontal(id="workspace"):
             with Vertical(id="sidebar"):
@@ -126,9 +119,11 @@ class NexusPresentation(App):
                 )
                 yield QuestionPanel(id="question-panel")
                 yield ConversationLog(id="log-output")
+                yield Label("", id="generating-status")
                 with Vertical(id="prompt-box"):
-                    with Horizontal():
+                    with Horizontal(id="prompt-header"):
                         yield Label("PROMPT", id="prompt-heading")
+                        yield Label("", id="answer-model")
                         yield Label("NORMAL MODE", id="prompt-mode")
                     with Horizontal(id="prompt-input-region"):
                         yield PromptTextArea("", id="command-input")
@@ -143,6 +138,10 @@ class NexusPresentation(App):
                         "Type / to browse commands",
                         id="command-hints",
                     )
+                    with Horizontal(id="prompt-footer"):
+                        yield Label("", id="working-dir")
+                        yield Label("", id="context-indicator")
+                        yield Label("", id="session-token-indicator")
                 yield Label("", id="status-hints")
 
     def _render_job_list(self) -> None:
@@ -283,6 +282,38 @@ class NexusPresentation(App):
             or self._transient_command_output is not None
         )
         self._pending_prompt_scroll = False
+
+        # Update the generating indicator (separate label; never requires a log rebuild).
+        generating_label = self._safe_query_one("#generating-status", Label)
+        if generating_label is not None:
+            if job.status in {"queued", "running"}:
+                dots = "." * (self._generating_frame + 1)
+                generating_label.update(f"[{STATUS_COLOR}]Generating{dots}[/]")
+                generating_label.styles.display = "block"
+            else:
+                generating_label.update("")
+                generating_label.styles.display = "none"
+
+        # Skip full log rebuild when nothing visible changed (e.g. during animation ticks
+        # on a running job with no new content, or when viewing a completed session).
+        previous_job_error = getattr(self, "_rendered_job_error", None)
+        skip_rebuild = (
+            not is_new_displayed_job
+            and not has_new_visible_message
+            and not should_scroll_to_bottom
+            and job.error == previous_job_error
+        )
+        if skip_rebuild:
+            self._render_question_panel(job)
+            self._displayed_job_id = job.id
+            self._rendered_scroll_messages = scroll_messages
+            self._rendered_visible_messages = visible_messages
+            self._rendered_job_error = job.error
+            self._update_status_hints()
+            self._update_context_indicator(job)
+            self._update_working_dir_indicator(job)
+            return
+
         log.clear()
         log.begin_batch()
         history = job.history
@@ -492,15 +523,6 @@ class NexusPresentation(App):
         transient_output = getattr(self, "_transient_command_output", None)
         if transient_output is not None:
             self._render_system_message(transient_output, scroll_to_bottom=False)
-        if job.status in {"queued", "running"}:
-            dots = "." * (self._generating_frame + 1)
-            message = Text(f"Generating{dots}", style=TEXT_COLOR)
-            self._write_log_message(
-                log,
-                message,
-                scroll_end=False,
-                style=f"on {CARD_BACKGROUND_COLOR}",
-            )
         if job.error:
             self._write_log_message(
                 log,
@@ -514,6 +536,7 @@ class NexusPresentation(App):
         self._displayed_job_id = job.id
         self._rendered_scroll_messages = scroll_messages
         self._rendered_visible_messages = visible_messages
+        self._rendered_job_error = job.error
         if should_scroll_to_bottom:
             log.call_after_refresh(self._scroll_log_to_bottom, log)
         else:

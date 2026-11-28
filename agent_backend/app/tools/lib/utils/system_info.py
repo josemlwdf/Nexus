@@ -28,7 +28,6 @@ def get_capabilities() -> dict:
                 "build_test",
                 "web",
                 "system",
-                "ai_coordination",
                 "image",
                 "git_management",
                 "skills",

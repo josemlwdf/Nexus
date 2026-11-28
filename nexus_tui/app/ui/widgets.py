@@ -59,8 +59,32 @@ def _maybe_pretty_json(text: str) -> str | None:
     return _json.dumps(parsed, indent=2, ensure_ascii=False)
 
 
+def _split_rich_to_lines(text: Text) -> list[Text]:
+    """Split a styled Rich Text into per-document-line Text objects preserving spans."""
+    plain = text.plain
+    line_strings = plain.split("\n")
+    result: list[Text] = []
+    char_offset = 0
+    for line_str in line_strings:
+        line_len = len(line_str)
+        line_text = Text(line_str, no_wrap=True, end="")
+        for span in text._spans:
+            s = max(0, span.start - char_offset)
+            span_end = span.end if span.end is not None else len(plain)
+            e = min(line_len, span_end - char_offset)
+            if s < e:
+                line_text.stylize(span.style, s, e)
+        result.append(line_text)
+        char_offset += line_len + 1  # +1 for the \n separator
+    return result
+
+
 class ConversationLog(TextArea):
     """Read-only scrollable conversation display that supports text selection and copy."""
+
+    BINDINGS: ClassVar[list] = [
+        Binding("ctrl+c", "copy", show=False, priority=True),
+    ]
 
     def __init__(self, **kwargs: object) -> None:
         """Init function."""
@@ -69,21 +93,46 @@ class ConversationLog(TextArea):
         kwargs.setdefault("soft_wrap", True)
         super().__init__("", **kwargs)
         self._batch_lines: list[str] | None = None
+        self._batch_styled: list[Text] | None = None
+        self._styled_lines: list[Text] = []
+
+    def get_line(self, line_index: int) -> Text:
+        """Return the styled Rich Text for a document line."""
+        if 0 <= line_index < len(self._styled_lines):
+            result = self._styled_lines[line_index].copy()
+            result.no_wrap = True
+            return result
+        return super().get_line(line_index)
 
     def clear(self) -> None:
         """Clear all content."""
         self._batch_lines = None
+        self._batch_styled = None
+        self._styled_lines = []
         self.load_text("")
 
     def begin_batch(self) -> None:
         """Start accumulating writes for a single efficient load_text() call."""
         self._batch_lines = []
+        self._batch_styled = []
 
     def end_batch(self) -> None:
-        """Flush accumulated writes into the TextArea."""
+        """Flush accumulated writes into the TextArea with blank-line block separators."""
         if self._batch_lines is not None:
-            self.load_text("\n".join(self._batch_lines))
+            parts: list[str] = []
+            styled: list[Text] = []
+            for i, (plain, rich) in enumerate(
+                zip(self._batch_lines, self._batch_styled or [])
+            ):
+                if i > 0:
+                    parts.append("")
+                    styled.append(Text("", no_wrap=True, end=""))
+                parts.append(plain)
+                styled.extend(_split_rich_to_lines(rich))
+            self._styled_lines = styled
+            self.load_text("\n".join(parts))
             self._batch_lines = None
+            self._batch_styled = None
 
     def move_cursor_to_end(self) -> None:
         """Move the cursor to the last character, causing TextArea to scroll to show it."""
@@ -104,14 +153,29 @@ class ConversationLog(TextArea):
         scroll_end: bool = False,
         animate: bool = False,
     ) -> None:
-        """Append plain-text version of content to the log."""
-        plain = _extract_plain(content).rstrip()
+        """Append styled content to the log. Accepts Rich Text or plain/markup strings."""
+        if isinstance(content, Text):
+            rich_text = content
+            plain = content.plain.rstrip()
+        else:
+            plain = _extract_plain(content).rstrip()
+            rich_text = Text(plain)
+
         if not plain:
             return
+
+        # Ensure rich_text's plain matches the stripped plain so line counts align.
+        if rich_text.plain != plain:
+            rich_text = rich_text[: len(plain)]
+
         if self._batch_lines is not None:
             self._batch_lines.append(plain)
+            self._batch_styled.append(rich_text)  # type: ignore[union-attr]
         else:
             current = self.text
+            if current:
+                self._styled_lines.append(Text("", no_wrap=True, end=""))
+            self._styled_lines.extend(_split_rich_to_lines(rich_text))
             sep = "\n" if current else ""
             self.load_text(current + sep + plain + "\n")
             if scroll_end:
