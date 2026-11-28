@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json as _json
 from typing import ClassVar
 
 from rich.markup import escape
+from rich.padding import Padding
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
@@ -24,6 +26,97 @@ from ..shared import (
     format_model_display_name,
     highlight,
 )
+
+def _extract_plain(content: object) -> str:
+    """Convert Rich-compatible content to plain text, pretty-printing JSON when possible."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        try:
+            raw = Text.from_markup(content).plain
+        except Exception:
+            raw = content
+        return _maybe_pretty_json(raw) or raw
+    if isinstance(content, Text):
+        raw = content.plain
+        return _maybe_pretty_json(raw) or raw
+    if isinstance(content, Padding):
+        return _extract_plain(content.renderable)
+    return str(content)
+
+
+def _maybe_pretty_json(text: str) -> str | None:
+    """Return pretty-printed JSON if text is valid JSON, else None."""
+    s = text.strip()
+    if not s or s[0] not in ("{", "["):
+        return None
+    try:
+        parsed = _json.loads(s)
+    except (ValueError, _json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, (dict, list)):
+        return None
+    return _json.dumps(parsed, indent=2, ensure_ascii=False)
+
+
+class ConversationLog(TextArea):
+    """Read-only scrollable conversation display that supports text selection and copy."""
+
+    def __init__(self, **kwargs: object) -> None:
+        """Init function."""
+        kwargs["read_only"] = True
+        kwargs.setdefault("show_line_numbers", False)
+        kwargs.setdefault("soft_wrap", True)
+        super().__init__("", **kwargs)
+        self._batch_lines: list[str] | None = None
+
+    def clear(self) -> None:
+        """Clear all content."""
+        self._batch_lines = None
+        self.load_text("")
+
+    def begin_batch(self) -> None:
+        """Start accumulating writes for a single efficient load_text() call."""
+        self._batch_lines = []
+
+    def end_batch(self) -> None:
+        """Flush accumulated writes into the TextArea."""
+        if self._batch_lines is not None:
+            self.load_text("\n".join(self._batch_lines))
+            self._batch_lines = None
+
+    def move_cursor_to_end(self) -> None:
+        """Move the cursor to the last character, causing TextArea to scroll to show it."""
+        lines = self.document.lines
+        if not lines:
+            return
+        last_row = len(lines) - 1
+        last_col = len(lines[last_row])
+        self.move_cursor((last_row, last_col), select=False)
+
+    def write(
+        self,
+        content: object,
+        *,
+        width: int | None = None,
+        expand: bool = False,
+        shrink: bool = True,
+        scroll_end: bool = False,
+        animate: bool = False,
+    ) -> None:
+        """Append plain-text version of content to the log."""
+        plain = _extract_plain(content).rstrip()
+        if not plain:
+            return
+        if self._batch_lines is not None:
+            self._batch_lines.append(plain)
+        else:
+            current = self.text
+            sep = "\n" if current else ""
+            self.load_text(current + sep + plain + "\n")
+            if scroll_end:
+                self.move_cursor_to_end()
+
 
 class JobItem(ListItem):
     """List view item that stores a job identifier."""

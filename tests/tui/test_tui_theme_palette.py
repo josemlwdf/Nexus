@@ -6,13 +6,12 @@ import re
 from pathlib import Path
 from unittest.mock import Mock
 import pytest
-from rich.panel import Panel
 from textual.app import App, SystemCommand
 from textual.css.stylesheet import Stylesheet
 from textual.screen import Screen
-from textual.widgets import RichLog
 
 from nexus_tui.app.app import NexusTUI
+from nexus_tui.app.ui.widgets import ConversationLog
 from nexus_tui.app.config import TUISettings
 from nexus_tui.app.shared import STATUS_COLOR
 from nexus_tui.app.ui import NexusPresentation
@@ -100,9 +99,9 @@ def test_core_colors_match_documented_palette() -> None:
     assert palette["$palette-error"] == "#FF4F58"
     assert palette["$palette-status"] == "#7F64AF"
     assert palette["$palette-text-muted"] == "#5A6772"
-    assert palette["$palette-bg-message-user"] == "#181818"
-    assert palette["$palette-bg-message-system"] == "#202020"
-    assert palette["$palette-bg-card"] == "#303030"
+    assert palette["$palette-bg-message-user"] == "#292929"
+    assert palette["$palette-bg-message-system"] == "#000000"
+    assert palette["$palette-bg-card"] == "#000000"
 
 
 def test_brand_colors_use_violet_and_white_palette_tokens() -> None:
@@ -129,16 +128,16 @@ def test_python_rendering_resolves_colors_from_stylesheet() -> None:
         )
 
 
-def test_richlog_messages_use_palette_status_border() -> None:
-    """Every message panel in the RichLog should use the status palette color."""
-    log = Mock(spec=RichLog)
+def test_conversation_log_messages_write_plain_text() -> None:
+    """Every message written to ConversationLog should be plain text (no Padding wrapper)."""
+    log = Mock(spec=ConversationLog)
 
-    NexusPresentation()._write_log_message(log, "Test message")
+    NexusPresentation()._write_log_message(log, "Test message", style="on #292929")
 
-    panel = log.write.call_args.args[0]
-    assert isinstance(panel, Panel)
-    assert panel.border_style == STATUS_COLOR
-    assert panel.padding == (0, 1)
+    assert log.write.called
+    written = log.write.call_args.args[0]
+    assert isinstance(written, str)
+    assert "Test message" in written
 
 
 def test_textual_boost_does_not_override_prompt_with_default_blue() -> None:

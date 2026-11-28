@@ -5,8 +5,11 @@ import asyncio
 import json
 from pathlib import Path
 
+from rich.text import Text
+
 from nexus_tui.app.app import NexusTUI
 from nexus_tui.app.config import TUISettings
+from nexus_tui.app.shared import ERROR_COLOR, highlight
 
 
 def _app() -> NexusTUI:
@@ -88,11 +91,11 @@ def test_persisted_events_render_once_by_id_and_hide_raw_results(monkeypatch) ->
         {"role": "assistant", "content": "Done"},
     ]
     job = app._to_job_state({"id": "persisted", "status": "completed", "prompt": "Check this project", "history": history})
-    rendered: list[str] = []
+    rendered: list[Text | str] = []
     original = app._write_log_message
 
     def capture(log, message, **kwargs):
-        rendered.append(message.plain if hasattr(message, "plain") else str(message))
+        rendered.append(message)
         return original(log, message, **kwargs)
 
     monkeypatch.setattr(app, "_write_log_message", capture)
@@ -113,18 +116,31 @@ def test_persisted_events_render_once_by_id_and_hide_raw_results(monkeypatch) ->
 
     asyncio.run(render())
 
-    tool_panels = [body for body in rendered if "✓ SUCCESS" in body or "✗ ERROR" in body]
+    tool_panels = [
+        msg
+        for msg in rendered
+        if isinstance(msg, Text) and "● " in msg.plain and "get_capabilities" in msg.plain
+    ]
     assert len(tool_panels) == 1
-    body = tool_panels[0]
-    assert "SYSTEM" in body
+    panel = tool_panels[0]
+    body = panel.plain
+    assert "SYSTEM" not in body
+    assert "SUCCESS" not in body
+    assert "ERROR" not in body
     assert body.count("get_capabilities") == 1
     assert body.count("terminal_exec") == 2
-    assert body.count("✗ ERROR") == 1
-    assert body.count("✓ SUCCESS") == 3
+    assert body.count("● ") == 4
     assert body.count("python --version") == 2
     assert "native-tool / update_scratchpad: Decision: retain SQLite" in body
     assert "PRIVATE ERROR BODY" not in body
     assert "PRIVATE SUCCESS BODY" not in body
+
+    icon_styles = [
+        span.style
+        for span in panel.spans
+        if panel.plain[span.start:span.end] == "● "
+    ]
+    assert icon_styles == [highlight, ERROR_COLOR, highlight, highlight]
 
 
 def test_legacy_history_reconstructs_each_matched_outcome_once(monkeypatch) -> None:
@@ -156,11 +172,11 @@ def test_legacy_history_reconstructs_each_matched_outcome_once(monkeypatch) -> N
             ],
         }
     )
-    rendered: list[str] = []
+    rendered: list[Text | str] = []
     original = app._write_log_message
 
     def capture(log, message, **kwargs):
-        rendered.append(message.plain if hasattr(message, "plain") else str(message))
+        rendered.append(message)
         return original(log, message, **kwargs)
 
     monkeypatch.setattr(app, "_write_log_message", capture)
@@ -181,12 +197,26 @@ def test_legacy_history_reconstructs_each_matched_outcome_once(monkeypatch) -> N
 
     asyncio.run(render())
 
-    tool_panels = [body for body in rendered if "✓ SUCCESS" in body or "✗ ERROR" in body]
+    tool_panels = [
+        msg
+        for msg in rendered
+        if isinstance(msg, Text) and "● " in msg.plain and "read_files" in msg.plain
+    ]
     assert len(tool_panels) == 1
-    body = tool_panels[0]
+    panel = tool_panels[0]
+    body = panel.plain
+    assert "SUCCESS" not in body
+    assert "ERROR" not in body
     assert body.count("read_files") == 1
     assert body.count("terminal_exec") == 1
-    assert body.count("✓ SUCCESS") == 1
-    assert body.count("✗ ERROR") == 1
+    assert body.count("● ") == 2
     assert "PRIVATE" not in body
-    assert "Agent used terminal_exec" not in "\n".join(rendered)
+    all_plain = "\n".join(msg.plain if isinstance(msg, Text) else str(msg) for msg in rendered)
+    assert "Agent used terminal_exec" not in all_plain
+
+    icon_styles = [
+        span.style
+        for span in panel.spans
+        if panel.plain[span.start:span.end] == "● "
+    ]
+    assert icon_styles == [ERROR_COLOR, highlight]

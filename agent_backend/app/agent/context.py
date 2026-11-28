@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..llm import normalize_litellm_api_base
 from .loop import _resolve_litellm_model
 
-token_counter = None
+try:
+    from litellm import completion, token_counter
+except Exception:  # pragma: no cover
+    completion = None
+    token_counter = None
 
 FIELDS = (
     "goal",
@@ -485,8 +490,6 @@ def compact_if_needed(
         chunk_success: bool = False
         for entry in providers:
             try:
-                from litellm import completion
-
                 request_messages = (
                     [{"role": "system", "content": agent_prompt}]
                     if agent_prompt
@@ -511,7 +514,9 @@ def compact_if_needed(
                         entry["api_key_env"]
                     )
                 if entry.get("base_url"):
-                    kwargs["api_base"] = entry["base_url"]
+                    kwargs["api_base"] = normalize_litellm_api_base(
+                        provider=entry["provider"], base_url=entry["base_url"]
+                    )
                 if recorder:
                     recorder(
                         {

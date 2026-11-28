@@ -35,24 +35,6 @@ def _collect_py_files(root: Path) -> list[Path]:
             files.append(Path(dirpath) / name)
     return sorted(files)
 
-
-def _resolve_handy_root(handy_config: dict[str, Any]) -> tuple[Path | None, str | None]:
-    """Derive the handy-coder root directory directly from the MCP config entry."""
-    args = handy_config.get("args") or []
-    if not isinstance(args, list) or not args:
-        return None, "No args configured for handy-coder in config.json"
-
-    script_arg = next((str(a) for a in args if not str(a).startswith("-")), None)
-    if not script_arg:
-        return None, "Could not find handy-coder script path in config args"
-
-    root = Path(script_arg).expanduser().parent
-    if not root.is_dir():
-        return None, f"Configured handy-coder directory does not exist: {root}"
-
-    return root.resolve(), None
-
-
 def py_compile_check(
     nexus_root: str | None = None,
     handy_config: dict[str, Any] | None = None,
@@ -63,8 +45,6 @@ def py_compile_check(
     Parameters
     ----------
     nexus_root:   Path to the Nexus project root (defaults to doctor's grandparent).
-    handy_config: The MCP handy-coder config dict (``{"command": ..., "args": [...]}``
-                  as returned by ``load_doctor_config``).
 
     Returns
     -------
@@ -81,7 +61,6 @@ def py_compile_check(
     """
     # --- Resolve roots ---
     nexus_path = Path(nexus_root).resolve() if nexus_root else Path(__file__).resolve().parents[2]
-    handy_path, handy_reason = _resolve_handy_root(handy_config or {})
 
     results: dict[str, Any] = {
         "python": sys.executable,
@@ -92,7 +71,6 @@ def py_compile_check(
 
     for label, root, reason in [
         ("nexus",       nexus_path, None if nexus_path.is_dir() else f"Nexus root does not exist: {nexus_path}"),
-        ("handy_coder", handy_path, handy_reason),
     ]:
         if root is None or reason is not None:
             results["projects"][label] = {

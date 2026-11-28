@@ -35,6 +35,18 @@ def test_mode_change_instruction_is_plan_only():
     assert "change_mode" in prompts["plan"]
 
 
+def test_git_and_terminal_context_contract_is_explicit():
+    prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
+    for role in ("agent", "multiagent"):
+        prompt = prompts[role]
+        assert "only `git_management`" in prompt or "Git work, discover only" in prompt
+        assert "staged diff" in prompt
+        assert "safety-flagged" in prompt
+        assert "context-only" in prompt
+    assert "replace shell-based Git steps" not in prompts["agent"]
+    assert "MANDATORY: Update `files_changed`" not in prompts["agent"]
+
+
 @pytest.mark.parametrize("role,prompt_text", [("agent", "Agent identity."), ("multiagent", "Multiagent identity."), ("plan", "Plan identity."), ("subagent", "Child identity.")])
 def test_identity_prompt_is_sent_but_not_persisted(monkeypatch, role, prompt_text):
     requests = []
@@ -78,8 +90,8 @@ def test_plan_mode_exposes_plan_writer_without_handy_or_subagent(monkeypatch):
         plan_path="/tmp/plan.md",
         is_parent_agent=True,
         mcp_tool_schemas=[
-            {"server": "handy-coder", "name": name, "inputSchema": {"type": "object"}}
-            for name in ("get_capabilities", "get_tool_details", "invoke_tool")
+            {"server": "nexus-native", "name": name, "inputSchema": {"type": "object"}}
+            for name in ("get_capabilities", "get_tool_details")
         ] + [
             {"server": "other", "name": "run_shell", "inputSchema": {"type": "object"}},
         ],
@@ -87,7 +99,8 @@ def test_plan_mode_exposes_plan_writer_without_handy_or_subagent(monkeypatch):
     names = [item["function"]["name"] for item in requests[0]["tools"]]
     assert "generate_plan" in names
     assert "search_repository" in names
-    assert "mcp_handy_coder_invoke_tool" in names
+    assert "mcp_nexus_native_get_capabilities" in names
+    assert "mcp_nexus_native_get_tool_details" in names
     assert "mcp_other_run_shell" not in names
     assert "spawn_subagent" not in names
 
@@ -262,7 +275,7 @@ def test_plan_mode_fails_closed_on_handy_operations(monkeypatch, operation, argu
     assert client.calls == []
 
 
-def test_plan_mode_allows_verified_read_only_handy_operation():
+def test_plan_mode_allows_verified_read_only_native_operation():
     from agent_backend.app.worker import _plan_mode_tool_executor
     class Client:
         calls = []
@@ -271,8 +284,8 @@ def test_plan_mode_allows_verified_read_only_handy_operation():
             return {"files": ["README.md"]}
     client = Client()
     result = _plan_mode_tool_executor(
-        client, '["handy-coder","invoke_tool"]',
-        {"tool_name": "read_files", "arguments": {"paths": ["README.md"]}},
+        client, "read_files",
+        {"paths": ["README.md"]},
     )
     assert result == {"files": ["README.md"]}
     assert len(client.calls) == 1

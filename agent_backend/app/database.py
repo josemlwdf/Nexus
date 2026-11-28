@@ -1038,8 +1038,15 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
     """Get job function."""
     from .database_queue import PRIORITY_CRITICAL
     
-    # Use queue if available, otherwise fall back to direct access
-    if _db_queue_worker is not None and USE_DATABASE_QUEUE:
+    # Use queue if available and it manages the same database, otherwise fall
+    # back to direct access.  When tests create jobs in a tmp_path database the
+    # queue may be pointing at a different file; using it would look up the job
+    # in the wrong database and return None.
+    if (
+        _db_queue_worker is not None
+        and USE_DATABASE_QUEUE
+        and str(getattr(_db_queue_worker, "db_path", None)) == str(db_path)
+    ):
         def _get_job_operation(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
@@ -2376,8 +2383,12 @@ def update_job(
     # Use highest priority for cancel/stop operations to ensure immediate response
     priority = PRIORITY_STOP if status == "cancelled" else PRIORITY_STANDARD
 
-    # Use queue if available
-    if _db_queue_worker is not None and USE_DATABASE_QUEUE:
+    # Use queue if available and it manages the same database.
+    if (
+        _db_queue_worker is not None
+        and USE_DATABASE_QUEUE
+        and str(getattr(_db_queue_worker, "db_path", None)) == str(db_path)
+    ):
         def _update_job_operation(conn: sqlite3.Connection) -> None:
             current_row = conn.execute(
                 "SELECT status FROM jobs WHERE id=?", (job_id,)

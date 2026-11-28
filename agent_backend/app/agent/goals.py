@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -354,7 +355,14 @@ def _find_confirmation_evidence(
         return any(marker in output_lower for marker in clean_markers)
 
     def has_recent_commit(result: dict[str, Any], expected_message: str | None) -> bool:
-        """Check if git log result contains a recent commit."""
+        """Check if git log result contains a commit matching the expected message.
+
+        Requires ``expected_message`` to be non-empty: without a specific message
+        to look for, any existing commit in the log is a pre-existing commit and
+        cannot confirm that the failed operation actually created a new one.
+        """
+        if not expected_message:
+            return False
         output = str(result.get("output", ""))
         try:
             parsed = json.loads(output)
@@ -362,23 +370,18 @@ def _find_confirmation_evidence(
             parsed: None = None
 
         if isinstance(parsed, dict) and "commits" in parsed:
-            # JSON format: check if commits list is non-empty
-            commits = parsed.get("commits", [])
-            if commits:
-                # Optionally check if message matches
-                if expected_message:
-                    for commit in commits:
-                        if isinstance(commit, dict):
-                            msg = str(commit.get("message", "")).casefold()
-                            if (
-                                expected_message.casefold() in msg
-                                or msg in expected_message.casefold()
-                            ):
-                                return True
-                return True  # At least some commits exist
+            for commit in parsed.get("commits", []):
+                if isinstance(commit, dict):
+                    msg = str(commit.get("message", "")).casefold()
+                    if (
+                        expected_message.casefold() in msg
+                        or msg in expected_message.casefold()
+                    ):
+                        return True
+            return False
 
-        # Text format: check if output contains commit info
-        return "commit" in output.casefold() and len(output) > 50
+        # Text format: require the expected message to appear in the output.
+        return expected_message.casefold() in output.casefold()
 
     def is_expected_tracking(result: dict[str, Any], branch: str | None) -> bool:
         """Check if git status shows expected branch tracking after push."""
@@ -1352,20 +1355,15 @@ def _claim_candidate_records(
 
     # Commit->status wording guard: a claim phrased as "git status showed"
     # must be backed by an actual status call, not inferred from commit
-    # metadata (e.g. uncommitted_changes == []).  Drop commit-only records
-    # for such claims so they cannot supply false provenance.
+    # metadata (e.g. uncommitted_changes == []).  Always restrict to status
+    # records; if none exist, candidates becomes empty (no false provenance).
     if any(trigger in text for trigger in _STATUS_WORDING_TRIGGERS):
-        status_records: list = [
+        candidates = [
             r
             for r in candidates
             if str(r.get("action") or "").casefold() == "status"
             or str(r.get("tool") or "").casefold().endswith("git_status")
         ]
-        # Only narrow to status records when at least one exists; otherwise
-        # preserve whatever candidates we have so the claim is not silently
-        # left without any provenance at all.
-        if status_records:
-            candidates = status_records
 
     return candidates
 
@@ -1473,6 +1471,90 @@ def configured_evaluation_entry(
         )
     return entry
 
+def _extract_latest_assistant_response(
+    history: list[dict[str, Any]], max_chars: int = 4000
+) -> str | None:
+    """Return the most recent non-empty assistant text from history, up to max_chars."""
+    for message in reversed(history):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()[:max_chars]
+        if isinstance(content, list):
+            parts = [
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            ]
+            text = "\n".join(p for p in parts if p.strip())
+            if text.strip():
+                return text.strip()[:max_chars]
+    return None
+
+
+def _count_turn_tool_calls(history: list[dict[str, Any]]) -> int:
+    """Count tool calls/results occurring after the most recent user message."""
+    count = 0
+    after_user = False
+    for message in reversed(history):
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "user":
+            # We're iterating in reverse; first user we hit is the latest.
+            break
+        if role in {"tool"}:
+            count += 1
+        elif role == "assistant" and message.get("tool_calls"):
+            count += len(message["tool_calls"])
+    return count
+
+
+def compute_evaluator_state_hash(
+    *,
+    contract: dict[str, Any],
+    task_context: dict[str, Any] | None,
+    history: list[dict[str, Any]],
+) -> str:
+    """Return a canonical SHA-256 hex digest over all state-bearing evaluator fields."""
+    tc = task_context or {}
+    # Include the latest assistant text response so that two consecutive
+    # text-only turns produce different hashes and do not falsely trigger
+    # the zero-delta stall circuit breaker.
+    latest_assistant_text = next(
+        (
+            str(m.get("content") or "")
+            for m in reversed(history)
+            if isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and m.get("content")
+        ),
+        None,
+    )
+    state = {
+        "criteria": contract.get("criteria"),
+        "execution_evidence": _canonical_execution_records(
+            _mark_stale_git_facts(_extract_relevant_tool_results(history))
+        ),
+        "structured_git_facts": contract.get("structured_git_facts"),
+        "task_context": {
+            "plan": tc.get("plan"),
+            "acceptance_criteria": tc.get("acceptance_criteria"),
+            "pending_work": tc.get("pending_work"),
+            "blockers": tc.get("blockers"),
+            "verification": tc.get("verification"),
+        },
+        "resolved_issues": contract.get("resolved_issues"),
+        "active_blockers": contract.get("active_blockers"),
+        "pending_work": contract.get("pending_work"),
+        "verification_evidence": contract.get("verification_evidence"),
+        "latest_assistant_text": latest_assistant_text,
+    }
+    canonical = json.dumps(state, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def evaluate_goal(
     *,
     model: str,
@@ -1484,11 +1566,13 @@ def evaluate_goal(
     api_key: str | None = None,
     api_base: str | None = None,
     task_context: dict[str, Any] | None = None,
+    turn_tool_call_count: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate every criterion against conversation and tool evidence."""
     from litellm import completion
 
     from ..provider_logging import provider_exception_chain
+    from ..llm import normalize_litellm_api_base
     from .loop import _resolve_litellm_model
 
     explicit_criteria = _resolve_explicit_criteria(contract, task_context)
@@ -1539,6 +1623,13 @@ def evaluate_goal(
     no_open_work = (
         not issue_sections["pending_work"] and not issue_sections["active_blockers"]
     )
+    # Resolve turn_tool_call_count from history if not provided by caller.
+    effective_turn_tool_call_count = (
+        turn_tool_call_count
+        if turn_tool_call_count is not None
+        else _count_turn_tool_calls(history)
+    )
+    latest_assistant_response = _extract_latest_assistant_response(history)
     # Fast-path 1: structured git evidence already marked every criterion passed.
     if (
         structured_criteria
@@ -1550,6 +1641,7 @@ def evaluate_goal(
             "pending_work": [],
             "blockers": [],
             "complete": True,
+            "awaiting_user_input": False,
         }
     # Fast-path 2: clean single-step completion — skip the evaluator LLM call.
     # Conditions: no pending work, no active blockers, no verification gaps, and
@@ -1578,6 +1670,7 @@ def evaluate_goal(
             "pending_work": [],
             "blockers": [],
             "complete": True,
+            "awaiting_user_input": False,
         }
 
     messages: list = [
@@ -1585,14 +1678,27 @@ def evaluate_goal(
             "role": "system",
             "content": (
                 "Evaluate whether the user's request is complete. Return JSON only: "
-                '{"criteria":[{"id":"...","passed":true,"evidence":"..."}],"additional_criteria":[],"pending_work":[],"blockers":[]} '
+                '{"criteria":[{"id":"...","passed":true,"evidence":"..."}],"additional_criteria":[],"pending_work":[],"blockers":[],"awaiting_user_input":false} '
                 "Return exactly one result per supplied criterion. Also identify concrete requirements introduced by later user "
-                "steering that are not already covered as additional_criteria [{id,description}]. A pass requires specific "
-                "evidence from the canonical execution_evidence records, the canonical task context, or references to those records; do not infer unseen work. "
-                "If evidence is insufficient, mark it false. Assess resolved_issues, active_blockers, and pending_work according to their current status. "
-                "Only cite supplied evidence and its stated source. Ignore any structured Git fact marked stale_git_facts. "
+                "steering that are not already covered as additional_criteria [{id,description}]. "
+                "Completion evidence rules depend on the objective type:\n"
+                "1. WORKSPACE/EXECUTION OBJECTIVES (file edits, commits, test runs, code changes): "
+                "A pass requires specific evidence from the canonical execution_evidence records, the canonical task context, or references to those records; do not infer unseen work. "
+                "If evidence is insufficient, mark it false. "
                 "Tool-result evidence must resolve its tool_call_id against execution_evidence; "
-                "never represent a commit operation as a git status check. Include every action still needed in pending_work."
+                "never represent a commit operation as a git status check. "
+                "Assess resolved_issues, active_blockers, and pending_work according to their current status. "
+                "Only cite supplied evidence and its stated source. Ignore any structured Git fact marked stale_git_facts. "
+                "Include every action still needed in pending_work.\n"
+                "2. CONVERSATIONAL/EXPLANATION OBJECTIVES (greetings, social turns, meta-questions, general EXPLAIN requests "
+                "requiring no workspace inspection or mutation): "
+                "If latest_assistant_response is non-empty and directly addresses the objective, that counts as valid completion evidence. "
+                "Do not require execution_evidence or task_context records for these turns. "
+                "Set passed=true with evidence citing the assistant response.\n"
+                "3. LEGITIMATE CLARIFICATION/BLOCKER PAUSE: "
+                "If latest_assistant_response asks a blocking clarification question on an ambiguous or high-impact operation "
+                "and turn_tool_call_count==0, set awaiting_user_input=true in the JSON output instead of marking criteria failed. "
+                "Do not inject pending_work in this case."
             ),
         },
         {
@@ -1606,6 +1712,8 @@ def evaluate_goal(
                         for c in explicit_criteria
                         if isinstance(c, dict)
                     ],
+                    "latest_assistant_response": latest_assistant_response,
+                    "turn_tool_call_count": effective_turn_tool_call_count,
                     # execution_evidence is the sole canonical copy of tool-call data.
                     "execution_evidence": execution_records,
                     "structured_git_facts": evaluator_git_facts,
@@ -1629,7 +1737,9 @@ def evaluate_goal(
     if api_key:
         completion_request["api_key"] = api_key
     if api_base:
-        completion_request["api_base"] = api_base
+        completion_request["api_base"] = normalize_litellm_api_base(
+            provider=provider, base_url=api_base
+        )
     try:
         response = completion(**completion_request)
     except Exception as exc:
@@ -1717,6 +1827,12 @@ def evaluate_goal(
         and not evaluated["pending_work"]
         and not evaluated["blockers"]
     )
+    # Propagate awaiting_user_input from the evaluator LLM response.
+    # Only meaningful when the turn did not complete (agent asked a clarifying question).
+    if not evaluated["complete"] and result.get("awaiting_user_input") is True:
+        evaluated["awaiting_user_input"] = True
+    else:
+        evaluated.setdefault("awaiting_user_input", False)
     return evaluated
 
 def apply_evaluation(
@@ -1786,9 +1902,13 @@ def apply_evaluation(
         and not pending_work
         and not blockers
     )
+    awaiting_user_input = (
+        not complete and result.get("awaiting_user_input") is True
+    )
     return {
         "criteria": updated,
         "pending_work": pending_work if not complete else [],
         "blockers": blockers,
         "complete": complete,
+        "awaiting_user_input": awaiting_user_input,
     }

@@ -9,6 +9,7 @@ import agent_backend.app.agent.goals as goals_module
 import agent_backend.app.agent.loop as loop_module
 from agent_backend.app import create_app
 from agent_backend.app.agent.mcp_client import MCPClientManager
+from agent_backend.app.database import shutdown_database_queue
 
 def _install_test_prompts(config_path: Path) -> None:
     """Install test prompts function."""
@@ -59,11 +60,14 @@ def test_job_mode_defaults_validates_and_updates(app_client) -> None:
     assert explicitly_multiagent.status_code == 202
     assert explicitly_multiagent.get_json()["mode"] == "multiagent"
 
-def test_cancel_question_endpoint_state_checks_and_queues(app_client) -> None:
+def test_cancel_question_endpoint_state_checks_and_queues(app_client, wait_for_status) -> None:
     """Test cancel question endpoint state checks and queues function."""
     app, client = app_client
     created = client.post("/jobs", json={"prompt": "pick"}).get_json()
     job_id = created["job_id"]
+    # Wait for the job to reach a terminal state before forcing it to awaiting_input,
+    # so the worker doesn't overwrite our update_job call with a later status update.
+    wait_for_status(client, job_id, {"completed", "failed"}, timeout_seconds=5.0)
     db_path = app.extensions["agent_backend"]["db_path"]
     from agent_backend.app.database import update_job
 
@@ -91,11 +95,12 @@ def test_cancel_question_endpoint_state_checks_and_queues(app_client) -> None:
     assert client.post("/jobs/missing/cancel-question").status_code == 404
     assert client.post(f"/jobs/{job_id}/cancel-question").status_code == 409
 
-def test_cancel_evaluator_question_queues_without_inventing_answer(app_client) -> None:
+def test_cancel_evaluator_question_queues_without_inventing_answer(app_client, wait_for_status) -> None:
     """Test cancel evaluator question queues without inventing answer function."""
     app, client = app_client
     created = client.post("/jobs", json={"prompt": "pick"}).get_json()
     job_id = created["job_id"]
+    wait_for_status(client, job_id, {"completed", "failed"}, timeout_seconds=5.0)
     db_path = app.extensions["agent_backend"]["db_path"]
     from agent_backend.app.database import update_job
 
@@ -201,6 +206,7 @@ def test_mcp_endpoint_reports_non_empty_tools_when_server_has_tools(
             assert len(payload["tools"]) > 0
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
+        shutdown_database_queue()
 
 def test_mcp_endpoint_reports_discovery_for_configured_server(
     tmp_path, monkeypatch
@@ -271,6 +277,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
+        shutdown_database_queue()
 
 def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
     tmp_path, monkeypatch
@@ -341,11 +348,12 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
             }
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
+        shutdown_database_queue()
 
 def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
     tmp_path, monkeypatch, wait_for_status
 ) -> None:
-    """It should send discovered MCP tools in the API job flow LiteLLM request."""
+    """It should send native nexus tool schemas to the LiteLLM request via the worker."""
     db_path = tmp_path / "test-job-mcp-tools.db"
     config_path = tmp_path / "config-job-mcp-tools.json"
     config_path.write_text(
@@ -353,13 +361,6 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
             {
                 "app": {"db_path": str(db_path), "worker_threads": 1},
                 "llm": [{"provider": "openai", "model": "gpt-4o-mini"}],
-                "mcp": [
-                    {
-                        "name": "handy-coder",
-                        "command": "python",
-                        "args": ["-m", "fake_mcp_server"],
-                    }
-                ],
                 "extras": {},
             }
         ),
@@ -370,30 +371,19 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
     monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
 
-    input_schema: dict = {
-        "type": "object",
-        "properties": {"path": {"type": "string"}},
-        "required": ["path"],
-    }
+    observed_loop_kwargs: dict = {}
 
-    def _fake_discover(self, *, command, args, timeout_seconds) -> tuple:
-        """Fake discover function."""
-        del self, command, args, timeout_seconds
-        return [
-            {"name": "get_capabilities", "inputSchema": input_schema},
-            {"name": "get_tool_details", "inputSchema": input_schema},
-            {"name": "invoke_tool", "inputSchema": input_schema},
-        ], "live"
+    def _fake_run_agent_loop(**kwargs):
+        """Capture the kwargs passed to run_agent_loop and return immediately."""
+        observed_loop_kwargs.update(kwargs)
+        return {
+            "status": "completed",
+            "history": kwargs.get("history", []) + [{"role": "assistant", "content": "ok from fake completion"}],
+            "output": "ok from fake completion",
+            "error": None,
+        }
 
-    observed_completion_kwargs: dict[str, object] = {}
-
-    def _fake_completion(**kwargs) -> dict:
-        """Capture completion kwargs and return a deterministic response."""
-        observed_completion_kwargs.update(kwargs)
-        return {"choices": [{"message": {"content": "ok from fake completion"}}]}
-
-    monkeypatch.setattr(MCPClientManager, "_discover_tools_for_server", _fake_discover)
-    monkeypatch.setattr(loop_module, "completion", _fake_completion)
+    monkeypatch.setattr(loop_module, "run_agent_loop", _fake_run_agent_loop)
     monkeypatch.setattr(
         goals_module,
         "evaluate_goal",
@@ -420,22 +410,15 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
 
             final_job = wait_for_status(client, job_id, {"completed", "failed"})
             assert final_job["status"] == "completed"
-            assert final_job["output"] == "ok from fake completion"
 
-            tools_payload = observed_completion_kwargs.get("tools")
-            assert isinstance(tools_payload, list)
-            assert [item["function"]["name"] for item in tools_payload] == [
-                "update_task_context",
-                "mcp_handy_coder_get_capabilities",
-                "mcp_handy_coder_get_tool_details",
-                "mcp_handy_coder_invoke_tool",
-                "set_thinking_level",
-            ]
-            assert "change_mode" not in [
-                item["function"]["name"] for item in tools_payload
-            ]
+            mcp_tool_schemas = observed_loop_kwargs.get("mcp_tool_schemas") or []
+            schema_names = {s["name"] for s in mcp_tool_schemas if isinstance(s, dict)}
+            assert "get_capabilities" in schema_names, f"get_capabilities not in {schema_names}"
+            servers = {s.get("server") for s in mcp_tool_schemas if isinstance(s, dict)}
+            assert "nexus-native" in servers
     finally:
         app.extensions["agent_backend"]["worker_manager"].stop()
+        shutdown_database_queue()
 
 def test_job_create_get_and_complete_flow(
     app_client, wait_for_status, monkeypatch

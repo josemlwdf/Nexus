@@ -17,6 +17,7 @@ from .provider_logging import (
     sanitize_provider_error,
     suppress_provider_output,
 )
+from .llm import normalize_litellm_api_base
 
 MODEL_LOG = logging.getLogger("nexus.models")
 
@@ -112,11 +113,11 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
     extras = config.get("extras", {})
 
     if not isinstance(app_cfg, dict):
-        raise TypeError("config.app must be an object")
+        raise ValueError("config.app must be an object")
     if not isinstance(llm_cfg, list) or not llm_cfg:
-        raise TypeError("config.llm must be a non-empty array of provider entries")
+        raise ValueError("config.llm must be a non-empty array of provider entries")
     if not isinstance(extras, dict):
-        raise TypeError("config.extras must be an object")
+        raise ValueError("config.extras must be an object")
 
     base_dir = config_file.parent if config_file.parent != Path("") else Path.cwd()
 
@@ -277,7 +278,9 @@ def _probe_provider_ids(providers: list[dict[str, Any]]) -> str | None:
         if entry.get("api_key") or entry.get("api_key_env"):
             kwargs["api_key"] = entry.get("api_key") or os.getenv(entry["api_key_env"])
         if entry.get("base_url"):
-            kwargs["api_base"] = entry["base_url"]
+            kwargs["api_base"] = normalize_litellm_api_base(
+                provider=entry["provider"], base_url=entry["base_url"]
+            )
         try:
             with suppress_provider_output():
                 completion(**kwargs)

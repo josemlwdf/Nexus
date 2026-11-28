@@ -688,11 +688,11 @@ def test_run_job_passes_configured_provider_to_agent_loop(
 
     manager._run_job(job["id"])
 
-    assert observed == {
-        "model": "gateway-model",
-        "provider": "openai",
-        "mcp_tools": [],
-    }
+    assert observed["model"] == "gateway-model"
+    assert observed["provider"] == "openai"
+    # NativeToolClient always provides native tools; at minimum get_capabilities
+    assert isinstance(observed["mcp_tools"], list)
+    assert "get_capabilities" in observed["mcp_tools"]
 
 
 def test_run_job_for_resumed_conversation_sends_full_history_to_agent_loop(
@@ -1069,8 +1069,7 @@ def test_subagent_mcp_rpc_uses_parent_conversation_client() -> None:
     assert conversation.calls == [(tool_id, {"operation": "read"})]
 
 
-def test_subagent_rpc_unwraps_invoke_tool_for_manage_execution_registry(tmp_path) -> None:
-    import json
+def test_subagent_rpc_dispatches_manage_execution_registry_directly(tmp_path) -> None:
     import multiprocessing
     import threading
     path = str(tmp_path / "nexus.db")
@@ -1085,12 +1084,9 @@ def test_subagent_rpc_unwraps_invoke_tool_for_manage_execution_registry(tmp_path
     child.send({
         "type": "tool_call",
         "id": "call-reg",
-        "name": "invoke_tool",
+        "name": "manage_execution_registry",
         "agent_id": "child-1",
-        "arguments": {
-            "tool_name": "manage_execution_registry",
-            "arguments": {"action": "create", "objective": "test task"},
-        },
+        "arguments": {"action": "create", "objective": "test task"},
     })
     response = child.recv()
     child.send({"type": "result"})

@@ -15,6 +15,26 @@ logger = logging.getLogger(__name__)
 
 _CONFIG_LOCK = threading.Lock()
 
+
+def normalize_litellm_api_base(*, provider: str, base_url: str | None) -> str | None:
+    """Return the endpoint shape expected by LiteLLM for a provider.
+
+    Cohere's v2 LiteLLM adapter treats ``api_base`` as the complete chat
+    endpoint, whereas a Cohere configuration conventionally stores the API
+    root (``https://api.cohere.com/v2``).  Preserve explicit ``/chat`` URLs
+    and normalize only Cohere v2 roots.
+    """
+    if not base_url:
+        return base_url
+
+    normalized = base_url.rstrip("/")
+    if (
+        provider.strip().casefold() == "cohere"
+        and normalized.casefold().endswith("/v2")
+    ):
+        return f"{normalized}/chat"
+    return normalized
+
 # Lookup table for common models and their actual maximum context window capacities (in tokens)
 MODEL_MAX_CONTEXT_MAP: dict[str, int] = {
     # OpenAI GPT-4o variants

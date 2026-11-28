@@ -235,3 +235,51 @@ def test_clear_workspace_hides_context_indicator(monkeypatch) -> None:
             assert indicator.styles.display == "none"
 
     asyncio.run(run_test())
+
+
+def test_session_indicators_are_mounted_in_topbar_and_connection_status_is_minimal(
+    monkeypatch,
+) -> None:
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+
+        class Response:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"workers": 2, "mcp_tools": ["tool_a"]}
+
+        async def request_with_backoff(*_args, **_kwargs) -> Response:
+            return Response()
+
+        async def fetch_available_models() -> dict:
+            return {"selected_model": None, "models": []}
+
+        async def load_persisted_jobs() -> None:
+            return None
+
+        monkeypatch.setattr(app, "_request_with_backoff", request_with_backoff)
+        monkeypatch.setattr(app, "_fetch_available_models", fetch_available_models)
+        monkeypatch.setattr(app, "_load_persisted_jobs", load_persisted_jobs)
+
+        async with app.run_test() as pilot:
+            await pilot.pause(0.05)
+            topbar = app.query_one("#topbar")
+            prompt_box = app.query_one("#prompt-box")
+
+            for widget_id in (
+                "#answer-model",
+                "#context-indicator",
+                "#session-token-indicator",
+                "#working-dir",
+            ):
+                assert topbar.query_one(widget_id) is not None
+                assert not prompt_box.query(widget_id)
+
+            status_text = str(app.query_one("#connection-status", Label).render())
+            assert "Connected" in status_text
+            assert "Workers:" not in status_text
+            assert "MCP tools:" not in status_text
+
+    asyncio.run(run_test())

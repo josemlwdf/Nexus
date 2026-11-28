@@ -210,7 +210,7 @@ def test_display_role_maps_user_and_assistant() -> None:
     assert app._display_role("tool") == "tool"
 
 
-def test_tui_marks_running_parent_waiting_for_children(monkeypatch) -> None:
+def test_tui_cli_header_renders_only_goal_and_criteria(monkeypatch) -> None:
     async def run_test() -> None:
         app = NexusTUI(_settings())
 
@@ -233,35 +233,33 @@ def test_tui_marks_running_parent_waiting_for_children(monkeypatch) -> None:
             created_at=None,
             updated_at=None,
             parent_status="waiting_for_children",
-            outstanding_jobs=[
-                {
-                    "job_id": "child-1",
-                    "objective": "Build",
-                    "status": "running",
-                    "required_before_completion": True,
-                }
-            ],
+            goal={
+                "objective": "Ship the layout update",
+                "criteria": [{"status": "passed", "description": "Header updated"}],
+                "pending_work": ["Should not appear"],
+                "stop_reason": "decision_required",
+            },
         )
         async with app.run_test():
             title = app.query_one("#cli-header", Label)
-            for status, expected in (
-                ("queued", "QUEUED"),
-                ("running", "RUNNING"),
-                ("awaiting_input", "AWAITING INPUT"),
-                ("completed", "COMPLETED"),
-                ("failed", "FAILED"),
-                ("cancelled", "CANCELLED"),
-            ):
-                job.status = status
-                job.parent_status = "waiting_for_children" if status == "running" else "active"
-                app._render_job(job)
-                rendered_title = str(title.render())
-                assert expected in rendered_title
-                if status == "running":
-                    assert "WAITING FOR CHILDREN" in rendered_title
-                else:
-                    assert "WAITING FOR CHILDREN" not in rendered_title
-                assert job.status == status
+            assert title.styles.display == "none"
+
+            app._render_job(job)
+            rendered_title = str(title.render())
+            assert title.styles.display == "block"
+            assert "GOAL Ship the layout update" in rendered_title
+            assert "CRITERIA 1/1 passed" in rendered_title
+            assert "PASSED Header updated" in rendered_title
+            assert "parent-1" not in rendered_title
+            assert "RUNNING" not in rendered_title
+            assert "WAITING FOR CHILDREN" not in rendered_title
+            assert "NEXT " not in rendered_title
+            assert "STOP " not in rendered_title
+
+            job.goal = {}
+            app._render_job(job)
+            assert title.styles.display == "none"
+            assert str(title.render()) == ""
 
     asyncio.run(run_test())
 

@@ -45,6 +45,7 @@ class ConversationIntegrityError(ValueError):
 
 MODEL_LOG = logging.getLogger("nexus.models")
 from ..provider_logging import sanitize_provider_error, suppress_provider_output
+from ..llm import normalize_litellm_api_base
 from .execution_context import select_instruction_modules, select_task_tools
 from .native_tool_registry import (
     CHANGE_MODE_TOOL_NAME,
@@ -335,7 +336,7 @@ def _to_litellm_tools(mcp_tools: list[str]) -> list[dict[str, Any]]:
             continue
 
         normalized = re.sub(
-            r"[^a-zA-Z0-9_-]", "_", f"mcp_handy_coder_{cleaned_raw_name}"
+            r"[^a-zA-Z0-9_-]", "_", f"mcp_nexus_native_{cleaned_raw_name}"
         )
         normalized = re.sub(r"_+", "_", normalized).strip("_")
 
@@ -417,7 +418,7 @@ def _to_litellm_tool_schemas(
     for item in sorted(
         tool_schemas,
         key=lambda tool: (
-            0 if tool.get("server") == "handy-coder" else 1,
+            0 if tool.get("server") == "nexus-native" else 1,
             str(tool.get("server", "")).casefold(),
             str(tool.get("name", "")).casefold(),
             str(tool.get("tool_id", "")),
@@ -1820,9 +1821,33 @@ def _is_tool_result_failure(message: dict[str, Any]) -> bool:
         if isinstance(mcp_content, list):
             for block in mcp_content:
                 if isinstance(block, dict) and block.get("type") == "text":
-                    text = str(block.get("text", "")).strip().lower()
-                    if text.startswith(("error:", "failed:", "traceback")):
+                    text = str(block.get("text", "")).strip()
+                    text_lower = text.lower()
+                    if text_lower.startswith(("error:", "failed:", "traceback")):
                         return True
+                    # Deep-parse JSON text blocks for structured failure signals.
+                    # MCP servers like git_manage wrap their error responses in an
+                    # envelope with isError=false while the actual exit_code/status
+                    # lives in the inner JSON.
+                    try:
+                        parsed_block = json.loads(text)
+                        if isinstance(parsed_block, dict):
+                            if (
+                                parsed_block.get("isError") is True
+                                or parsed_block.get("is_error") is True
+                                or bool(parsed_block.get("error"))
+                                or bool(parsed_block.get("error_code"))
+                                or str(parsed_block.get("status", "")).lower()
+                                in {"error", "failed", "timeout", "timed_out", "blocked"}
+                                or (
+                                    isinstance(parsed_block.get("exit_code"), int)
+                                    and parsed_block["exit_code"] != 0
+                                )
+                                or parsed_block.get("success") is False
+                            ):
+                                return True
+                    except (TypeError, ValueError):
+                        pass
 
     return False
 
@@ -1933,13 +1958,18 @@ def _is_target_validation_error(result: Any) -> bool:
 def _prune_superseded_tool_attempts(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Drop older failures for a tool when a newer attempt succeeds."""
+    """Drop a failed attempt only when its exact operation later succeeds.
+
+    A tool name alone is not enough to identify a retry.  In particular,
+    ``git_manage(add)`` and ``git_manage(commit)`` are separate safety-relevant
+    operations, so a successful commit must not erase an earlier staging error.
+    """
     result_by_id: dict[str, dict[str, Any]] = {}
     for message in messages:
         if message.get("role") == "tool" and message.get("tool_call_id"):
             result_by_id[str(message["tool_call_id"])] = message
 
-    attempts: list[tuple[str, str, str | None, bool, int]] = []
+    attempts: list[tuple[str, tuple[str, str], bool, int]] = []
     for batch_index, message in enumerate(messages):
         if message.get("role") != "assistant":
             continue
@@ -1950,28 +1980,28 @@ def _prune_superseded_tool_attempts(
             result = result_by_id.get(call_id)
             if result is None:
                 continue
-            tool_name, _args, proxy_name = _extract_tool_call_info(call)
+            tool_name, args, _proxy_name = _extract_tool_call_info(call)
             if not tool_name:
                 continue
             failed = _is_tool_result_failure(result)
-            attempts.append((call_id, tool_name, proxy_name, failed, batch_index))
+            attempts.append(
+                (call_id, (tool_name, _canonical_arguments(args)), failed, batch_index)
+            )
 
     remove_ids: set[str] = set()
     for index, older in enumerate(attempts):
-        older_id, older_name, _older_proxy, older_failed, older_batch = older
+        older_id, older_key, older_failed, older_batch = older
         if not older_failed:
             continue
         for newer in attempts[index + 1 :]:
-            _newer_id, newer_name, newer_proxy, newer_failed, newer_batch = newer
-            if newer_batch != older_batch and not newer_failed:
-                if newer_name == older_name:
-                    remove_ids.add(older_id)
-                    break
-                if older_name == "invoke_tool" and (
-                    newer_name == "invoke_tool" or newer_proxy == "invoke_tool"
-                ):
-                    remove_ids.add(older_id)
-                    break
+            _newer_id, newer_key, newer_failed, newer_batch = newer
+            if (
+                newer_batch != older_batch
+                and not newer_failed
+                and newer_key == older_key
+            ):
+                remove_ids.add(older_id)
+                break
 
     if not remove_ids:
         return messages
@@ -2204,6 +2234,16 @@ def _maybe_auto_record_context(
     _args = tool_arguments or {}
     _action = str(_args.get("action") or _args.get("operation") or "").casefold()
     _is_git = tool_name.casefold() == "git_manage"
+    git_snapshot = validate_git_state(result.get("git_state")) if _is_git else None
+    if _is_git:
+        # A Git response can include an authoritative snapshot even when the
+        # requested operation failed a safety check.  Prefer that fresh state
+        # over making a prior snapshot stale.
+        if git_snapshot is not None:
+            git_snapshot.pop("stale", None)
+            patch["git_state"] = git_snapshot
+        elif active_context.get("git_state") is not None:
+            patch["git_state"] = stale_git_state(active_context["git_state"])
     if failed:
         if isinstance(result, dict) and (
             result.get("error_code") == "capability_category_not_a_tool"
@@ -2213,20 +2253,13 @@ def _maybe_auto_record_context(
             return None
         error_msg = str(result.get("error") or result.get("message") or "")
         if error_msg:
-            blocker = f"{tool_name}: {error_msg[:200]}"
+            operation = f" {_action}" if _is_git and _action else ""
+            blocker = f"{tool_name}{operation}: {error_msg[:200]}"
             existing = list(active_context.get("blockers") or [])
             if blocker not in existing:
                 patch["blockers"] = existing + [blocker]
-        if _is_git and active_context.get("git_state") is not None:
-            patch["git_state"] = stale_git_state(active_context["git_state"])
     else:
         if _is_git and (_action == "status" or _action in GIT_MUTATING_ACTIONS):
-            snapshot = validate_git_state(result.get("git_state"))
-            if snapshot is not None:
-                snapshot.pop("stale", None)
-                patch["git_state"] = snapshot
-            elif active_context.get("git_state") is not None:
-                patch["git_state"] = stale_git_state(active_context["git_state"])
             # --- Step 4: strip stale ephemeral Git facts from project_facts ---
             existing_facts = list(active_context.get("project_facts") or [])
             cleaned_facts = _strip_ephemeral_git_facts(existing_facts)
@@ -2249,6 +2282,13 @@ def _maybe_auto_record_context(
                     ]
                     if new_paths:
                         patch["files_changed"] = existing_changed + new_paths
+                commit_id = str(result.get("commit") or result.get("commit_hash") or "").strip()
+                evidence = (
+                    f"Created commit {commit_id}" if commit_id else "Created commit"
+                )
+                existing_work = list(active_context.get("completed_work") or [])
+                if evidence not in existing_work:
+                    patch["completed_work"] = existing_work + [evidence]
 
         elif any(
             kw in tool_name.casefold() for kw in ("write", "commit", "create", "move")
@@ -2263,6 +2303,43 @@ def _maybe_auto_record_context(
                 if new_paths:
                     patch["files_changed"] = existing_changed + new_paths
     return patch or None
+
+
+def _is_terminal_tool_batch(
+    message: dict[str, Any], messages: list[dict[str, Any]]
+) -> bool:
+    """Whether a tool turn can safely carry the user's final response.
+
+    This intentionally accepts only a single successful state-changing task
+    operation.  Reads, discovery, task-context writes, and mixed batches may
+    still need a model turn to interpret their results.
+    """
+    content = message.get("content")
+    calls = message.get("tool_calls") or []
+    if not isinstance(content, str) or not content.strip() or len(calls) != 1:
+        return False
+    call = calls[0]
+    if not isinstance(call, dict) or not call.get("id"):
+        return False
+    tool_name, args, _proxy = _extract_tool_call_info(call)
+    action = str(args.get("action") or args.get("operation") or "").casefold()
+    normalized_name = tool_name.casefold()
+    mutating = (
+        (normalized_name.endswith("git_manage") and action in {"commit", "create_commit", "delete", "remove", "move"})
+        or any(token in normalized_name for token in ("write", "create", "delete", "remove", "move", "commit"))
+    )
+    if not mutating:
+        return False
+    result = next(
+        (
+            item
+            for item in reversed(messages)
+            if item.get("role") == "tool"
+            and str(item.get("tool_call_id") or "") == str(call["id"])
+        ),
+        None,
+    )
+    return isinstance(result, dict) and not _is_tool_result_failure(result)
 
 def _reconcile_available_tool_blockers(
     context: dict[str, Any],
@@ -2425,70 +2502,50 @@ def run_agent_loop(
             and (is_parent_agent or mode in {"agent", "plan"})
         )
     )
+    handy_coder_actions: set = set()
+    handy_coder_invoke_id: str = "invoke_tool"
     if mcp_tool_schemas:
-        handy_coder_actions: set = {
-            item.get("name")
-            for item in mcp_tool_schemas
-            if str(item.get("server", "")).casefold() == "handy-coder"
-            and isinstance(item.get("name"), str)
-            and item.get("name") not in HANDY_CODER_PROXY_NAMES
-        }
-        handy_coder_invoke_id = next(
-            (
-                item.get("tool_id")
-                for item in mcp_tool_schemas
-                if str(item.get("server", "")).casefold() == "handy-coder"
-                and item.get("name") == "invoke_tool"
-                and isinstance(item.get("tool_id"), str)
-            ),
-            "invoke_tool",
-        )
-        provider_schemas: list = [
-            item
-            for item in mcp_tool_schemas
-            if not (
-                is_parent_agent
-                and mode == "multiagent"
-                and str(item.get("server", "")).casefold() == "handy-coder"
-                and item.get("name") in {"invoke_tool", "get_tool_details"}
-            )
-        ]
+        provider_schemas: list = list(mcp_tool_schemas)
         if mode == "plan":
-            provider_schemas: list = [
-                item
-                for item in provider_schemas
-                if str(item.get("server", "")).casefold() == "handy-coder"
-                and item.get("name") in HANDY_CODER_PROXY_NAMES
+            _plan_allowed = frozenset(
+                {"get_capabilities", "get_tool_details", "read_files", "find_files", "list_dir", "search_text"}
+            )
+            provider_schemas = [
+                item for item in provider_schemas
+                if item.get("name") in _plan_allowed
             ]
         litellm_tools, tool_lookup = _to_litellm_tool_schemas(provider_schemas)
         if mode in {"agent", "multiagent"}:
-            litellm_tools: list = [
+            litellm_tools = [
                 item
                 for item in litellm_tools
                 if item.get("function", {}).get("name") != QUESTION_TOOL_NAME
             ]
             tool_lookup.pop(QUESTION_TOOL_NAME, None)
+    elif mcp_tools:
+        legacy_formatted = _to_litellm_tools(mcp_tools)
+        litellm_tools = legacy_formatted
+        tool_lookup = {}
+        for _item in legacy_formatted:
+            fn = _item["function"]["name"]
+            # Strip the mcp_nexus_native_ prefix to recover the original tool name
+            if fn.startswith("mcp_nexus_native_"):
+                raw = fn[len("mcp_nexus_native_"):]
+            else:
+                raw = fn
+            # Match back to the original mcp_tools entry
+            for orig in mcp_tools:
+                candidate = re.sub(r"[^a-zA-Z0-9_-]", "_", f"mcp_nexus_native_{orig}")
+                candidate = re.sub(r"_+", "_", candidate).strip("_")
+                if not candidate[0].isalpha():
+                    candidate = "mcp_" + candidate
+                if candidate == fn:
+                    tool_lookup[fn] = orig
+                    break
+            else:
+                tool_lookup[fn] = raw
     else:
-        handy_coder_actions = set()
-        handy_coder_invoke_id: str = "invoke_tool"
-        ordered_mcp_tools = sorted(
-            {
-                name
-                for name in (mcp_tools or [])
-                if name in HANDY_CODER_PROXY_NAMES
-                and mode != "plan"
-                and (
-                    not (is_parent_agent and mode == "multiagent")
-                    or name not in {"invoke_tool", "get_tool_details"}
-                )
-            },
-            key=lambda name: str(name).casefold(),
-        )
-        litellm_tools = _to_litellm_tools(ordered_mcp_tools)
-        tool_lookup: dict = {
-            item["function"]["name"]: raw
-            for raw, item in zip(ordered_mcp_tools, litellm_tools)
-        }
+        litellm_tools, tool_lookup = _to_litellm_tool_schemas([])
         builtin_tools: list = [
             {
                 "type": "function",
@@ -2503,9 +2560,7 @@ def run_agent_loop(
         ]
         litellm_tools = builtin_tools + litellm_tools
         for builtin_tool in builtin_tools:
-            tool_lookup[builtin_tool["function"]["name"]] = builtin_tool["function"][
-                "name"
-            ]
+            tool_lookup[builtin_tool["function"]["name"]] = builtin_tool["function"]["name"]
     if mode == "plan":
         search_tool: dict = {
             "type": "function",
@@ -2598,7 +2653,7 @@ def run_agent_loop(
                 "type": "function",
                 "function": {
                     "name": SPAWN_SUBAGENT_TOOL_NAME,
-                    "description": "Start a child agent. wait_for_result=true pauses the parent until its report is available; defer_user_messages=true lets tools continue while withholding assistant replies. At least one must be true. Handy Coder invoke_tool and get_tool_details are for subagents; the main agent may call get_capabilities."
+                    "description": "Start a child agent. wait_for_result=true pauses the parent until its report is available; defer_user_messages=true lets tools continue while withholding assistant replies. At least one must be true."
                     + category_note,
                     "parameters": coordinator_schema,
                 },
@@ -2640,11 +2695,7 @@ def run_agent_loop(
     task_execution_outcome_seen = False
 
     def resolve_provider_tool_name(function_name: Any) -> Any:
-        """Resolve any invoke alias to the configured Handy Coder MCP ID."""
-        resolved = tool_lookup.get(function_name) or function_name
-        if _normalize_handy_coder_tool_name(function_name) == "invoke_tool":
-            return handy_coder_invoke_id
-        return resolved
+        return tool_lookup.get(function_name) or function_name
 
     if not messages:
         messages: list = [{"role": "user", "content": prompt}]
@@ -2654,19 +2705,14 @@ def run_agent_loop(
         nonlocal task_execution_outcome_seen
         if event and event.get("type") == "tool_outcome":
             outcome_name = str(event.get("name") or "").casefold()
-            normalized_outcome_name = str(
-                _normalize_handy_coder_tool_name(outcome_name)
-            ).casefold()
             is_meta_outcome = outcome_name in {
                 TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
                 "get_capabilities", "get_tool_details", "search_repository",
                 CHANGE_MODE_TOOL_NAME, THINKING_LEVEL_TOOL_NAME,
-                EXECUTION_REGISTRY_TOOL_NAME, "invoke_tool",
-            } and normalized_outcome_name not in {
-                "get_capabilities", "get_tool_details", "invoke_tool",
+                EXECUTION_REGISTRY_TOOL_NAME,
             }
             if any(name in outcome_name for name in (
-                "invoke_tool", "get_capabilities", "get_tool_details",
+                "get_capabilities", "get_tool_details",
             )):
                 is_meta_outcome = True
             if not is_meta_outcome:
@@ -2942,7 +2988,9 @@ def run_agent_loop(
 
                         completion_kwargs["api_key"] = api_key or os.getenv(key_env)
                     if entry.get("base_url"):
-                        _raw_base_url = entry["base_url"]
+                        _raw_base_url = normalize_litellm_api_base(
+                            provider=entry["provider"], base_url=entry["base_url"]
+                        )
                         # Puter URL conversion: the config may still reference the
                         # blocked /puterai/openai/v1 gateway.  When the puter
                         # CustomLLM handler is active it ignores api_base entirely
@@ -3868,118 +3916,37 @@ def run_agent_loop(
                                 "error": "send_message is unavailable; use assistant replies for user messages.",
                                 "error_code": "tool_removed",
                             }
-                        elif is_parent_agent and (
-                            _is_subagent_only_proxy_tool(raw_name)
-                            or raw_name in handy_coder_actions
-                        ):
-                            result: dict = {
-                                "error": (
-                                    f"Nexus rejected Handy Coder {raw_name} from the main agent. "
-                                    "Only subagents may use invoke_tool and get_tool_details. "
-                                    "Use spawn_subagent to delegate the requested task, then "
-                                    "wait for and report the child's result."
-                                ),
-                                "error_code": "handy_coder_tool_requires_subagent",
-                            }
                         elif (
-                            _is_proxy_tool_reference(raw_name)
-                            or raw_name in tool_lookup.values()
-                        ) and tool_executor is not None:
-                            if (
-                                _normalize_handy_coder_tool_name(raw_name)
-                                == "invoke_tool"
-                            ):
-                                target = args.get("tool_name")
-                                nested_args = args.get("arguments")
-                                if (
-                                    not isinstance(target, str)
-                                    or not target.strip()
-                                    or not isinstance(nested_args, dict)
-                                ):
-                                    result: dict = {
-                                        "error": "invoke_tool requires a non-empty string tool_name and object arguments",
-                                        "error_code": "invalid_invoke_tool_envelope",
-                                    }
-                                elif is_capability_category(target.strip()):
-                                    result = category_tool_rejection(target.strip())
-                                else:
-                                    target = target.strip()
-                                    retry_key: tuple = (
-                                        target,
-                                        _canonical_arguments(nested_args),
-                                    )
-                                    if (
-                                        max(
-                                            failed_nested_calls.get(retry_key, 0),
-                                            failed_nested_calls.get((target, "*"), 0),
-                                        )
-                                        >= 2
-                                    ):
-                                        result: dict = {
-                                            "error": "Identical invoke_tool call already failed; correct the arguments before retrying",
-                                            "error_code": "duplicate_failed_call",
-                                        }
-                                    elif target in schema_feedback_targets:
-                                        result: dict = {
-                                            "error": "Schema feedback is pending; retry this tool only after reviewing get_tool_details",
-                                            "error_code": "schema_feedback_required",
-                                        }
-                                    else:
-                                        failure_stage: str = "dispatch"
-                                        result = tool_executor(raw_name, args)
-                                        if _is_target_validation_error(result):
-                                            original_error = result
-                                            schema_feedback_targets.add(target)
-                                            try:
-                                                details = tool_executor(
-                                                    "get_tool_details",
-                                                    {"tool_name": target},
-                                                )
-                                                if _is_tool_result_failure(
-                                                    {"content": details}
-                                                ):
-                                                    result = original_error
-                                                else:
-                                                    result: dict = {
-                                                        "error": original_error,
-                                                        "tool_details": details,
-                                                        "error_code": "target_validation_error",
-                                                    }
-                                            except Exception:
-                                                result = original_error
-                                        if _is_tool_result_failure(
-                                            {"content": result}
-                                        ) and not (
-                                            isinstance(result, dict)
-                                            and result.get("retryable") is True
-                                        ):
-                                            # The common outcome path records
-                                            # this failure once, after the
-                                            # effective call has been normalized.
-                                            pass
-                            else:
-                                failure_stage: str = "dispatch"
-                                result = tool_executor(raw_name, args)
-                        elif (
-                            raw_name in handy_coder_actions
+                            raw_name in tool_lookup.values()
                             and tool_executor is not None
                         ):
-                            # Keep the provider interface unchanged while letting
-                            # models that call a discovered action directly use the
-                            # existing Handy Coder authorization and dispatcher.
                             failure_stage: str = "dispatch"
-                            result = tool_executor(
-                                handy_coder_invoke_id,
-                                {"tool_name": raw_name, "arguments": args},
-                            )
+                            result = tool_executor(raw_name, args)
+                            if _is_target_validation_error(result):
+                                original_error = result
+                                schema_feedback_targets.add(raw_name)
+                                try:
+                                    details = tool_executor(
+                                        "get_tool_details",
+                                        {"tool_name": raw_name},
+                                    )
+                                    if not _is_tool_result_failure({"content": details}):
+                                        result = {
+                                            "error": original_error,
+                                            "tool_details": details,
+                                            "error_code": "target_validation_error",
+                                        }
+                                    else:
+                                        result = original_error
+                                except Exception:
+                                    result = original_error
                         elif raw_name and tool_executor is not None:
                             result: dict = {
                                 "error": (
-                                    f"'{raw_name}' is not a provider-callable tool. "
-                                    "Use get_capabilities to discover it, then call "
-                                    "invoke_tool with tool_name and arguments."
+                                    f"'{raw_name}' is not an available tool. "
+                                    "Use get_capabilities to discover available tools."
                                 ),
-                                "error_code": "proxy_only_tool",
+                                "error_code": "unknown_tool",
                             }
                         else:
                             result: dict = {"error": "Unknown tool"}
@@ -4140,9 +4107,24 @@ def run_agent_loop(
                 deferred_pending = bool(
                     defer_user_messages_pending and defer_user_messages_pending()
                 )
-                # After executing all tool calls (including update_task_context),
-                # always continue the loop so the model can emit its final
-                # completion report in a dedicated turn.
+                # A genuine final response may accompany one verified terminal
+                # mutation.  Automatic context persistence above has already
+                # recorded its durable facts, so do not spend a second provider
+                # turn merely to repeat this response.  Context-only, failed,
+                # read/discovery, and mixed batches continue normally.
+                if (
+                    not deferred_pending
+                    and not suppress_assistant_text
+                    and _is_terminal_tool_batch(assistant_message, messages)
+                ):
+                    return {
+                        "status": "completed",
+                        "history": messages,
+                        "output": str(message.get("content") or ""),
+                        "error": None,
+                        "selected_model": selected_entry.get("id") if selected_entry else None,
+                        "selected_model_fallback": bool(selected_index),
+                    }
                 continue
             content = message.get("content") if message else ""
             if wait_for_result_pending and wait_for_result_pending():

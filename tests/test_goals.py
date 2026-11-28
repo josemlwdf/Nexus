@@ -552,10 +552,10 @@ def test_new_request_after_completion_creates_a_fresh_goal(
     assert second["goal"]["objective"] == "Second objective"
     assert second["goal"]["status"] == "active"
 
-def test_evaluator_blocker_uses_existing_question_response_flow(
+def test_evaluator_blocker_is_terminal_without_question_flow(
     app_client, wait_for_status, monkeypatch
 ) -> dict:
-    """Test evaluator blocker uses existing question response flow function."""
+    """Evaluator blockers end as blocked without a pending question."""
     _, client = app_client
     calls: list = []
     monkeypatch.setattr(
@@ -589,22 +589,12 @@ def test_evaluator_blocker_uses_existing_question_response_flow(
 
     monkeypatch.setattr(goals, "evaluate_goal", evaluate)
     created = client.post("/jobs", json={"prompt": "Deploy this service"}).get_json()
-    blocked = wait_for_status(client, created["job_id"], {"awaiting_input", "failed"})
-    assert blocked["status"] == "awaiting_input"
+    blocked = wait_for_status(client, created["job_id"], {"blocked", "failed"})
+    assert blocked["status"] == "blocked"
     assert blocked["goal"]["status"] == "blocked"
-    assert (
-        blocked["pending_question"]["question"]
-        == "Which deployment target should I use?"
-    )
-
-    resumed = client.post(
-        f"/jobs/{created['job_id']}/respond", json={"response": "staging"}
-    )
-    assert resumed.status_code == 200
-    finished = wait_for_status(client, created["job_id"], {"completed", "failed"})
-    assert finished["status"] == "completed"
-    assert finished["goal"]["status"] == "completed"
-    assert len(calls) == 2
+    assert blocked["pending_question"] is None
+    assert blocked["goal"]["blockers"] == ["Which deployment target should I use?"]
+    assert len(calls) == 1
 
 def test_agent_mode_subagent_runs_its_own_evidence_gate(tmp_path, monkeypatch) -> dict:
     """Test agent mode subagent runs its own evidence gate function."""
@@ -698,6 +688,83 @@ def test_agent_mode_subagent_runs_its_own_evidence_gate(tmp_path, monkeypatch) -
     assert len(loop_calls) == 2
     assert stored["status"] == "completed"
     assert stored["goal_contract"]["status"] == "completed"
+
+def test_subagent_evaluator_blocker_persists_blocked_without_question(
+    tmp_path, monkeypatch
+) -> None:
+    """Subagent evaluator blockers are terminal and never become questions."""
+    import os
+
+    from agent_backend.app.agent.subagent_runtime import run_subagent_process
+    from agent_backend.app.database import create_subagent_job
+
+    path = str(tmp_path / "blocked-subagent.db")
+    init_db(path)
+    parent = create_job(path, "delegate work", workspace_root=str(tmp_path))
+    child = create_subagent_job(
+        path,
+        parent_job_id=parent["id"],
+        goal="Perform restricted deployment",
+        selected_categories=[],
+        working_path=str(tmp_path),
+        thinking_level="low",
+    )
+    blocker = {"type": "security_policy", "detail": "Deployment prohibited."}
+    monkeypatch.setattr(
+        loop,
+        "run_agent_loop",
+        lambda **kwargs: {
+            "status": "completed",
+            "history": kwargs["history"] + [{"role": "assistant", "content": "Done."}],
+            "output": "Done.",
+            "selected_model": "configured-test",
+        },
+    )
+    monkeypatch.setattr(
+        goals,
+        "evaluate_goal",
+        lambda **_kwargs: {
+            "criteria": [], "pending_work": [], "blockers": [blocker], "complete": False
+        },
+    )
+
+    class Pipe:
+        def __init__(self) -> None:
+            self.sent = []
+
+        def send(self, value) -> None:
+            self.sent.append(value)
+
+        def close(self) -> None:
+            pass
+
+    pipe = Pipe()
+    old_cwd = os.getcwd()
+    try:
+        run_subagent_process(
+            pipe,
+            db_path=path,
+            child_job_id=child["id"],
+            working_path=str(tmp_path),
+            selected_categories=[],
+            mcp_tools=[],
+            mcp_tool_schemas=[],
+            model="test-model",
+            provider="openai",
+            llm_providers=[{"id": "configured-test", "provider": "openai", "model": "test-model"}],
+            context_budget_tokens=1000,
+        )
+    finally:
+        os.chdir(old_cwd)
+
+    assert pipe.sent[0]["status"] == "blocked", pipe.sent
+    stored = get_job(path, child["id"])
+    assert stored is not None
+    assert stored["status"] == "blocked"
+    assert stored["pending_question"] is None
+    assert stored["goal_contract"]["status"] == "blocked"
+    assert stored["goal_contract"]["blockers"] == [blocker]
+
 
 def test_multiagent_children_keep_goal_gate_disabled(tmp_path) -> None:
     """Test multiagent children keep goal gate disabled function."""
@@ -1481,6 +1548,7 @@ def test_evaluator_payload_moves_recovered_error_to_resolved_issues(
         contract={
             "objective": "stage",
             "criteria": [{"id": "c", "description": "Stage files"}],
+            "pending_work": ["verify staged files"],
         },
         history=history,
     )
@@ -1722,6 +1790,7 @@ def test_successful_file_edit_stales_prior_clean_git_counts(monkeypatch) -> None
         contract={
             "objective": "Commit all local changes",
             "criteria": [{"id": "c", "description": "Commit all local changes"}],
+            "pending_work": ["verify commit result"],
         },
         history=history,
     )
@@ -1813,6 +1882,7 @@ def test_missing_commit_or_clean_counts_does_not_pass_deterministically(
         contract={
             "objective": "Commit all local changes",
             "criteria": [{"id": "c", "description": "Commit all local changes"}],
+            "pending_work": ["verify commit is complete"],
         },
         history=history,
     )

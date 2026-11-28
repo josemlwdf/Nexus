@@ -7,13 +7,13 @@
 /* Dark Neutrals / Backgrounds */
 $palette-bg-base:          #0F121C;
 $palette-bg-sidebar:       #151515;
-$palette-bg-card:          #303030;
+$palette-bg-card:          #000000;
 $palette-bg-surface:       #1A1A1A;
 $palette-bg-topbar:        #242424;
 $palette-bg-input:         #292929;
 $palette-bg-highlight:     #292929;
-$palette-bg-message-user:  #181818;
-$palette-bg-message-system:#202020;
+$palette-bg-message-user:  #292929;
+$palette-bg-message-system:#000000;
 
 /* Borders / Dividers */
 $palette-border-subtle:    #252525;
@@ -106,11 +106,12 @@ HeaderIcon {
 }
 
 #topbar {
-    height: 4;
-    padding: 0 1;
+    height: 3;
+    padding: 0 1 0 1;
     background: $color-topbar-bg;
     border-bottom: solid $color-topbar-border;
     align: left middle;
+    margin: 0;
 }
 
 #brand-name {
@@ -123,19 +124,37 @@ HeaderIcon {
 
 #answer-model {
     width: auto;
-    height: 3;
+    height: 1;
     content-align: left middle;
     color: $highlight;
-    padding-left: 1;
-    display: none;
 }
 
 #brand-subtitle {
-    width: 1fr;
+    width: auto;
     height: 3;
     content-align: left middle;
     color: $color-brand-subtitle;
     padding-left: 1;
+}
+
+#topbar-session-info {
+    width: 1fr;
+    height: 3;
+    align: left middle;
+    padding: 0 2;
+}
+
+#topbar-session-row {
+    width: 1fr;
+    height: 1;
+    align: left middle;
+}
+
+#working-dir {
+    width: 1fr;
+    height: 1;
+    content-align: left middle;
+    color: $color-hints;
 }
 
 CommandPalette > Vertical {
@@ -189,9 +208,11 @@ JobItem.--highlight {
 }
 
 #cli-header {
-    height: 3;
+    width: 1fr;
+    height: auto;
     color: $color-cli-header;
     text-style: bold;
+    display: none;
 }
 
 #connection-status {
@@ -205,7 +226,7 @@ JobItem.--highlight {
 }
 
 #cli-divider {
-    margin-bottom: 1;
+    margin-bottom: 0;
     color: $color-cli-divider;
     height: 1;
 }
@@ -228,55 +249,50 @@ JobItem.--highlight {
 
 #log-output {
     height: 1fr;
-    padding: 0;
+    padding: 0 1 0 0;
     background: $color-log-bg;
     scrollbar-gutter: stable;
 }
 
 #prompt-box {
-    height: 10;
-    min-height: 8;
-    max-height: 10;
+    height: 8;
+    min-height: 7;
+    max-height: 8;
     padding: 0 1;
     border: round $color-prompt-border;
     background: $color-prompt-bg;
-    margin-top: 1;
+    margin-top: 0;
 }
 
 #prompt-heading {
-    height: 2;
+    height: 1;
     content-align: left middle;
     color: $color-heading;
     text-style: bold;
 }
 
-#prompt-box #answer-model {
-    height: 2;
-    content-align: left middle;
-    padding-left: 1;
-}
-
-
 #token-indicators {
     width: auto;
     height: 2;
-    align: right middle;
+    layout: vertical;
+    padding-left: 2;
 }
 
 #token-indicators Label {
     width: auto;
     height: 1;
-    text-align: right;
+    text-align: left;
 }
 
 #session-token-indicator {
     height: 1;
     width: auto;
+    padding-left: 0;
 }
 
 #prompt-mode {
     width: 1fr;
-    height: 2;
+    height: 1;
     content-align: right middle;
     color: $color-hints;
 }
@@ -297,7 +313,7 @@ JobItem.--highlight {
 
 #prompt-input-region {
     height: 1fr;
-    align: center middle;
+    align: left top;
 }
 
 SelectablePanel {
@@ -459,7 +475,6 @@ InlineTextInputPanel {
 #context-indicator {
     width: auto;
     height: 1;
-    content-align: right middle;
-    padding-left: 2;
+    content-align: left middle;
     display: none;
 }

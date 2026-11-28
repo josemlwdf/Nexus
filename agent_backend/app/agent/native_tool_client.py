@@ -1,0 +1,202 @@
+"""Native tool client: wraps tools from app/tools/lib as a local FastMCP server."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import threading
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from ..tools.lib.utils import support
+from ..tools.lib.utils.tool_router import install
+
+_mcp: FastMCP | None = None
+_mcp_lock = threading.Lock()
+
+
+def _get_mcp() -> FastMCP:
+    global _mcp
+    if _mcp is not None:
+        return _mcp
+    with _mcp_lock:
+        if _mcp is not None:
+            return _mcp
+        mcp = FastMCP("nexus-native")
+        install(mcp)
+
+        from ..tools.lib.workspace_context.get_capabilities.get_capabilities import (
+            register as reg_get_capabilities,
+        )
+        from ..tools.lib.file_management.read_files.read_files import (
+            register as reg_read_files,
+        )
+        from ..tools.lib.file_management.create_file.create_file import (
+            register as reg_create_file,
+        )
+        from ..tools.lib.file_management.apply_edits.apply_edits import (
+            register as reg_apply_edits,
+        )
+        from ..tools.lib.file_management.find_files.find_files import (
+            register as reg_find_files,
+        )
+        from ..tools.lib.file_management.list_dir.list_dir import (
+            register as reg_list_dir,
+        )
+        from ..tools.lib.code_analysis.search_text.search_text import (
+            register as reg_search_text,
+        )
+        from ..tools.lib.code_analysis.code_polish.code_polish import (
+            register as reg_code_polish,
+        )
+        from ..tools.lib.code_analysis.code_get_diagnostics.code_get_diagnostics import (
+            register as reg_code_get_diagnostics,
+        )
+        from ..tools.lib.code_analysis.code_intel.code_intel import (
+            register as reg_code_intel,
+        )
+        from ..tools.lib.build_test.build_project.build_project import (
+            register as reg_build_project,
+        )
+        from ..tools.lib.build_test.run_tests.run_tests import (
+            register as reg_run_tests,
+        )
+        from ..tools.lib.web.web_search.web_search import (
+            register as reg_web_search,
+        )
+        from ..tools.lib.web.web_fetch_docs.web_fetch_docs import (
+            register as reg_web_fetch_docs,
+        )
+        from ..tools.lib.web.capture_url_screenshot.capture_url_screenshot import (
+            register as reg_capture_url_screenshot,
+        )
+        from ..tools.lib.system.terminal_exec.terminal_exec import (
+            register as reg_terminal_exec,
+        )
+        from ..tools.lib.image.inspect_image.inspect_image import (
+            register as reg_inspect_image,
+        )
+        from ..tools.lib.git_management.git_manage.git_manage import (
+            register as reg_git_manage,
+        )
+        from ..tools.lib.skills.skills_manage.skills_manage import (
+            register as reg_skills_manage,
+        )
+
+        reg_get_capabilities(mcp)
+        reg_read_files(mcp)
+        reg_create_file(mcp)
+        reg_apply_edits(mcp)
+        reg_find_files(mcp)
+        reg_list_dir(mcp)
+        reg_search_text(mcp)
+        reg_code_polish(mcp)
+        reg_code_get_diagnostics(mcp)
+        reg_code_intel(mcp)
+        reg_build_project(mcp)
+        reg_run_tests(mcp)
+        reg_web_search(mcp)
+        reg_web_fetch_docs(mcp)
+        reg_capture_url_screenshot(mcp)
+        reg_terminal_exec(mcp)
+        reg_inspect_image(mcp)
+        reg_git_manage(mcp)
+        reg_skills_manage(mcp)
+
+        _mcp = mcp
+        return _mcp
+
+
+_ALWAYS_VISIBLE = frozenset({"get_capabilities"})
+_AFTER_DISCOVERY = frozenset({"get_tool_details", "get_tool_schema"})
+
+
+def _get_capabilities_called(history: list[dict]) -> bool:
+    """Return True if get_capabilities was called in conversation history."""
+    for msg in history:
+        if msg.get("role") != "assistant":
+            continue
+        for call in (msg.get("tool_calls") or []):
+            fn = call.get("function", {})
+            name = fn.get("name", "")
+            if name == "get_capabilities" or name.endswith("__get_capabilities"):
+                return True
+    return False
+
+
+class NativeToolClient:
+    """Thin wrapper around the FastMCP server for native tool execution."""
+
+    def __init__(self, workspace_root: str = "."):
+        self._workspace_root = workspace_root
+        self._lock = threading.Lock()
+
+    def set_workspace_root(self, root: str) -> None:
+        with self._lock:
+            self._workspace_root = root
+
+    def _ensure_root(self) -> None:
+        from pathlib import Path
+        with self._lock:
+            support.ROOT = Path(self._workspace_root).expanduser().resolve()
+
+    def list_server_configs(self) -> list[dict]:
+        """Return empty server configs (native tools need no external servers)."""
+        return []
+
+    def list_tools(self, history: list[dict] | None = None) -> list[str]:
+        """Return names of currently visible tools."""
+        return [s["name"] for s in self.tool_schemas(history)]
+
+    def tool_schemas(self, history: list[dict] | None = None) -> list[dict]:
+        """Return tool schemas. get_tool_details is hidden until get_capabilities is called."""
+        self._ensure_root()
+        mcp = _get_mcp()
+        manager = getattr(mcp, "_tool_manager", None)
+        all_tools: dict = getattr(manager, "_tools", {})
+        capabilities_called = _get_capabilities_called(history or [])
+        schemas = []
+        for name, tool in all_tools.items():
+            if name in _AFTER_DISCOVERY and not capabilities_called:
+                continue
+            schema = getattr(tool, "parameters", None)
+            if schema is None:
+                schema = getattr(tool, "input_schema", None)
+            schemas.append({
+                "server": "nexus-native",
+                "name": name,
+                "tool_id": name,
+                "inputSchema": copy.deepcopy(schema) if schema else {},
+                "description": getattr(tool, "description", ""),
+            })
+        return schemas
+
+    def call_tool(self, name: str, args: dict) -> Any:
+        """Execute a native tool by name with the current workspace root."""
+        self._ensure_root()
+        mcp = _get_mcp()
+        manager = getattr(mcp, "_tool_manager", None)
+
+        try:
+            result = asyncio.run(manager.call_tool(name, args))
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            try:
+                result = loop.run_until_complete(manager.call_tool(name, args))
+            finally:
+                loop.close()
+
+        if hasattr(result, "structuredContent") and result.structuredContent is not None:
+            return result.structuredContent
+        if hasattr(result, "content"):
+            content = result.content
+            if isinstance(content, list) and len(content) == 1:
+                item = content[0]
+                if hasattr(item, "text"):
+                    try:
+                        return json.loads(item.text)
+                    except Exception:
+                        return item.text
+        return result

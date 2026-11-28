@@ -223,10 +223,11 @@ class TestDatabaseQueueWorker(unittest.TestCase):
                     operation_name=f"slow_op_{i}"
                 )
             
-            # Submit an operation with very short timeout
+            # Submit an operation with very short timeout, same priority so it
+            # waits behind all slow ops and exceeds its 0.1s timeout in queue
             future = worker.submit_operation(
                 lambda conn: "should timeout",
-                priority=PRIORITY_STANDARD,
+                priority=PRIORITY_BULK,
                 timeout=0.1,
                 operation_name="timeout_test"
             )

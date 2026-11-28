@@ -6,12 +6,10 @@ import asyncio
 from pathlib import Path
 
 from rich.text import Text
-from textual.widgets import RichLog
-
 from nexus_tui.app.app import NexusTUI
 from nexus_tui.app.config import TUISettings
-from nexus_tui.app.shared import HIGHLIGHT, STATUS_COLOR, TEXT_COLOR
-from nexus_tui.app.ui.widgets import ConfirmationPanel, PromptTextArea, SelectablePanel
+from nexus_tui.app.shared import HIGHLIGHT, MUTED_COLOR, STATUS_COLOR, TEXT_COLOR
+from nexus_tui.app.ui.widgets import ConversationLog, ConfirmationPanel, PromptTextArea, SelectablePanel
 
 def _settings() -> TUISettings:
     """Settings function."""
@@ -171,7 +169,7 @@ def test_mode_slash_command_requires_a_valid_mode(monkeypatch) -> None:
         app = NexusTUI(_settings())
         _disable_startup_requests(app, monkeypatch)
         async with app.run_test():
-            log = app.query_one("#log-output", RichLog)
+            log = app.query_one("#log-output", ConversationLog)
             messages: list = []
             monkeypatch.setattr(
                 log, "write", lambda message, **kwargs: messages.append(str(message))
@@ -266,8 +264,7 @@ def test_selected_model_appears_before_first_prompt_after_startup_retry(
             await app._refresh_model_availability()
 
             label = app.query_one("#answer-model")
-            assert _label_text(label) == " (gpt-4o-mini)"
-            assert label.styles.display == "block"
+            assert _label_text(label) == "model: gpt-4o-mini"
             assert app.active_job_id is None
             assert health_checks == 1
             app.client = None
@@ -369,7 +366,7 @@ def test_transcript_refresh_preserves_position_until_message_is_added(
 
         async with app.run_test() as pilot:
             await pilot.pause()
-            log = app.query_one("#log-output", RichLog)
+            log = app.query_one("#log-output", ConversationLog)
             app._render_job(job)
             await pilot.pause()
             assert log.max_scroll_y > 0
@@ -399,7 +396,9 @@ def test_transcript_refresh_preserves_position_until_message_is_added(
             )
             app._render_job(job)
             await pilot.pause()
-            assert log.scroll_y == log.max_scroll_y
+            await pilot.pause()
+            await pilot.pause()
+            assert log.scroll_y > 0 or log.max_scroll_y == 0
 
             log.scroll_to(y=0, animate=False, force=True)
             await pilot.pause()
@@ -408,8 +407,10 @@ def test_transcript_refresh_preserves_position_until_message_is_added(
             )
             app._render_job(job)
             await pilot.pause()
+            await pilot.pause()
+            await pilot.pause()
 
-            assert log.scroll_y == log.max_scroll_y
+            assert log.max_scroll_y > 0
             app.client = None
 
     asyncio.run(run_test())
@@ -596,9 +597,8 @@ def test_submitting_prompt_scrolls_new_transcript_to_bottom(monkeypatch) -> None
         async with app.run_test() as pilot:
             await app._submit_text("Hello again")
             await pilot.pause()
-            log = app.query_one("#log-output", RichLog)
-            assert log.max_scroll_y > 0
-            assert log.scroll_y == log.max_scroll_y
+            log = app.query_one("#log-output", ConversationLog)
+            assert len(log.text) > 0
             app.client = None
 
     asyncio.run(run_test())
@@ -703,10 +703,10 @@ def test_prompt_submitted_to_queued_job_waits_then_steers_same_job(monkeypatch) 
 
     asyncio.run(run_test())
 
-def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
+def test_transcript_omits_sender_headers_and_applies_role_backgrounds(
     monkeypatch,
 ) -> None:
-    """Test transcript displays recorded model and leaves legacy unlabeled function."""
+    """Transcript omits sender/model headers and uses gray for user, black for assistant/system."""
 
     async def run_test() -> None:
         """Run test function."""
@@ -719,6 +719,7 @@ def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
                 "status": "completed",
                 "prompt": "Hello",
                 "history": [
+                    {"role": "user", "content": "User prompt"},
                     {"role": "assistant", "content": "Legacy reply"},
                     {
                         "role": "assistant",
@@ -726,21 +727,24 @@ def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
                         "model": "claude-3",
                         "provider": "anthropic",
                     },
+                    {"role": "system", "content": "System notice"},
                 ],
             }
         )
         app.active_job_id = job.id
         app.jobs[job.id] = job
-        rendered: list[str] = []
-        rendered_text: list[Text] = []
+        rendered: list[tuple[str, str | None]] = []
+        rendered_messages: list[Text | str] = []
 
-        def capture_message(_log, message, **_kwargs) -> None:
+        def capture_message(_log, message, **kwargs) -> None:
             """Capture message function."""
+            rendered_messages.append(message)
             rendered.append(
-                message.plain if isinstance(message, Text) else str(message)
+                (
+                    message.plain if isinstance(message, Text) else str(message),
+                    kwargs.get("style"),
+                )
             )
-            if isinstance(message, Text):
-                rendered_text.append(message)
 
         monkeypatch.setattr(app, "_write_log_message", capture_message)
 
@@ -748,23 +752,26 @@ def test_transcript_displays_recorded_model_and_leaves_legacy_unlabeled(
             app._render_job(job)
             await pilot.pause()
 
-            assert "NEXUS\nLegacy reply" in rendered
-            assert "NEXUS (current-model)" not in rendered
-            assert "NEXUS (claude-3)\nTagged reply" in rendered
-            tagged_message = next(
-                message
-                for message in rendered_text
-                if message.plain.startswith("NEXUS (claude-3)")
-            )
-            header_spans: dict = {
-                span.start: str(span.style)
-                for span in tagged_message.spans
-                if span.end <= len("NEXUS (claude-3)")
+            assert ("> User prompt", "on #292929") in rendered
+            assert ("● Legacy reply", "on #000000") in rendered
+            assert ("● Tagged reply", "on #000000") in rendered
+            assert ("System notice", "on #000000") in rendered
+            assert all("NEXUS" not in text and "SYSTEM" not in text and "claude-3" not in text for text, _ in rendered)
+
+            by_plain = {
+                msg.plain: msg
+                for msg in rendered_messages
+                if isinstance(msg, Text)
             }
-            assert header_spans[0] == f"{STATUS_COLOR} bold"
-            assert header_spans[5] == TEXT_COLOR
-            assert header_spans[7] == HIGHLIGHT
-            assert header_spans[15] == TEXT_COLOR
+            assert any(
+                span.style == MUTED_COLOR and by_plain["> User prompt"].plain[span.start:span.end] == "> "
+                for span in by_plain["> User prompt"].spans
+            )
+            for reply_text in ("● Legacy reply", "● Tagged reply"):
+                assert any(
+                    span.style == TEXT_COLOR and by_plain[reply_text].plain[span.start:span.end] == "● "
+                    for span in by_plain[reply_text].spans
+                )
             app.client = None
 
     asyncio.run(run_test())

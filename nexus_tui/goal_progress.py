@@ -3,7 +3,7 @@
 from typing import Any
 
 def goal_progress_lines(goal: dict[str, Any]) -> list[str]:
-    """Return concise objective, criterion, pending-work, and stop summaries."""
+    """Return concise objective and criterion summaries."""
     if not isinstance(goal, dict) or not goal.get("objective"):
         return []
     criteria = goal.get("criteria") or []
@@ -12,23 +12,19 @@ def goal_progress_lines(goal: dict[str, Any]) -> list[str]:
         for item in criteria
         if isinstance(item, dict) and item.get("status") == "passed"
     )
-    lines: list = [
-        f"GOAL {str(goal['objective'])[:150]}",
+    lines: list[str] = [
+        f"GOAL {str(goal['objective'])}",
         f"CRITERIA {passed}/{len(criteria)} passed",
     ]
-    for index, item in enumerate(criteria, 1):
+    for item in criteria:
         if not isinstance(item, dict):
             continue
-        status = str(item.get("status", "pending")).upper()
-        description = str(
-            item.get("description") or item.get("id") or f"criterion {index}"
-        )
+        status = item.get("status", "pending")
+        description = str(item.get("description") or "")
         evidence = str(item.get("evidence") or "")
-        detail = f" · {evidence}" if evidence else ""
-        lines.append(f"{status} {description}{detail}"[:180])
-    pending = goal.get("pending_work") or []
-    if pending:
-        lines.append(f"NEXT {str(pending[0])[:150]}")
-    if goal.get("stop_reason"):
-        lines.append(f"STOP {goal['stop_reason']}")
+        label = "PASSED" if status == "passed" else "PENDING"
+        if status == "passed" and evidence:
+            lines.append(f"{label} {description} · {evidence}")
+        else:
+            lines.append(f"{label} {description}")
     return lines

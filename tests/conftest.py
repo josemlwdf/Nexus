@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_backend.app import create_app
+from agent_backend.app.database import shutdown_database_queue
 import agent_backend.app.agent.loop as loop
 import agent_backend.app.agent.goals as goals
 
@@ -62,6 +63,7 @@ def app_client(tmp_path, monkeypatch) -> None:
         yield app, client
 
     app.extensions["agent_backend"]["worker_manager"].stop()
+    shutdown_database_queue()
 
 
 @pytest.fixture

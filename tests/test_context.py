@@ -24,7 +24,7 @@ def test_compaction_updates_prior_context_with_only_checkpoint_delta(monkeypatch
         return {"choices": [{"message": {"content": json.dumps(result)}}]}
 
     monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: 99999)
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    monkeypatch.setattr(task_context, "completion", completion)
     updated, checkpoint = task_context.compact_if_needed(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
@@ -58,7 +58,7 @@ def test_successive_compactions_keep_prior_context_without_summary_stack(monkeyp
             result["decisions"] = ["decision-1"]
         return {"choices": [{"message": {"content": json.dumps(result)}}]}
 
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    monkeypatch.setattr(task_context, "completion", completion)
     context = task_context.empty_context()
     for turn in (1, 2):
         history = ([{"role": "user", "content": f"new-{turn}"}] * 5
@@ -102,9 +102,9 @@ def test_compaction_does_not_orphan_tool_results(monkeypatch):
         {"role": "assistant", "content": "finished tool exchange"},
     ] + [{"role": "user", "content": f"recent-{i}"} for i in range(6)]
     monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: 99999)
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kwargs: {
+    monkeypatch.setattr(task_context, "completion", lambda **kwargs: {
         "choices": [{"message": {"content": json.dumps(task_context.empty_context())}}]
-    }))
+    })
     _, checkpoint = task_context.compact_if_needed(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
@@ -150,7 +150,7 @@ def test_compaction_maps_thinking_level_and_records_effective_level(
         return {"choices": [{"message": {"content": json.dumps(task_context.empty_context())}}]}
 
     monkeypatch.setattr(task_context, "token_counter", lambda **kwargs: 99999)
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    monkeypatch.setattr(task_context, "completion", completion)
     task_context.compact_if_needed(
         model_entry={"provider": "openai", "model": "gpt-x"},
         providers=[{"provider": "openai", "model": "gpt-x"}],
@@ -240,7 +240,7 @@ def test_compaction_sends_multiple_bounded_chunks_and_advances_checkpoint_on_suc
         res["project_facts"] = [f"fact_from_chunk_{chunk_counter}"]
         return {"choices": [{"message": {"content": json.dumps(res)}}]}
 
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=fake_completion))
+    monkeypatch.setattr(task_context, "completion", fake_completion)
 
     # Build history with multiple assistant/user interaction turns
     history = []

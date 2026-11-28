@@ -1,4 +1,4 @@
-"""Only Nexus utilities and Handy Coder proxy tools are provider callable."""
+"""Native tool routing: nexus-native tools are provider-callable directly."""
 
 from __future__ import annotations
 
@@ -7,28 +7,22 @@ import json
 from agent_backend.app.agent import loop
 
 
-def _schemas() -> list[dict]:
-    names = [
-        "get_capabilities",
-        "get_tool_details",
-        "invoke_tool",
-        "read_file",
-        "list_dir",
-        "read_files",
-        "unknown_operation",
-    ]
+def _native_schemas(names: list[str] | None = None) -> list[dict]:
+    if names is None:
+        names = ["get_capabilities", "get_tool_details", "read_files", "list_dir"]
     return [
         {
-            "server": "handy-coder",
+            "server": "nexus-native",
             "name": name,
-            "tool_id": json.dumps(["handy-coder", name]),
+            "tool_id": name,
             "inputSchema": {"type": "object", "properties": {}},
         }
         for name in names
     ]
 
 
-def test_provider_sees_five_functions_and_routing_guidance(monkeypatch) -> None:
+def test_provider_sees_only_get_capabilities_by_default(monkeypatch) -> None:
+    """Only get_capabilities is exposed before discovery."""
     observed: dict = {}
 
     def fake_completion(**kwargs):
@@ -39,88 +33,97 @@ def test_provider_sees_five_functions_and_routing_guidance(monkeypatch) -> None:
     loop.run_agent_loop(
         prompt="inspect",
         history=[{"role": "user", "content": "inspect"}],
-        mcp_tool_schemas=_schemas(),
+        mcp_tool_schemas=_native_schemas(["get_capabilities"]),
         is_parent_agent=False,
     )
 
-    assert [item["function"]["name"] for item in observed["tools"]] == [
-        "update_task_context",
-        "mcp_handy_coder_get_capabilities",
-        "mcp_handy_coder_get_tool_details",
-        "mcp_handy_coder_invoke_tool",
-    ]
-    system_text = "\n".join(
-        item["content"] for item in observed["messages"] if item["role"] == "system"
-    )
+    names = [item["function"]["name"] for item in observed["tools"]]
+    assert "mcp_nexus_native_get_capabilities" in names
 
 
-def test_underlying_direct_call_is_normalized_and_proxy_invocation_dispatches(monkeypatch) -> None:
+def test_native_tool_direct_call_dispatches_to_executor(monkeypatch) -> None:
+    """The executor receives the native tool name and arguments directly."""
     provider_calls = 0
     executed: list[tuple[str, dict]] = []
-    observed: list[list[dict]] = []
 
     def fake_completion(**kwargs):
         nonlocal provider_calls
-        observed.append(kwargs["messages"])
         provider_calls += 1
-        target = "read_file" if provider_calls == 1 else "invoke_tool"
-        arguments = (
-            {"path": "./README.md", "encoding": "utf-8"}
-            if target == "read_file"
-            else {"tool_name": "read_file", "arguments": {"path": "./README.md", "encoding": "utf-8"}}
-        )
-        if provider_calls <= 2:
+        if provider_calls == 1:
             return {"choices": [{"message": {"tool_calls": [{
-                "id": f"call-{provider_calls}",
+                "id": "call-1",
                 "type": "function",
-                "function": {"name": target, "arguments": json.dumps(arguments)},
+                "function": {
+                    "name": "mcp_nexus_native_read_files",
+                    "arguments": json.dumps({"path": "./README.md"}),
+                },
             }]}}]}
         return {"choices": [{"message": {"content": "done"}}]}
 
     def execute(name: str, arguments: dict) -> dict:
         executed.append((name, arguments))
-        return {"ok": True}
+        return {"content": "file content"}
 
     monkeypatch.setattr(loop, "completion", fake_completion)
     result = loop.run_agent_loop(
-        prompt="list files",
-        history=[{"role": "user", "content": "list files"}],
-        mcp_tool_schemas=_schemas(),
+        prompt="read file",
+        history=[{"role": "user", "content": "read file"}],
+        mcp_tool_schemas=_native_schemas(["get_capabilities", "read_files"]),
         tool_executor=execute,
         is_parent_agent=False,
     )
 
     assert result["status"] == "completed"
-    assert executed == [
-        (json.dumps(["handy-coder", "invoke_tool"]), {
-            "tool_name": "read_file", "arguments": {"path": "./README.md", "encoding": "utf-8"}
-        }),
-        (json.dumps(["handy-coder", "invoke_tool"]), {
-            "tool_name": "read_file", "arguments": {"path": "./README.md", "encoding": "utf-8"}
-        }),
+    assert executed == [("read_files", {"path": "./README.md"})]
+
+
+def test_unknown_tool_returns_error_with_discovery_guidance(monkeypatch) -> None:
+    """Unknown tool calls receive an error suggesting get_capabilities."""
+    executed: list = []
+    provider_calls = 0
+
+    def fake_completion(**kwargs):
+        nonlocal provider_calls
+        provider_calls += 1
+        if provider_calls == 1:
+            return {"choices": [{"message": {"tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "unknown_action", "arguments": "{}"},
+            }]}}]}
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", fake_completion)
+    result = loop.run_agent_loop(
+        prompt="route", history=[{"role": "user", "content": "route"}],
+        mcp_tool_schemas=_native_schemas(["get_capabilities"]),
+        tool_executor=lambda name, args: executed.append((name, args)) or {"ok": True},
+    )
+    assert executed == []
+    tool_responses = [
+        item for item in result["history"]
+        if item.get("role") == "tool"
     ]
+    assert tool_responses
+    assert "get_capabilities" in tool_responses[0].get("content", "")
 
 
-def test_unknown_handy_coder_name_is_rejected_and_other_server_routes_normally(monkeypatch) -> None:
-    schemas = _schemas() + [{
+def test_other_mcp_server_routes_normally_alongside_native(monkeypatch) -> None:
+    """Non-native servers route normally alongside nexus-native tools."""
+    schemas = _native_schemas(["get_capabilities"]) + [{
         "server": "filesystem", "name": "read_files",
         "tool_id": json.dumps(["filesystem", "read_files"]),
         "inputSchema": {"type": "object", "properties": {}},
     }]
-    executed: list[tuple[str, dict]] = []
+    executed: list = []
     provider_calls = 0
-    observed: list[list[dict]] = []
 
     def fake_completion(**kwargs):
         nonlocal provider_calls
-        observed.append(kwargs["messages"])
         provider_calls += 1
-        target = "unknown_action" if provider_calls == 1 else "mcp_filesystem_read_files"
-        args = {"path": "x"}
-        if provider_calls <= 2:
+        if provider_calls == 1:
             return {"choices": [{"message": {"tool_calls": [{
-                "id": f"call-{provider_calls}", "type": "function",
-                "function": {"name": target, "arguments": json.dumps(args)},
+                "id": "call-1", "type": "function",
+                "function": {"name": "mcp_filesystem_read_files", "arguments": '{"path":"x"}'},
             }]}}]}
         return {"choices": [{"message": {"content": "done"}}]}
 
@@ -131,78 +134,22 @@ def test_unknown_handy_coder_name_is_rejected_and_other_server_routes_normally(m
         tool_executor=lambda name, args: executed.append((name, args)) or {"ok": True},
     )
     assert executed == [(json.dumps(["filesystem", "read_files"]), {"path": "x"})]
-    rejected = next(item for item in observed[1] if item.get("role") == "tool")
-    assert "not a provider-callable tool" in rejected["content"]
 
 
-def test_parent_agent_restriction_applies_to_normalized_direct_action(monkeypatch) -> None:
-    executed: list[tuple[str, dict]] = []
-
-    provider_calls = 0
-
-    def fake_completion(**kwargs):
-        nonlocal provider_calls
-        provider_calls += 1
-        if provider_calls == 1:
-            return {"choices": [{"message": {"tool_calls": [{
-                "id": "call-1", "type": "function",
-                "function": {"name": "list_dir", "arguments": '{"path":"."}'},
-            }]}}]}
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = loop.run_agent_loop(
-        prompt="list", history=[{"role": "user", "content": "list"}],
-        mcp_tool_schemas=_schemas(), tool_executor=lambda name, args: executed.append((name, args)),
-        is_parent_agent=True,
-    )
-    assert executed == []
-    assert any("Only subagents" in str(item.get("content", "")) for item in result["history"] if item.get("role") == "tool")
-
-
-def test_published_invoke_alias_is_restricted_for_parent_agent(monkeypatch) -> None:
-    executed = []
-    requests = 0
-
-    def fake_completion(**kwargs):
-        nonlocal requests
-        requests += 1
-        if requests == 1:
-            return {"choices": [{"message": {"tool_calls": [{
-                "id": "alias-parent", "type": "function",
-                "function": {"name": "mcp_handy_coder_invoke_tool", "arguments": "{}"},
-            }]}}]}
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = loop.run_agent_loop(
-        prompt="coordinate", history=[{"role": "user", "content": "coordinate"}],
-        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
-        is_parent_agent=True,
-        tool_executor=lambda name, args: executed.append((name, args)),
-    )
-
-    assert executed == []
-    assert any(
-        "Only subagents" in str(item.get("content", ""))
-        for item in result["history"] if item.get("role") == "tool"
-    )
-
-
-def test_published_invoke_alias_is_recognized_in_persisted_failures() -> None:
-    call_id = "old-alias-failure"
+def test_failed_nested_call_keys_empty_for_direct_native_calls() -> None:
+    """Direct native tool failures are not tracked by the invoke_tool retry mechanism."""
+    call_id = "failed-call"
     history = [
         {"role": "assistant", "tool_calls": [{
             "id": call_id, "type": "function",
             "function": {
-                "name": "mcp_handy_coder_invoke_tool",
-                "arguments": json.dumps({"tool_name": "read_files", "arguments": {"path": "x"}}),
+                "name": "mcp_nexus_native_read_files",
+                "arguments": json.dumps({"path": "x"}),
             },
         }]},
         {"role": "tool", "tool_call_id": call_id,
          "content": '{"error_code":"operational_failure","error":"failed"}'},
     ]
 
-    assert loop._failed_nested_call_keys(history) == {
-        ("read_files", '{"path":"x"}'): 2
-    }
+    # Direct native tool calls are not tracked by the invoke_tool retry mechanism
+    assert loop._failed_nested_call_keys(history) == {}

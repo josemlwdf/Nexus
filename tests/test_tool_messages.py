@@ -472,7 +472,7 @@ def test_tui_renders_compact_tool_result_cards(monkeypatch) -> None:
     """Render NEXUS tool cards while keeping tool result content private."""
     import asyncio
     from pathlib import Path
-    from textual.widgets import RichLog
+    from nexus_tui.app.ui.widgets import ConversationLog
     from nexus_tui.app.app import NexusTUI
     from nexus_tui.app.config import TUISettings
 
@@ -574,16 +574,17 @@ def test_tui_renders_compact_tool_result_cards(monkeypatch) -> None:
             app._render_job(job)
             await pilot.pause()
 
-            log = app.query_one("#log-output", RichLog)
-            assert len(log.lines) > 0
-            rendered_lines_text = " ".join(str(getattr(line, "text", line)) for line in log.lines)
+            log = app.query_one("#log-output", ConversationLog)
+            assert len(log.text) > 0
+            rendered_lines_text = log.text
             assert "read_files" in rendered_lines_text
             assert "nexus.py" in rendered_lines_text
             assert "discover_tools" in rendered_lines_text
             assert "find_files" in rendered_lines_text
             # Legacy notice records are ignored; tool results render compact
-            # NEXUS cards from their matching assistant tool calls.
+            # entries without sender labels.
             assert rendered_lines_text.count("NEXUS") >= 3
+            assert "SYSTEM" not in rendered_lines_text
             app.client = None
 
     asyncio.run(run_test())
@@ -593,7 +594,7 @@ def test_tui_synthesizes_tool_calls_when_missing_system_message(monkeypatch) -> 
     """If an assistant message had tool_calls but no system message was logged, TUI synthesizes it."""
     import asyncio
     from pathlib import Path
-    from textual.widgets import RichLog
+    from nexus_tui.app.ui.widgets import ConversationLog
     from nexus_tui.app.app import NexusTUI
     from nexus_tui.app.config import TUISettings
 
@@ -667,14 +668,16 @@ def test_tui_synthesizes_tool_calls_when_missing_system_message(monkeypatch) -> 
             app._render_job(job)
             await pilot.pause()
 
-            log = app.query_one("#log-output", RichLog)
-            rendered_lines_text = " ".join(str(getattr(line, "text", line)) for line in log.lines)
+            log = app.query_one("#log-output", ConversationLog)
+            rendered_lines_text = log.text
             assert "terminal_exec" in rendered_lines_text
             assert "pytest -v" in rendered_lines_text
             assert "read_files" in rendered_lines_text
             assert "README.md" in rendered_lines_text
-            assert "custom provider / [literal_tool]: lint.json" in rendered_lines_text
+            assert "custom provider" in rendered_lines_text
+            assert "lint.json" in rendered_lines_text
             assert rendered_lines_text.count("NEXUS") >= 3
+            assert "SYSTEM" not in rendered_lines_text
             assert "PRIVATE TEST OUTPUT" not in rendered_lines_text
             assert "PRIVATE FILE CONTENT" not in rendered_lines_text
             assert "PRIVATE LINT OUTPUT" not in rendered_lines_text
@@ -766,7 +769,7 @@ def test_tui_suppresses_question_answers_from_user(monkeypatch) -> None:
     """TUI conversation should not display answers from the user to questions."""
     import asyncio
     from pathlib import Path
-    from textual.widgets import RichLog
+    from nexus_tui.app.ui.widgets import ConversationLog
     from nexus_tui.app.app import NexusTUI
     from nexus_tui.app.config import TUISettings
 
@@ -831,8 +834,8 @@ def test_tui_suppresses_question_answers_from_user(monkeypatch) -> None:
             app._render_job(job)
             await pilot.pause()
 
-            log = app.query_one("#log-output", RichLog)
-            rendered_lines_text = " ".join(str(getattr(line, "text", line)) for line in log.lines)
+            log = app.query_one("#log-output", ConversationLog)
+            rendered_lines_text = log.text
 
             # The question is shown, while its answer remains hidden.
             assert "ask_question" in rendered_lines_text
@@ -840,8 +843,7 @@ def test_tui_suppresses_question_answers_from_user(monkeypatch) -> None:
 
             # But the user's answer ('FastAPI' as a tool response bubble) should NOT be displayed
             # Note: 'Setting up project with FastAPI...' is in the assistant message, but there shouldn't be a TOOL panel with 'FastAPI'
-            tool_panels = [line for line in log.lines if "TOOL" in str(getattr(line, "text", line))]
-            assert len(tool_panels) == 0
+            assert "TOOL" not in rendered_lines_text
 
             # The subsequent assistant content must still be rendered
             assert "Setting up project with FastAPI..." in rendered_lines_text

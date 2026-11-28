@@ -9,8 +9,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from textual.widgets import RichLog
-
 from agent_backend.app.database import (
     create_job,
     get_job,

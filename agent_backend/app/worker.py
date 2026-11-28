@@ -16,11 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent.mcp_client import MCPClientManager
-from .agent.tool_names import (
-    category_tool_rejection,
-    is_capability_category,
-    normalize_handy_coder_tool_name,
-)
+from .agent.native_tool_client import NativeToolClient
 from .database import (
     append_subagent_summary,
     consume_steering_messages,
@@ -45,7 +41,7 @@ from .database import (
     update_model_request_usage,
     update_task_context,
 )
-from .llm import update_configured_model
+from .llm import normalize_litellm_api_base, update_configured_model
 from .provider_logging import (
     provider_exception_chain,
     provider_request_context,
@@ -75,6 +71,13 @@ _ACTION_VERBS = frozenset(
         "add",
         "create",
         "move",
+        "deploy",
+        "perform",
+        "execute",
+        "build",
+        "install",
+        "configure",
+        "setup",
     }
 )
 
@@ -83,58 +86,20 @@ def _is_actionable_followup(text: str) -> bool:
     tokens = set(re.findall(r"[a-z]+", text.casefold()))
     return bool(tokens & _ACTION_VERBS)
 
-PLAN_MODE_READ_ONLY_HANDY_TOOLS = frozenset(
-    {
-        # These operations carry readOnlyHint=True in Handy Coder's registered
-        # MCP tool annotations. Unknown names remain denied by default.
-        "find_files",
-        "get_capabilities",
-        "get_tool_details",
-        "list_dir",
-        "read_files",
-        "search_text",
-    }
+_PLAN_MODE_NATIVE_READ_ONLY = frozenset(
+    {"get_capabilities", "get_tool_details", "read_files", "find_files", "list_dir", "search_text"}
 )
 
 def _deny_plan_mode_tool(_name: str, _arguments: dict[str, Any]) -> dict[str, str]:
-    """Fail closed on all Handy Coder operations in Plan mode."""
+    """Fail closed on write operations in Plan mode."""
     return {
-        "error": "Handy Coder operations are not verified read-only in Plan mode",
+        "error": "This operation is not allowed in Plan mode (read-only)",
         "error_code": "plan_mode_read_only",
     }
 
 def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) -> Any:
-    """Allow only Handy Coder operations verified read-only by its annotations."""
-    try:
-        import json
-
-        parsed = json.loads(name)
-    except (TypeError, ValueError):
-        parsed: None = None
-    if isinstance(parsed, list) and len(parsed) == 2:
-        server, proxy = parsed
-    else:
-        server, proxy = "handy-coder", name
-    if str(server).casefold() != "handy-coder":
-        return _deny_plan_mode_tool(name, arguments)
-    operation = proxy
-    nested_arguments = arguments
-    if normalize_handy_coder_tool_name(proxy) == "invoke_tool":
-        operation = arguments.get("tool_name")
-        nested_arguments = arguments.get("arguments")
-        if isinstance(nested_arguments, str):
-            try:
-                nested_arguments = json.loads(nested_arguments)
-            except (TypeError, ValueError):
-                nested_arguments: None = None
-        if not isinstance(nested_arguments, dict):
-            return {
-                "error": "Handy Coder arguments must be an object",
-                "error_code": "plan_mode_read_only",
-            }
-    if is_capability_category(operation):
-        return category_tool_rejection(str(operation).strip())
-    if operation not in PLAN_MODE_READ_ONLY_HANDY_TOOLS:
+    """Allow only read-only native tool operations in Plan mode."""
+    if name not in _PLAN_MODE_NATIVE_READ_ONLY:
         return _deny_plan_mode_tool(name, arguments)
     return client.call_tool(name, arguments)
 
@@ -265,15 +230,14 @@ class JobWorkerManager:
             self.close_conversation_mcp(job_id)
 
     def _conversation_client(self, job: dict[str, Any]) -> Any:
-        """Conversation client function."""
+        """Return a NativeToolClient for the job's workspace root."""
         with self._conversation_mcp_lock:
             client = self._conversation_mcp.get(job["id"])
             if client is None:
-                client = self.mcp_client.conversation_client(
-                    job["id"], job.get("workspace_root") or "/"
+                client = NativeToolClient(
+                    workspace_root=job.get("workspace_root") or "."
                 )
                 self._conversation_mcp[job["id"]] = client
-        client.start()
         return client
 
     def get_conversation_mcp(self, job_id: str) -> Any | None:
@@ -502,7 +466,9 @@ class JobWorkerManager:
             if entry.get("base_url"):
                 # Skip forwarding the blocked Puter gateway URL — the custom
                 # handler always uses /drivers/call and ignores api_base.
-                _base = entry["base_url"]
+                _base = normalize_litellm_api_base(
+                    provider=entry["provider"], base_url=entry["base_url"]
+                )
                 if not (
                     _puter_prov is not None
                     and _puter_prov.is_puter_blocked_base_url(_base)
@@ -724,6 +690,7 @@ class JobWorkerManager:
                 "selected_categories": categories,
                 "mcp_tools": conversation_mcp.list_tools(),
                 "mcp_tool_schemas": conversation_mcp.tool_schemas(),
+                "workspace_root": working_path,
                 "model": model,
                 "provider": provider,
                 "llm_providers": providers,
@@ -837,6 +804,10 @@ class JobWorkerManager:
             if cancel_event.is_set():
                 self._cancel_subagents(job_id)
 
+        # Per-task loop state for the zero-delta state-hash circuit breaker (Fix 3).
+        last_evaluator_state_hash: str | None = None
+        last_evaluated_task_id: str | None = None
+
         while True:
             refreshed_job = get_job(self.db_path, job_id)
             if refreshed_job is not None:
@@ -855,15 +826,15 @@ class JobWorkerManager:
                 providers = deepcopy(self.llm_providers)
                 selected_model = self.selected_model
             providers.sort(key=lambda item: item.get("id") != selected_model)
-
+            turn_start_history_len = len(history)
             result: dict[str, Any] = run_agent_loop(
                 prompt=job["prompt"],
                 history=history,
                 model=model,
                 provider=provider,
                 llm_providers=providers,
-                mcp_tools=conversation_mcp.list_tools(),
-                mcp_tool_schemas=conversation_mcp.tool_schemas(),
+                mcp_tools=conversation_mcp.list_tools(history=history),
+                mcp_tool_schemas=conversation_mcp.tool_schemas(history=history),
                 tool_executor=(
                     lambda name, args: _plan_mode_tool_executor(
                         conversation_mcp, name, args
@@ -1050,135 +1021,249 @@ class JobWorkerManager:
             contract = evaluation_job.get("goal_contract") or {}
             evaluation_task_id = result_task_id
             if status == "completed" and contract and mode == "agent":
-                from .agent.goals import configured_evaluation_entry, evaluate_goal
+                from .agent.goals import (
+                    compute_evaluator_state_hash,
+                    configured_evaluation_entry,
+                    evaluate_goal,
+                )
 
-                try:
-                    record_active_task_result(
-                        self.db_path, job_id, evaluation_task_id, result.get("output")
+                # Compute the number of tool calls this turn made.
+                turn_history = result.get("history", history)[turn_start_history_len:]
+                turn_tool_calls = sum(
+                    (
+                        len(msg.get("tool_calls") or [])
+                        if msg.get("role") == "assistant"
+                        else (1 if msg.get("role") == "tool" else 0)
                     )
-                    evaluation_entry = configured_evaluation_entry(
-                        providers, result.get("selected_model")
-                    )
-                    evaluation_api_key = evaluation_entry.get("api_key")
-                    if not evaluation_api_key and evaluation_entry.get("api_key_env"):
-                        evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
-                    evaluation = evaluate_goal(
-                        model=evaluation_entry["model"],
-                        provider=evaluation_entry["provider"],
-                        contract=contract,
-                        task_context=evaluation_job.get("task_context"),
-                        history=(
-                            result.get("history", history)[
-                                (evaluation_job.get("active_task") or {}).get(
-                                    "history_start_index", 0
-                                ) :
-                            ]
-                        ),
-                        request_recorder=lambda request: record_model_request(
-                            self.db_path,
-                            job_id,
-                            request["model"],
-                            request,
-                            input_tokens=max(
-                                1,
-                                len(
-                                    __import__("json").dumps(
-                                        request.get("messages", []), ensure_ascii=False
-                                    )
-                                )
-                                // 4,
-                            ),
-                            request_type="goal_evaluator",
-                        ),
-                        usage_recorder=lambda request_id, input_tokens, output_tokens: (
-                            update_model_request_usage(
-                                self.db_path,
-                                request_id,
-                                input_tokens=input_tokens,
-                                output_tokens=output_tokens,
-                            )
-                        ),
-                        api_key=evaluation_api_key,
-                        api_base=evaluation_entry.get("base_url"),
-                    )
-                except Exception as exc:
-                    latest_job = get_job(self.db_path, job_id) or {}
-                    if (latest_job.get("active_task") or {}).get(
-                        "id"
-                    ) != evaluation_task_id:
-                        history = latest_job.get("history", history)
-                        continue
-                    status: str = "failed"
-                    result["output"] = None
-                    result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
-                    contract["stop_reason"] = "goal_evaluation_failed"
-                    if not update_goal_contract_for_task(
+                    for msg in turn_history
+                )
+                turn_output = result.get("output")
+                has_non_empty_output = isinstance(turn_output, str) and turn_output.strip()
+
+                # Reset circuit-breaker state when the active task changes.
+                if last_evaluated_task_id != evaluation_task_id:
+                    last_evaluator_state_hash = None
+                    last_evaluated_task_id = None
+
+                # Fix 1 — Orchestrator Short-Circuit for pure conversational / zero-tool turns.
+                # Conditions: 0 tool calls, non-empty text output, no pending work / blockers /
+                # acceptance_criteria / plan in task_context, no execution evidence, objective
+                # is not an actionable follow-up.
+                tc_for_check = evaluation_job.get("task_context") or {}
+                plan_value = tc_for_check.get("plan")
+                has_plan = bool(plan_value.strip() if isinstance(plan_value, str) else plan_value)
+                _is_conversational = (
+                    turn_tool_calls == 0
+                    and has_non_empty_output
+                    and not has_plan
+                    and not tc_for_check.get("acceptance_criteria")
+                    and not tc_for_check.get("pending_work")
+                    and not tc_for_check.get("blockers")
+                    and not contract.get("pending_work")
+                    and not contract.get("blockers")
+                    and not _is_actionable_followup(contract.get("objective") or "")
+                )
+                if _is_conversational:
+                    contract["status"] = "completed"
+                    contract["stop_reason"] = None
+                    contract["criteria"] = [
+                        {**c, "status": "passed", "evidence": "Conversational short-circuit: assistant response delivered."}
+                        for c in contract.get("criteria", [])
+                    ]
+                    if update_goal_contract_for_task(
                         self.db_path, job_id, evaluation_task_id, contract
                     ):
-                        latest_job = get_job(self.db_path, job_id) or {}
-                        history = latest_job.get("history", history)
-                        continue
+                        last_evaluator_state_hash = None
+                        last_evaluated_task_id = None
+                    # skip evaluate_goal entirely
                 else:
-                    latest_job = get_job(self.db_path, job_id) or {}
-                    if (latest_job.get("active_task") or {}).get(
-                        "id"
-                    ) != evaluation_task_id:
-                        history = latest_job.get("history", history)
-                        continue
-                    contract["criteria"] = evaluation["criteria"]
-                    contract["pending_work"] = evaluation["pending_work"]
-                    contract["blockers"] = evaluation["blockers"]
-                    if evaluation["complete"]:
-                        contract["status"] = "completed"
-                        contract["stop_reason"] = None
+                    try:
+                        # Fix 3 — Zero-Delta State-Hash Circuit Breaker.
+                        current_state_hash = compute_evaluator_state_hash(
+                            contract=contract,
+                            task_context=evaluation_job.get("task_context"),
+                            history=result.get("history", history)[
+                                (evaluation_job.get("active_task") or {}).get(
+                                    "history_start_index", 0
+                                ):
+                            ],
+                        )
+                        if (
+                            last_evaluated_task_id == evaluation_task_id
+                            and current_state_hash == last_evaluator_state_hash
+                        ):
+                            # State did not change since last evaluation — do not invoke LLM.
+                            if turn_tool_calls == 0 and has_non_empty_output and not _is_actionable_followup(
+                                contract.get("objective") or ""
+                            ):
+                                # Non-actionable, non-progressing: complete cleanly.
+                                contract["status"] = "completed"
+                                contract["stop_reason"] = None
+                                contract["criteria"] = [
+                                    {**c, "status": "passed", "evidence": "Zero-delta short-circuit: assistant replied with no state change."}
+                                    for c in contract.get("criteria", [])
+                                ]
+                                update_goal_contract_for_task(
+                                    self.db_path, job_id, evaluation_task_id, contract
+                                )
+                            else:
+                                # Stall: mark blocked to prevent an infinite loop.
+                                contract.update(
+                                    status="blocked",
+                                    stop_reason="evaluator_zero_delta_stall",
+                                    blockers=["No state progress after goal evaluation retry."],
+                                )
+                                status = "blocked"
+                                update_goal_contract_for_task(
+                                    self.db_path, job_id, evaluation_task_id, contract
+                                )
+                        else:
+                            record_active_task_result(
+                                self.db_path, job_id, evaluation_task_id, result.get("output")
+                            )
+                            evaluation_entry = configured_evaluation_entry(
+                                providers, result.get("selected_model")
+                            )
+                            evaluation_api_key = evaluation_entry.get("api_key")
+                            if not evaluation_api_key and evaluation_entry.get("api_key_env"):
+                                evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
+                            task_history_for_eval = result.get("history", history)[
+                                (evaluation_job.get("active_task") or {}).get(
+                                    "history_start_index", 0
+                                ):
+                            ]
+                            evaluation = evaluate_goal(
+                                model=evaluation_entry["model"],
+                                provider=evaluation_entry["provider"],
+                                contract=contract,
+                                task_context=evaluation_job.get("task_context"),
+                                history=task_history_for_eval,
+                                turn_tool_call_count=turn_tool_calls,
+                                request_recorder=lambda request: record_model_request(
+                                    self.db_path,
+                                    job_id,
+                                    request["model"],
+                                    request,
+                                    input_tokens=max(
+                                        1,
+                                        len(
+                                            __import__("json").dumps(
+                                                request.get("messages", []), ensure_ascii=False
+                                            )
+                                        )
+                                        // 4,
+                                    ),
+                                    request_type="goal_evaluator",
+                                ),
+                                usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                                    update_model_request_usage(
+                                        self.db_path,
+                                        request_id,
+                                        input_tokens=input_tokens,
+                                        output_tokens=output_tokens,
+                                    )
+                                ),
+                                api_key=evaluation_api_key,
+                                api_base=evaluation_entry.get("base_url"),
+                            )
+                            # Update circuit-breaker state BEFORE mutating contract with eval
+                            # results, so the next loop sees the same pre-eval contract hash.
+                            last_evaluated_task_id = evaluation_task_id
+
+                            latest_job = get_job(self.db_path, job_id) or {}
+                            if (latest_job.get("active_task") or {}).get(
+                                "id"
+                            ) != evaluation_task_id:
+                                history = latest_job.get("history", history)
+                                continue
+                            contract["criteria"] = evaluation["criteria"]
+                            contract["pending_work"] = evaluation["pending_work"]
+                            contract["blockers"] = evaluation["blockers"]
+                            # Store hash AFTER contract is mutated so next loop's pre-call
+                            # hash (computed from the refreshed contract) matches it.
+                            last_evaluator_state_hash = compute_evaluator_state_hash(
+                                contract=contract,
+                                task_context=evaluation_job.get("task_context"),
+                                history=task_history_for_eval,
+                            )
+                            if evaluation["complete"]:
+                                contract["status"] = "completed"
+                                contract["stop_reason"] = None
+                                if not update_goal_contract_for_task(
+                                    self.db_path, job_id, evaluation_task_id, contract
+                                ):
+                                    latest_job = get_job(self.db_path, job_id) or {}
+                                    history = latest_job.get("history", history)
+                                    continue
+                            elif evaluation.get("awaiting_user_input"):
+                                # Fix 2 — awaiting_user_input: deliver the agent's question cleanly.
+                                contract["status"] = "completed"
+                                contract["stop_reason"] = "awaiting_user_input"
+                                if not update_goal_contract_for_task(
+                                    self.db_path, job_id, evaluation_task_id, contract
+                                ):
+                                    latest_job = get_job(self.db_path, job_id) or {}
+                                    history = latest_job.get("history", history)
+                                    continue
+                            else:
+                                blockers = evaluation.get("blockers") or []
+                                if blockers:
+                                    contract.update(
+                                        status="blocked",
+                                        stop_reason="evaluator_blocker",
+                                        blockers=blockers,
+                                    )
+                                    status = "blocked"
+                                    if not update_goal_contract_for_task(
+                                        self.db_path, job_id, evaluation_task_id, contract
+                                    ):
+                                        latest_job = get_job(self.db_path, job_id) or {}
+                                        history = latest_job.get("history", history)
+                                        continue
+                                else:
+                                    contract["status"] = "active"
+                                    if not update_goal_contract_for_task(
+                                        self.db_path, job_id, evaluation_task_id, contract
+                                    ):
+                                        latest_job = get_job(self.db_path, job_id) or {}
+                                        history = latest_job.get("history", history)
+                                        continue
+                                    history = result.get("history", history)
+                                    pending = "; ".join(
+                                        str(item) for item in contract["pending_work"] if item
+                                    )
+                                    if not pending:
+                                        pending: str = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
+                                    history.append(
+                                        {
+                                            "role": "system",
+                                            "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion.",
+                                        }
+                                    )
+                                    update_job(
+                                        self.db_path,
+                                        job_id,
+                                        status="running",
+                                        history=history,
+                                        error=None,
+                                    )
+                                    continue
+                    except Exception as exc:
+                        latest_job = get_job(self.db_path, job_id) or {}
+                        if (latest_job.get("active_task") or {}).get(
+                            "id"
+                        ) != evaluation_task_id:
+                            history = latest_job.get("history", history)
+                            continue
+                        status: str = "failed"
+                        result["output"] = None
+                        result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
+                        contract["stop_reason"] = "goal_evaluation_failed"
                         if not update_goal_contract_for_task(
                             self.db_path, job_id, evaluation_task_id, contract
                         ):
                             latest_job = get_job(self.db_path, job_id) or {}
                             history = latest_job.get("history", history)
-                            continue
-                    else:
-                        blockers = evaluation.get("blockers") or []
-                        if blockers:
-                            contract.update(
-                                status="blocked",
-                                stop_reason="evaluator_blocker",
-                                blockers=blockers,
-                            )
-                            status = "blocked"
-                            if not update_goal_contract_for_task(
-                                self.db_path, job_id, evaluation_task_id, contract
-                            ):
-                                latest_job = get_job(self.db_path, job_id) or {}
-                                history = latest_job.get("history", history)
-                                continue
-                        else:
-                            contract["status"] = "active"
-                            if not update_goal_contract_for_task(
-                                self.db_path, job_id, evaluation_task_id, contract
-                            ):
-                                latest_job = get_job(self.db_path, job_id) or {}
-                                history = latest_job.get("history", history)
-                                continue
-                            history = result.get("history", history)
-                            pending = "; ".join(
-                                str(item) for item in contract["pending_work"] if item
-                            )
-                            if not pending:
-                                pending: str = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
-                            history.append(
-                                {
-                                    "role": "system",
-                                    "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion.",
-                                }
-                            )
-                            update_job(
-                                self.db_path,
-                                job_id,
-                                status="running",
-                                history=history,
-                                error=None,
-                            )
                             continue
             elif status == "awaiting_input" and contract:
                 contract.update(
@@ -1256,22 +1341,6 @@ class JobWorkerManager:
                 try:
                     tool_name = message.get("name")
                     arguments = message.get("arguments", {})
-                    if (
-                        normalize_handy_coder_tool_name(tool_name) == "invoke_tool"
-                        and isinstance(arguments, dict)
-                        and arguments.get("tool_name") == "manage_execution_registry"
-                    ):
-                        tool_name: str = "manage_execution_registry"
-                        nested_args = arguments.get("arguments")
-                        if isinstance(nested_args, dict):
-                            arguments = nested_args
-                        elif isinstance(nested_args, str):
-                            try:
-                                parsed = json.loads(nested_args)
-                                if isinstance(parsed, dict):
-                                    arguments = parsed
-                            except Exception:
-                                pass
                     if (
                         tool_name == "manage_execution_registry"
                         and db_path

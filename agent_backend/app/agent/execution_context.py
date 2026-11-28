@@ -23,13 +23,11 @@ _CORE_TOOLS = {
     "update_task_context",
     "get_capabilities",
     "get_tool_details",
-    "invoke_tool",
     "change_mode",
     "set_thinking_level",
     "manage_execution_registry",
-    "mcp_handy_coder_get_capabilities",
-    "mcp_handy_coder_get_tool_details",
-    "mcp_handy_coder_invoke_tool",
+    "mcp_nexus_native_get_capabilities",
+    "mcp_nexus_native_get_tool_details",
 }
 _STOP_WORDS = {
     "about",

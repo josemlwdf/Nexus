@@ -6,6 +6,7 @@ import json
 from typing import Any
 import pytest
 
+from agent_backend.app.agent import context as agent_context
 from agent_backend.app.agent import loop
 from agent_backend.app.agent.loop import (
     ConversationIntegrityError,
@@ -278,7 +279,9 @@ class TestInteractionAwareWindow:
             {"role": "user", "content": "Current objective"},
             {"role": "assistant", "content": "Current reply"},
         ]
-        monkeypatch.setattr(loop, "token_counter", lambda **kwargs: len(kwargs["messages"]))
+        tc = lambda **kwargs: len(kwargs["messages"])
+        monkeypatch.setattr(loop, "token_counter", tc)
+        monkeypatch.setattr(agent_context, "token_counter", tc)
         trimmed = _messages_within_context_limit(
             model="test", messages=messages, limit=2
         )
@@ -448,7 +451,7 @@ class TestEndToEndIntegrity:
                             "message": {
                                 "role": "assistant",
                                 "tool_calls": [
-                                    _tool_call("huge_call_1", "invoke_tool", {"tool_name": "fetch_huge", "arguments": {}})
+                                    _tool_call("huge_call_1", "mcp_nexus_native_fetch_huge", {})
                                 ],
                             }
                         }
@@ -461,6 +464,7 @@ class TestEndToEndIntegrity:
         result = run_agent_loop(
             prompt="Fetch huge data and analyze",
             history=[],
+            mcp_tools=["fetch_huge"],
             tool_executor=lambda name, args: huge_content,
             tool_result_preview_chars=2000,
         )

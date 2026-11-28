@@ -12,7 +12,7 @@ import json
 from typing import Any
 
 from rich.text import Text
-from textual.widgets import Label, ListView, RichLog
+from textual.widgets import Label, ListView
 
 from ..shared import (
     ERROR_COLOR,
@@ -23,6 +23,7 @@ from ..shared import (
     format_model_display_name,
 )
 from .widgets import (
+    ConversationLog,
     CopyMessageItem,
     ModelItem,
     PromptTextArea,
@@ -164,7 +165,7 @@ class NexusHandlersMixin:
 
     async def _show_available_models(self) -> None:
         """Fetch and show selectable models, reporting endpoint failures in the log."""
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         try:
             payload = await self._fetch_available_models()
             models = payload.get("models", [])
@@ -272,7 +273,7 @@ class NexusHandlersMixin:
             self._last_failed_prompt = prompt if prompt else None
             self._last_context_window_error_job_id = None
 
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         try:
             payload = await self._fetch_available_models()
             models = payload.get("models", [])
@@ -324,7 +325,7 @@ class NexusHandlersMixin:
         if job_id in self._retrying_job_ids:
             return
         self._retrying_job_ids.add(job_id)
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         try:
             assert self.client is not None
             response = await self.client.post(f"/jobs/{job_id}/retry")
@@ -366,7 +367,7 @@ class NexusHandlersMixin:
             self._focus_prompt()
             return
 
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         log.write(
             f"[{STATUS_COLOR}]Retrying last failed prompt with updated model..."
             f"[/{STATUS_COLOR}]",
@@ -489,7 +490,7 @@ class NexusHandlersMixin:
                     self._pending_question_job_id = None
                     self.query_one("#question-panel", QuestionPanel).display = False
             else:
-                self.query_one("#log-output", RichLog).write(
+                self.query_one("#log-output", ConversationLog).write(
                     f"[{ERROR_COLOR}]Question cancellation failed:[/{ERROR_COLOR}] {exc}",
                     scroll_end=False,
                 )
@@ -508,7 +509,7 @@ class NexusHandlersMixin:
         """Send question answer function."""
         self._busy = True
         self._pending_prompt_scroll = True
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         log.call_after_refresh(self._scroll_log_to_bottom, log)
         try:
             updated = await self._respond_to_job(job_id, answer)
@@ -516,7 +517,7 @@ class NexusHandlersMixin:
             self._upsert_job(updated)
             self._render_job(updated)
         except Exception as exc:
-            log = self.query_one("#log-output", RichLog)
+            log = self.query_one("#log-output", ConversationLog)
             log.write(
                 f"[{ERROR_COLOR}]Question response failed:[/{ERROR_COLOR}] {exc}",
                 scroll_end=False,
@@ -564,7 +565,7 @@ class NexusHandlersMixin:
 
     def _write_system_message(self, content: Text) -> None:
         """Show command output until the conversation receives another message."""
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         job = self.jobs.get(self.active_job_id or "")
         if job is not None:
             # Rebuild from the transcript so repeated commands replace their
@@ -579,15 +580,11 @@ class NexusHandlersMixin:
     def _render_system_message(
         self, content: Text, *, scroll_to_bottom: bool = False
     ) -> None:
-        """Write one system-role panel without changing stored conversation state."""
-        message = Text()
-        message.append("SYSTEM", style=f"{GOLD_COLOR} bold")
-        message.append("\n\n")
-        message.append_text(content)
-        log = self.query_one("#log-output", RichLog)
+        """Write one system-role message without changing stored conversation state."""
+        log = self.query_one("#log-output", ConversationLog)
         self._write_log_message(
             log,
-            message,
+            content,
             scroll_end=scroll_to_bottom,
             style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
         )

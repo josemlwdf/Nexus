@@ -19,7 +19,6 @@ from textual.widgets import (
     Button,
     Label,
     ListView,
-    RichLog,
     TextArea,
 )
 
@@ -28,11 +27,15 @@ from .http.client import NexusHttpMixin
 from .shared import (
     ERROR_COLOR,
     HIGHLIGHT,
+    MUTED_COLOR,
     STATUS_COLOR,
     ConversationEntry,
     JobState,
     # Backward-compat re-exports consumed by existing tests
+    filter_conversation_entries,
+    filter_slash_commands,
     format_model_display_name,
+    highlight,
     is_slash_command,
 )
 from .ui.handlers import NexusHandlersMixin
@@ -42,6 +45,7 @@ from .ui.screens import (
 )
 from .ui.widgets import (
     ConfirmationPanel,
+    ConversationLog,
     CopyMessageItem,
     InlineTextInputPanel,
     JobItem,
@@ -259,6 +263,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         asyncio.create_task(self._initialize_backend_state())
         self._update_status_hints()
         self._refresh_mode_label()
+        self._update_working_dir_indicator(None)
 
         command_input = self._safe_query_one("#command-input", PromptTextArea)
         if command_input is not None:
@@ -298,11 +303,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._selected_model_loaded = True
             label = self.query_one("#answer-model", Label)
             if self._selected_model_name:
-                label.update(f" ({escape(self._selected_model_name)})")
-                label.styles.display = "block"
+                label.update(
+                    f"[{MUTED_COLOR}]model:[/] [{highlight}]{escape(self._selected_model_name)}[/]"
+                )
             else:
-                label.update("")
-                label.styles.display = "none"
+                label.update(f"[{MUTED_COLOR}]model: —[/]")
         except Exception:
             pass
 
@@ -376,12 +381,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._upsert_job(updated)
             self._render_job(updated)
             self._start_progress_listener(job_id)
-            self.query_one("#log-output", RichLog).write(
+            self.query_one("#log-output", ConversationLog).write(
                 f"[{STATUS_COLOR}]Steered the active session.[/{STATUS_COLOR}]",
                 scroll_end=False,
             )
         except Exception as exc:
-            self.query_one("#log-output", RichLog).write(
+            self.query_one("#log-output", ConversationLog).write(
                 f"[{ERROR_COLOR}]Could not steer active session:[/{ERROR_COLOR}] {exc}",
                 scroll_end=False,
             )
@@ -603,7 +608,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     async def _submit_text(self, text: str) -> None:
         """Create a new job, respond to awaiting-input, or run slash commands."""
         self._busy = True
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
 
         try:
             if self._doctor_prompt_pending and not is_slash_command(text):
@@ -796,7 +801,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._update_status_hints()
             self._focus_prompt_if_no_interactive_panel()
 
-    async def _run_doctor(self, prompt: str, log: RichLog) -> None:
+    async def _run_doctor(self, prompt: str, log: ConversationLog) -> None:
         """Submit a diagnostic prompt and display the doctor result or API error."""
         try:
             payload = await self.doctor(prompt)
@@ -865,7 +870,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             response.raise_for_status()
             await self._fetch_and_store_job(job_id)
         except Exception as exc:
-            self.query_one("#log-output", RichLog).write(
+            self.query_one("#log-output", ConversationLog).write(
                 f"[{ERROR_COLOR}]Could not stop session:[/{ERROR_COLOR}] {exc}",
                 scroll_end=False,
             )
@@ -995,7 +1000,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         job_ids = result.get("job_ids", [])
         if not isinstance(job_ids, list) or not job_ids:
             return
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         deleted: list[str] = []
         for job_id in job_ids:
             try:
@@ -1018,6 +1023,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         if self.active_job_id in deleted:
             self.active_job_id = None
             log.clear()
+            cli_header = self._safe_query_one("#cli-header", Label)
+            if cli_header is not None:
+                cli_header.update("")
+                cli_header.styles.display = "none"
+            self._update_context_indicator(None)
+            self._update_working_dir_indicator(None)
         self._render_job_list()
         self._update_status_hints()
         log.write(
@@ -1050,6 +1061,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             pass
         self._update_status_hints()
         self._update_context_indicator(None)
+        self._update_working_dir_indicator(None)
+        cli_header = self._safe_query_one("#cli-header", Label)
+        if cli_header is not None:
+            cli_header.update("")
+            cli_header.styles.display = "none"
 
 def main() -> None:
     """Run the TUI app."""

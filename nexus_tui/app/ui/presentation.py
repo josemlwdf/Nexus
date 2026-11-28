@@ -7,14 +7,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from rich import box
 from rich.markup import escape
-from rich.panel import Panel
 from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import Label, ListView, RichLog
+from textual.widgets import Label, ListView
 
 from agent_backend.app.agent.tool_messages import format_tool_usage_system_message
 
@@ -36,6 +34,7 @@ from ..shared import (
 from .markdown import render_markdown_to_text
 from .widgets import (
     ConfirmationPanel,
+    ConversationLog,
     InlineTextInputPanel,
     JobItem,
     PromptTextArea,
@@ -63,38 +62,43 @@ class NexusPresentation(App):
 
     def _write_log_message(
         self,
-        log: RichLog,
+        log: ConversationLog,
         message: str | Text,
         *,
         scroll_end: bool = False,
         style: str | None = None,
     ) -> None:
-        """Write a bordered message to the conversation log."""
-        renderable = Text.from_markup(message) if isinstance(message, str) else message
-        log.write(
-            Panel(
-                renderable,
-                box=box.ROUNDED,
-                border_style=STATUS_COLOR,
-                padding=(0, 1),
-                style=style or "",
-                expand=True,
-            ),
-            scroll_end=scroll_end,
-        )
+        """Write a message to the conversation log as plain text."""
+        if isinstance(message, str):
+            try:
+                plain = Text.from_markup(message).plain
+            except Exception:
+                plain = message
+        elif isinstance(message, Text):
+            plain = message.plain
+        else:
+            plain = str(message)
+        log.write(plain, scroll_end=scroll_end)
 
     def compose(self) -> ComposeResult:
         """Compose TUI layout."""
         with Horizontal(id="topbar"):
             yield Label("NEXUS", id="brand-name")
             yield Label("AGENT CONTROL", id="brand-subtitle")
+            with Vertical(id="topbar-session-info"):
+                with Horizontal(id="topbar-session-row"):
+                    yield Label("", id="answer-model")
+                    with Vertical(id="token-indicators"):
+                        yield Label("", id="context-indicator")
+                        yield Label("", id="session-token-indicator")
+                yield Label("", id="working-dir")
             yield Label("Connecting", id="connection-status")
         with Horizontal(id="workspace"):
             with Vertical(id="sidebar"):
                 yield Label("SESSIONS 00", id="jobs-heading")
                 yield ListView(id="job-list")
             with Vertical(id="main-pane"):
-                yield Label("Select a session or start a new task", id="cli-header")
+                yield Label("", id="cli-header")
                 yield Label("─" * 72, id="cli-divider")
                 yield InlineTextInputPanel(id="inline-text-input")
                 yield ConfirmationPanel(id="confirmation-panel")
@@ -121,14 +125,10 @@ class NexusPresentation(App):
                     id="copy-message-hints",
                 )
                 yield QuestionPanel(id="question-panel")
-                yield RichLog(id="log-output", highlight=True, markup=True, wrap=True)
+                yield ConversationLog(id="log-output")
                 with Vertical(id="prompt-box"):
                     with Horizontal():
                         yield Label("PROMPT", id="prompt-heading")
-                        yield Label("", id="answer-model")
-                        with Vertical(id="token-indicators"):
-                            yield Label("", id="context-indicator")
-                            yield Label("", id="session-token-indicator")
                         yield Label("NORMAL MODE", id="prompt-mode")
                     with Horizontal(id="prompt-input-region"):
                         yield PromptTextArea("", id="command-input")
@@ -195,35 +195,26 @@ class NexusPresentation(App):
         self._refresh_mode_label()
         if getattr(self, "_log_view_mode", "conversation") != "conversation":
             return
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         title = self.query_one("#cli-header", Label)
-        title_text = (
-            f"{escape(job.id[:8])}    [{self._job_status_color(job.status)}]"
-            f" {escape(job.status.replace('_', ' ').upper())}[/]"
-            + (
-                f"    [{STATUS_COLOR}]WAITING FOR CHILDREN[/]"
-                if job.status == "running"
-                and job.parent_status == "waiting_for_children"
-                else ""
-            )
-        )
         goal = job.goal if isinstance(job.goal, dict) else {}
-        for progress_line in goal_progress_lines(goal):
-            title_text += f"\n[dim]{escape(progress_line)}[/dim]"
-        title.update(title_text)
+        progress_lines = goal_progress_lines(goal)
+        if progress_lines:
+            title.update("\n".join(escape(line) for line in progress_lines))
+            title.styles.display = "block"
+        else:
+            title.update("")
+            title.styles.display = "none"
         # This label represents the configured model for the next prompt. It
         # must not be reset to the model recorded on an older assistant reply.
         model_name = format_model_display_name(self._selected_model_name)
         model_label = self.query_one("#answer-model", Label)
         if model_name:
             model_label.update(
-                f"[{TEXT_COLOR}] ([/][{highlight}]{escape(model_name)}[/]"
-                f"[{TEXT_COLOR}])[/]"
+                f"[{MUTED_COLOR}]model:[/] [{highlight}]{escape(model_name)}[/]"
             )
-            model_label.styles.display = "block"
         else:
-            model_label.update("")
-            model_label.styles.display = "none"
+            model_label.update(f"[{MUTED_COLOR}]model: —[/]")
         previous_scroll_y = log.scroll_y
         is_new_displayed_job = job.id != self._displayed_job_id
         scroll_messages: list = [
@@ -293,6 +284,7 @@ class NexusPresentation(App):
         )
         self._pending_prompt_scroll = False
         log.clear()
+        log.begin_batch()
         history = job.history
 
         tool_calls: dict[str, dict[str, Any]] = {}
@@ -317,7 +309,6 @@ class NexusPresentation(App):
             if not tool_group:
                 return
             grouped = Text()
-            grouped.append("SYSTEM\n", style=f"{GOLD_COLOR} bold")
             for index, line in enumerate(tool_group):
                 if index:
                     grouped.append("\n")
@@ -362,7 +353,6 @@ class NexusPresentation(App):
                     if not isinstance(question_text, str) or not question_text:
                         continue
                     question_message = Text()
-                    question_message.append("SYSTEM\n", style=f"{GOLD_COLOR} bold")
                     question_message.append("ask_question: ", style=f"{highlight} bold")
                     question_message.append(question_text, style=TEXT_COLOR)
                     self._write_log_message(
@@ -410,18 +400,6 @@ class NexusPresentation(App):
                 event = tool_events.get(call_id, {})
                 if event.get("status") in {"ERROR", "SUCCESS"}:
                     failed = event["status"] == "ERROR"
-                error_count = (
-                    result_data.get("error_count")
-                    if failed and isinstance(result_data, dict)
-                    else None
-                )
-                marker = (
-                    f"✗ ERROR ({error_count})"
-                    if failed and error_count is not None
-                    else "✗ ERROR"
-                    if failed
-                    else "✓ SUCCESS"
-                )
                 call = tool_calls.get(call_id, {})
                 function = call.get("function") or {}
                 function_name = str(event.get("name") or function.get("name") or "tool")
@@ -439,6 +417,7 @@ class NexusPresentation(App):
                 except (TypeError, ValueError):
                     arguments: dict = {}
                 message = Text()
+                message.append("● ", style=ERROR_COLOR if failed else highlight)
                 usage = format_tool_usage_system_message(
                     function_name,
                     arguments if isinstance(arguments, dict) else {},
@@ -448,11 +427,6 @@ class NexusPresentation(App):
                         message.append_text(Text.from_markup(usage))
                     except Exception:
                         message.append(usage, style=TEXT_COLOR)
-                    message.append("  ")
-                message.append(
-                    marker,
-                    style=f"{ERROR_COLOR if failed else STATUS_COLOR} bold",
-                )
                 tool_group.append(message)
                 continue
 
@@ -474,31 +448,10 @@ class NexusPresentation(App):
             reasoning = item.get("reasoning_content") if role == "assistant" else None
             if not content and not (isinstance(reasoning, str) and reasoning):
                 continue
-            label = self._display_role(role).upper()
-            color = (
-                highlight
-                if role == "user"
-                else STATUS_COLOR
-                if role == "assistant"
-                else GOLD_COLOR
-                if role == "system"
-                else MUTED_COLOR
-            )
             message = Text()
-            message.append(label, style=f"{color} bold")
-            item_model = item.get("model") if role == "assistant" else None
-            item_provider = item.get("provider") if role == "assistant" else None
-            display_model = format_model_display_name(
-                item_model if isinstance(item_model, str) else None,
-                provider=item_provider if isinstance(item_provider, str) else None,
-            )
-            if role == "assistant" and display_model:
-                message.append(" (", style=TEXT_COLOR)
-                message.append(display_model, style=highlight)
-                message.append(")", style=TEXT_COLOR)
-            message.append("\n")
             if role == "assistant":
                 if content:
+                    message.append("● ", style=TEXT_COLOR)
                     message.append_text(render_markdown_to_text(str(content)))
                 elif isinstance(reasoning, str) and reasoning:
                     message.append_text(render_markdown_to_text(reasoning))
@@ -507,6 +460,9 @@ class NexusPresentation(App):
                     message.append_text(Text.from_markup(str(content)))
                 except Exception:
                     message.append(str(content), style=TEXT_COLOR)
+            elif role == "user":
+                message.append("> ", style=MUTED_COLOR)
+                message.append(str(content), style=TEXT_COLOR)
             else:
                 message.append(str(content), style=TEXT_COLOR)
 
@@ -537,16 +493,8 @@ class NexusPresentation(App):
         if transient_output is not None:
             self._render_system_message(transient_output, scroll_to_bottom=False)
         if job.status in {"queued", "running"}:
-            generating_model = (
-                format_model_display_name(self._selected_model_name) or "model"
-            )
             dots = "." * (self._generating_frame + 1)
-            message = Text()
-            message.append("NEXUS", style=f"{STATUS_COLOR} bold")
-            message.append(" (", style=TEXT_COLOR)
-            message.append(f"{generating_model}", style=highlight)
-            message.append(")\n\n", style=TEXT_COLOR)
-            message.append(f"Generating{dots}", style=TEXT_COLOR)
+            message = Text(f"Generating{dots}", style=TEXT_COLOR)
             self._write_log_message(
                 log,
                 message,
@@ -559,7 +507,9 @@ class NexusPresentation(App):
                 f"[{ERROR_COLOR}][bold]Error:[/bold] "
                 f"{escape(str(job.error))}[/{ERROR_COLOR}]",
                 scroll_end=False,
+                style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
             )
+        log.end_batch()
         self._render_question_panel(job)
         self._displayed_job_id = job.id
         self._rendered_scroll_messages = scroll_messages
@@ -570,6 +520,7 @@ class NexusPresentation(App):
             log.call_after_refresh(self._restore_log_scroll, log, previous_scroll_y)
         self._update_status_hints()
         self._update_context_indicator(job)
+        self._update_working_dir_indicator(job)
 
     def _show_inline_text_input(
         self, title: str, placeholder: str, value: str = ""
@@ -589,14 +540,14 @@ class NexusPresentation(App):
             self._focus_prompt()
 
     @staticmethod
-    def _scroll_log_to_bottom(log: RichLog) -> None:
+    def _scroll_log_to_bottom(log: ConversationLog) -> None:
         """Scroll to the newest log content."""
-        log.scroll_to(y=log.max_scroll_y, animate=False, force=True)
+        log.move_cursor_to_end()
 
     @staticmethod
-    def _restore_log_scroll(log: RichLog, scroll_y: int) -> None:
+    def _restore_log_scroll(log: ConversationLog, scroll_y: int) -> None:
         """Preserve the reader's position after rebuilding an unchanged transcript."""
-        log.scroll_to(y=scroll_y, animate=False, force=True)
+        log.scroll_to(y=scroll_y, animate=False)
 
     @staticmethod
     def _job_status_color(status: str) -> str:
@@ -636,6 +587,18 @@ class NexusPresentation(App):
             return max(1, len(_json.dumps(history, ensure_ascii=False)) // 4)
         except Exception:
             return 0
+
+    def _update_working_dir_indicator(self, job: JobState | None = None) -> None:
+        """Display the active session working directory or TUI startup directory."""
+        label = self._safe_query_one("#working-dir", Label)
+        if label is None:
+            return
+        working_dir = (
+            job.working_directory
+            if job is not None and job.working_directory
+            else self.startup_directory
+        )
+        label.update(f"[{MUTED_COLOR}]dir: {escape(working_dir)}[/]")
 
     def _update_context_indicator(self, job: JobState | None = None) -> None:
         """Refresh the context-window usage label in the prompt box."""

@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from agent_backend.app.agent import context as agent_context
 from agent_backend.app.agent import loop
 from agent_backend.app.agent.loop import (
     AWAITING_INPUT_MARKER,
@@ -103,8 +104,8 @@ def _tool_attempt(call_id: str, name: str, arguments: dict, result: dict) -> lis
         {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)},
     ]
 
-def test_prune_superseded_attempts_by_success_or_duplicate_arguments() -> None:
-    """Test prune superseded attempts by success or duplicate arguments function."""
+def test_prune_superseded_attempts_requires_same_effective_arguments() -> None:
+    """A success only supersedes an identical operation and argument set."""
     history: list = [{"role": "user", "content": "work"}]
     history += _tool_attempt(
         "failed-old", "read_files", {"path": "a"}, {"error": "missing"}
@@ -134,9 +135,9 @@ def test_prune_superseded_attempts_by_success_or_duplicate_arguments() -> None:
     retained_ids: set = {
         item.get("tool_call_id") for item in pruned if item.get("role") == "tool"
     }
-    assert retained_ids == {"other-tool", "different-args", "same-old", "same-new"}
+    assert retained_ids == {"failed-old", "other-tool", "different-args", "same-old", "same-new"}
     assert history == original
-    assert not any(
+    assert any(
         call.get("id") == "failed-old"
         for item in pruned
         if item.get("role") == "assistant"
@@ -164,20 +165,20 @@ def test_prune_retains_failures_until_success_and_resets_on_success() -> None:
     assert loop._consecutive_tool_failures(history, "read_files") == 2
     assert loop._consecutive_tool_failures(history, "search_text") == 1
 
-    # Once a successful read_files call is performed, all older failures for read_files are pruned
+    # Different read arguments are distinct operations and preserve failures.
     history += _tool_attempt("a3", "read_files", {"path": "c"}, {"content": "ok"})
     pruned_after_success = loop._prune_superseded_tool_attempts(history)
     assert {
         item.get("tool_call_id")
         for item in pruned_after_success
         if item.get("role") == "tool"
-    } == {"b1", "a3"}
+    } == {"a1", "a2", "b1", "a3"}
     assert loop._consecutive_tool_failures(history, "read_files") == 0
 
 def test_success_resets_consecutive_tool_failure_count() -> None:
     """Test success resets consecutive tool failure count function."""
     history = _tool_attempt("a1", "read_files", {}, {"error": "one", "error_count": 1})
-    history += _tool_attempt("a2", "read_files", {"retry": True}, {"content": "ok"})
+    history += _tool_attempt("a2", "read_files", {}, {"content": "ok"})
 
     assert loop._consecutive_tool_failures(history, "read_files") == 0
     pruned = loop._prune_superseded_tool_attempts(history)
@@ -207,7 +208,7 @@ def test_prune_duplicate_tool_calls_keeps_latest_result() -> None:
 def test_prune_unwraps_invoke_tool_and_cleans_failures_after_successful_commit() -> (
     None
 ):
-    """Old failed calls for git_manage and invoke_tool wrapper errors are removed on commit success."""
+    """Distinct Git failures survive a later commit while exact duplicates prune."""
     messages: list = [
         {"role": "user", "content": "commit my changes"},
         # 1. Incorrect invoke_tool arguments (wrapper failure)
@@ -426,12 +427,11 @@ def test_prune_unwraps_invoke_tool_and_cleans_failures_after_successful_commit()
     retained_tool_ids: set = {
         item.get("tool_call_id") for item in pruned if item.get("role") == "tool"
     }
-    # c1 (invoke_tool error), c2 (staging args), c3 (staging timeout), c5 (commit msg) are pruned because git commit / invoke_tool succeeded.
-    # c4 (terminal_exec error) is KEPT because terminal_exec hasn't succeeded.
-    # c6 (successful commit) is KEPT.
+    # c1 through c5 are operation-distinct failures and remain durable context.
+    # c6 (successful commit) is kept.
     # c7 is pruned because c8 is a duplicate call with identical parameters.
     # c8 is KEPT (latest status).
-    assert retained_tool_ids == {"c4", "c6", "c8"}
+    assert retained_tool_ids == {"c1", "c2", "c3", "c4", "c5", "c6", "c8"}
 
 def test_agent_loop_persists_consecutive_failure_count_in_tool_results(
     monkeypatch,
@@ -536,14 +536,14 @@ def test_agent_request_prunes_history_without_mutating_stored_messages(
     request_ids: set = {
         item.get("tool_call_id") for item in requests[0] if item.get("role") == "tool"
     }
-    assert request_ids == {"new"}
+    assert request_ids == {"old", "new"}
     assistant_calls: list = [
         call.get("id")
         for item in requests[0]
         if item.get("role") == "assistant"
         for call in item.get("tool_calls", [])
     ]
-    assert assistant_calls == ["new"]
+    assert assistant_calls == ["old", "new"]
 
 def test_run_agent_loop_records_model_for_provider_generated_messages(
     monkeypatch,
@@ -621,7 +621,7 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
         history=[{"role": "user", "content": "hello"}],
         model="gpt-x",
         provider="openai",
-        mcp_tools=["invoke_tool", "get_tool_details", "get_capabilities"],
+        mcp_tools=["get_capabilities"],
         is_parent_agent=False,
     )
 
@@ -632,9 +632,7 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     # Tool selection can omit MCP proxies when the task does not need them.
     assert set(function_names).issubset(
         {
-            "mcp_handy_coder_get_capabilities",
-            "mcp_handy_coder_get_tool_details",
-            "mcp_handy_coder_invoke_tool",
+            "mcp_nexus_native_get_capabilities",
         }
     )
     assert "manage_execution_registry" not in function_names
@@ -642,10 +640,10 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
 
     assert "after task execution has begun" in TASK_CONTEXT_TOOL_DESCRIPTION
 
-def test_agent_keeps_handy_coder_proxies_on_initial_and_followup_requests(
+def test_agent_keeps_native_tools_on_initial_and_followup_requests(
     monkeypatch,
 ) -> None:
-    """Test agent keeps handy coder proxies on initial and followup requests function."""
+    """Native tools are present on both initial and followup provider requests."""
     requests: list = []
 
     def fake_completion(**kwargs) -> dict:
@@ -662,7 +660,7 @@ def test_agent_keeps_handy_coder_proxies_on_initial_and_followup_requests(
                                     "id": "capabilities",
                                     "type": "function",
                                     "function": {
-                                        "name": "mcp_handy_coder_get_capabilities",
+                                        "name": "mcp_nexus_native_get_capabilities",
                                         "arguments": "{}",
                                     },
                                 }
@@ -677,14 +675,12 @@ def test_agent_keeps_handy_coder_proxies_on_initial_and_followup_requests(
     result = run_agent_loop(
         prompt="Summarize a short poem.",
         history=[{"role": "user", "content": "Summarize a short poem."}],
-        mcp_tools=["invoke_tool", "get_tool_details", "get_capabilities"],
+        mcp_tools=["get_capabilities"],
         tool_executor=lambda *_args: {"capabilities": []},
     )
 
     expected: set = {
-        "mcp_handy_coder_get_capabilities",
-        "mcp_handy_coder_get_tool_details",
-        "mcp_handy_coder_invoke_tool",
+        "mcp_nexus_native_get_capabilities",
     }
     assert result["status"] == "completed"
     assert len(requests) == 2
@@ -692,10 +688,10 @@ def test_agent_keeps_handy_coder_proxies_on_initial_and_followup_requests(
         sent: set = {item["function"]["name"] for item in request["tools"]}
         assert expected <= sent
 
-def test_agent_preserves_discovered_handy_coder_schemas_through_filtering(
+def test_agent_preserves_discovered_native_schemas_through_filtering(
     monkeypatch,
 ) -> None:
-    """Test agent preserves discovered handy coder schemas through filtering function."""
+    """Native tool schemas passed via mcp_tool_schemas are preserved in the provider request."""
     observed: dict = {}
 
     def fake_completion(**kwargs) -> dict:
@@ -704,27 +700,20 @@ def test_agent_preserves_discovered_handy_coder_schemas_through_filtering(
         return {"choices": [{"message": {"content": "done"}}]}
 
     monkeypatch.setattr(loop, "completion", fake_completion)
-    invoke_schema: dict = {
+    cap_schema: dict = {
         "type": "object",
-        "properties": {
-            "tool_name": {"type": "string"},
-            "arguments": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-            },
-        },
-        "required": ["tool_name", "arguments"],
+        "properties": {"category": {"type": "string"}},
     }
     schemas: list = [
         {
-            "server": "handy-coder",
+            "server": "nexus-native",
             "name": name,
             "tool_id": name,
-            "inputSchema": invoke_schema
-            if name == "invoke_tool"
+            "inputSchema": cap_schema
+            if name == "get_capabilities"
             else {"type": "object", "properties": {}},
         }
-        for name in ("get_capabilities", "get_tool_details", "invoke_tool")
+        for name in ("get_capabilities", "get_tool_details")
     ]
     result = run_agent_loop(
         prompt="Summarize a short poem.",
@@ -737,14 +726,13 @@ def test_agent_preserves_discovered_handy_coder_schemas_through_filtering(
         item["function"]["name"]: item["function"] for item in observed["tools"]
     }
     assert {
-        "mcp_handy_coder_get_capabilities",
-        "mcp_handy_coder_get_tool_details",
-        "mcp_handy_coder_invoke_tool",
+        "mcp_nexus_native_get_capabilities",
+        "mcp_nexus_native_get_tool_details",
     } <= functions.keys()
-    assert functions["mcp_handy_coder_invoke_tool"]["parameters"] == invoke_schema
+    assert functions["mcp_nexus_native_get_capabilities"]["parameters"] == cap_schema
 
-def test_plan_mode_handy_coder_exposure_is_unchanged(monkeypatch) -> None:
-    """Test plan mode handy coder exposure is unchanged function."""
+def test_plan_mode_native_tool_exposure(monkeypatch) -> None:
+    """Plan mode exposes native tools alongside search_repository and generate_plan."""
     observed: dict = {}
     monkeypatch.setattr(
         loop,
@@ -756,12 +744,12 @@ def test_plan_mode_handy_coder_exposure_is_unchanged(monkeypatch) -> None:
     )
     schemas: list = [
         {
-            "server": "handy-coder",
+            "server": "nexus-native",
             "name": name,
             "tool_id": name,
             "inputSchema": {"type": "object", "properties": {}},
         }
-        for name in ("get_capabilities", "get_tool_details", "invoke_tool")
+        for name in ("get_capabilities", "get_tool_details")
     ]
 
     result = run_agent_loop(
@@ -774,9 +762,8 @@ def test_plan_mode_handy_coder_exposure_is_unchanged(monkeypatch) -> None:
     assert result["status"] == "completed"
     names: set = {item["function"]["name"] for item in observed["tools"]}
     assert {
-        "mcp_handy_coder_get_capabilities",
-        "mcp_handy_coder_get_tool_details",
-        "mcp_handy_coder_invoke_tool",
+        "mcp_nexus_native_get_capabilities",
+        "mcp_nexus_native_get_tool_details",
         "search_repository",
         "generate_plan",
     } <= names
@@ -794,18 +781,15 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     result = run_agent_loop(
         prompt="coordinate",
         history=[{"role": "user", "content": "coordinate"}],
-        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
         mcp_tool_schemas=[
-            {"server": "handy-coder", "name": name, "tool_id": name}
-            for name in ("invoke_tool", "get_capabilities", "get_tool_details")
+            {"server": "nexus-native", "name": "get_capabilities", "tool_id": "get_capabilities"}
         ],
         is_parent_agent=True,
-        handy_coder_categories=["file_management", "build_test"],
     )
     assert result["status"] == "completed"
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
-        "mcp_handy_coder_get_capabilities",
+        "mcp_nexus_native_get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
     ]
@@ -1597,7 +1581,7 @@ def test_child_agent_has_native_tools_but_no_delegation(monkeypatch) -> None:
     run_agent_loop(
         prompt="child task",
         history=[{"role": "user", "content": "child task"}],
-        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
+        mcp_tools=["get_capabilities"],
         is_parent_agent=False,
     )
     names: list = [item["function"]["name"] for item in observed["tools"]]
@@ -1654,7 +1638,7 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
                                     "id": "call-shared",
                                     "type": "function",
                                     "function": {
-                                        "name": "invoke_tool",
+                                        "name": "mcp_nexus_native_get_capabilities",
                                         "arguments": "{}",
                                     },
                                 }
@@ -1673,20 +1657,10 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
     }
     schemas: list = [
         {
-            "server": "handy-coder",
-            "name": "invoke_tool",
-            "tool_id": '["handy-coder","invoke_tool"]',
-            "inputSchema": shared_schema,
-        },
-        {
-            "server": "handy-coder",
+            "server": "nexus-native",
             "name": "get_capabilities",
-            "tool_id": '["handy-coder","get_capabilities"]',
-        },
-        {
-            "server": "handy-coder",
-            "name": "get_tool_details",
-            "tool_id": '["handy-coder","get_tool_details"]',
+            "tool_id": "get_capabilities",
+            "inputSchema": shared_schema,
         },
     ]
 
@@ -1698,20 +1672,19 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
             tool_calls.append((name, args)) or {"ok": True}
         ),
         is_parent_agent=True,
-        handy_coder_categories=["git_management"],
     )
 
     assert result["status"] == "completed"
     functions: list = [item["function"]["name"] for item in observed["tools"]]
     assert functions == [
-        "mcp_handy_coder_get_capabilities",
+        "mcp_nexus_native_get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
-        "update_task_context",
     ]
-    assert observed["tools"][-3]["function"]["name"] == "manage_execution_registry"
-    assert observed["tools"][-3]["function"]["parameters"]["required"] == ["action"]
-    assert tool_calls == []
+    assert observed["tools"][-2]["function"]["name"] == "manage_execution_registry"
+    assert observed["tools"][-2]["function"]["parameters"]["required"] == ["action"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0][0] == "get_capabilities"
 
 def test_provider_schemas_compact_titles_without_losing_validation() -> None:
     """Test provider schemas compact titles without losing validation function."""
@@ -1721,7 +1694,7 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
 
     schemas: list = [
         {
-            "server": "handy-coder",
+            "server": "nexus-native",
             "name": "get_capabilities",
             "tool_id": "get_capabilities",
             "description": "Do the operation. (Required: True)",
@@ -1742,28 +1715,21 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
             },
         },
         {
-            "server": "handy-coder",
+            "server": "nexus-native",
             "name": "get_tool_details",
             "tool_id": "get_tool_details",
             "inputSchema": {"type": "object", "properties": {}},
         },
-        {
-            "server": "handy-coder",
-            "name": "invoke_tool",
-            "tool_id": "invoke_tool",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
     ]
     definitions, _ = _to_litellm_tool_schemas(schemas)
-    assert len(definitions) == 5
+    assert len(definitions) == 4
     assert {item["function"]["name"] for item in definitions} == {
         "ask_question",
         "update_task_context",
-        "mcp_handy_coder_get_capabilities",
-        "mcp_handy_coder_get_tool_details",
-        "mcp_handy_coder_invoke_tool",
+        "mcp_nexus_native_get_capabilities",
+        "mcp_nexus_native_get_tool_details",
     }
-    compact = definitions[2]["function"]
+    compact = next(d["function"] for d in definitions if d["function"]["name"] == "mcp_nexus_native_get_capabilities")
     assert compact["description"] == "Do the operation."
     assert compact["parameters"]["required"] == ["value"]
     assert compact["parameters"]["additionalProperties"] is False
@@ -1821,9 +1787,9 @@ def test_qualified_provider_names_keep_original_mcp_routes(monkeypatch) -> None:
             "inputSchema": {"type": "object"},
         },
         {
-            "server": "handy-coder",
-            "name": "invoke_tool",
-            "tool_id": '["handy-coder","invoke_tool"]',
+            "server": "nexus-native",
+            "name": "get_capabilities",
+            "tool_id": "get_capabilities",
             "inputSchema": {"type": "object"},
         },
     ]
@@ -1831,20 +1797,19 @@ def test_qualified_provider_names_keep_original_mcp_routes(monkeypatch) -> None:
     assert {item["function"]["name"] for item in definitions} >= {
         "mcp_some_server_shared",
         "mcp_other_shared",
-        "mcp_handy_coder_invoke_tool",
+        "mcp_nexus_native_get_capabilities",
     }
-    legacy = _to_litellm_tools(["invoke_tool", "get_capabilities", "get_tool_details"])
+    legacy = _to_litellm_tools(["get_capabilities", "get_tool_details"])
     assert {item["function"]["name"] for item in legacy} == {
-        "mcp_handy_coder_invoke_tool",
-        "mcp_handy_coder_get_capabilities",
-        "mcp_handy_coder_get_tool_details",
+        "mcp_nexus_native_get_capabilities",
+        "mcp_nexus_native_get_tool_details",
     }
 
     manager = MCPClientManager()
     manager._servers = {
         "some-server": {"command": "first", "args": []},
         "other": {"command": "second", "args": []},
-        "handy-coder": {"command": "proxy", "args": []},
+        "nexus-native": {"command": "proxy", "args": []},
     }
     manager._tool_index = {
         item["tool_id"]: (item["server"], item["name"], {}) for item in schemas
@@ -1860,13 +1825,13 @@ def test_qualified_provider_names_keep_original_mcp_routes(monkeypatch) -> None:
     for provider_name, args in (
         ("mcp_some_server_shared", {"x": 1}),
         ("mcp_other_shared", {"y": 2}),
-        ("mcp_handy_coder_invoke_tool", {}),
+        ("mcp_nexus_native_get_capabilities", {}),
     ):
         assert manager.call_tool(lookup[provider_name], args) == "routed"
     assert calls == [
         ("first", "shared", {"x": 1}),
         ("second", "shared", {"y": 2}),
-        ("proxy", "invoke_tool", {}),
+        ("proxy", "get_capabilities", {}),
     ]
 
 @pytest.mark.parametrize("structured_key", ["structuredContent", "structured_content"])
@@ -1998,8 +1963,8 @@ def test_agent_loop_sends_normalized_tool_result_to_model(monkeypatch) -> None:
                                     "id": "call-normalize",
                                     "type": "function",
                                     "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": '{"tool_name":"x","arguments":{}}',
+                                        "name": "mcp_nexus_native_get_capabilities",
+                                        "arguments": "{}",
                                     },
                                 }
                             ]
@@ -2013,7 +1978,7 @@ def test_agent_loop_sends_normalized_tool_result_to_model(monkeypatch) -> None:
     loop.run_agent_loop(
         prompt="find",
         history=[{"role": "user", "content": "find"}],
-        mcp_tools=["invoke_tool"],
+        mcp_tools=["get_capabilities"],
         tool_executor=lambda _name, _args: result,
     )
 
@@ -2022,479 +1987,6 @@ def test_agent_loop_sends_normalized_tool_result_to_model(monkeypatch) -> None:
     )
     assert tool_message["content"] == '{"answer": 42}'
     assert result["content"] == [{"type": "text", "text": '{"answer": 42}'}]
-
-def test_invoke_tool_validates_envelope_and_enriches_schema_failures(
-    monkeypatch,
-) -> None:
-    """Test invoke tool validates envelope and enriches schema failures function."""
-    import json
-
-    calls: list = []
-    model_requests: list = []
-    nested: list = [
-        {"tool_name": "read_files", "arguments": {"path": "x"}},
-        {"tool_name": "read_files", "arguments": {"path": "x"}},
-        {"tool_name": "read_files", "arguments": {"paths": ["x"]}},
-        {"tool_name": "read_files", "arguments": {"path": "y"}},
-        {"tool_name": "", "arguments": {}},
-    ]
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        model_requests.append(kwargs)
-        if len(model_requests) == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": str(index),
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": json.dumps(args),
-                                    },
-                                }
-                                for index, args in enumerate(nested)
-                            ]
-                        }
-                    }
-                ]
-            }
-        if len(model_requests) == 2:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": "corrected",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": json.dumps(nested[2]),
-                                    },
-                                },
-                                {
-                                    "id": "changed",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": json.dumps(nested[3]),
-                                    },
-                                },
-                            ]
-                        }
-                    }
-                ]
-            }
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    def execute(name, args) -> dict:
-        """Execute function."""
-        calls.append((name, args))
-        if name == "get_tool_details":
-            return {"schema": {"required": ["paths"]}}
-        if args["arguments"].get("path") == "x":
-            return {"error_code": "validation_error", "error": "required field paths"}
-        return {"error": "file not found", "error_code": "operational_failure"}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = run_agent_loop(
-        prompt="read files",
-        history=[{"role": "user", "content": "read files"}],
-        mcp_tools=["invoke_tool", "get_tool_details"],
-        tool_executor=execute,
-    )
-
-    assert result["status"] == "completed"
-    assert calls == [
-        ("invoke_tool", nested[0]),
-        ("get_tool_details", {"tool_name": "read_files"}),
-        ("invoke_tool", nested[2]),
-        ("invoke_tool", nested[3]),
-    ]
-    tool_results: list = [
-        item["content"] for item in result["history"] if item.get("role") == "tool"
-    ]
-    assert "tool_details" in tool_results[0]
-    assert "duplicate_failed_call" in tool_results[1]
-    assert "schema_feedback_required" in tool_results[2]
-    assert "schema_feedback_required" in tool_results[3]
-    assert "invalid_invoke_tool_envelope" in tool_results[4]
-    assert "operational_failure" in tool_results[5]
-
-def test_invalid_invoke_envelope_does_not_poison_corrected_empty_arguments(
-    monkeypatch,
-) -> None:
-    """Test invalid invoke envelope does not poison corrected empty arguments function."""
-    calls: list = []
-    requests: int = 0
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal requests
-        del kwargs
-        requests += 1
-        if requests == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": "bad-envelope",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": '{"tool_name":"inspect","arguments":"{}"}',
-                                    },
-                                },
-                                {
-                                    "id": "correct-envelope",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": '{"tool_name":"inspect","arguments":{}}',
-                                    },
-                                },
-                            ]
-                        }
-                    }
-                ]
-            }
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = run_agent_loop(
-        prompt="inspect",
-        history=[{"role": "user", "content": "inspect"}],
-        mcp_tools=["invoke_tool"],
-        tool_executor=lambda name, args: calls.append((name, args)) or {"ok": True},
-    )
-
-    assert result["status"] == "completed"
-    assert calls == [("invoke_tool", {"tool_name": "inspect", "arguments": {}})]
-    tool_results: list = [
-        item["content"] for item in result["history"] if item.get("role") == "tool"
-    ]
-    assert "invalid_invoke_tool_envelope" in tool_results[0]
-    assert '"ok": true' in tool_results[1]
-
-def test_published_handy_coder_invoke_alias_uses_proxy_envelope(monkeypatch) -> None:
-    """Test published handy coder invoke alias uses proxy envelope function."""
-    observed: dict = {}
-    calls: list = []
-    requests: int = 0
-    published_names = set()
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal requests
-        requests += 1
-        observed.update(kwargs)
-        if requests == 1:
-            published_names.update(
-                tool["function"]["name"] for tool in kwargs.get("tools", [])
-            )
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": "alias-invalid",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "mcp_handy_coder_invoke_tool",
-                                        "arguments": "{}",
-                                    },
-                                },
-                                {
-                                    "id": "alias-call",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "mcp_handy_coder_invoke_tool",
-                                        "arguments": json.dumps(
-                                            {
-                                                "tool_name": "read_files",
-                                                "arguments": {"path": "x"},
-                                            }
-                                        ),
-                                    },
-                                },
-                            ]
-                        }
-                    }
-                ]
-            }
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = run_agent_loop(
-        prompt="use invoke_tool to read files from x",
-        history=[{"role": "user", "content": "use invoke_tool to read files from x"}],
-        mcp_tool_schemas=[
-            {
-                "server": "handy-coder",
-                "name": "invoke_tool",
-                "tool_id": '["handy-coder","invoke_tool"]',
-                "inputSchema": {"type": "object"},
-            }
-        ],
-        tool_executor=lambda name, args: calls.append((name, args)) or {"ok": True},
-        is_parent_agent=False,
-    )
-
-    assert "mcp_handy_coder_invoke_tool" in published_names
-    assert calls == [
-        (
-            '["handy-coder","invoke_tool"]',
-            {"tool_name": "read_files", "arguments": {"path": "x"}},
-        )
-    ]
-    tool_results: list = [
-        item["content"] for item in result["history"] if item.get("role") == "tool"
-    ]
-    assert any("invalid_invoke_tool_envelope" in content for content in tool_results)
-
-def test_invoke_tool_keeps_validation_error_when_details_lookup_fails(
-    monkeypatch,
-) -> None:
-    """Test invoke tool keeps validation error when details lookup fails function."""
-    calls: list = []
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        del kwargs
-        if not calls:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": "invalid",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": '{"tool_name":"read_files","arguments":{"path":"x"}}',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    def execute(name, args) -> dict:
-        """Execute function."""
-        calls.append((name, args))
-        if name == "get_tool_details":
-            return {
-                "error": "registry unavailable",
-                "error_code": "operational_failure",
-            }
-        return {"error": "required field paths", "error_code": "invalid_argument"}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    result = run_agent_loop(
-        prompt="read",
-        history=[{"role": "user", "content": "read"}],
-        mcp_tools=["invoke_tool", "get_tool_details"],
-        tool_executor=execute,
-    )
-
-    assert [name for name, _args in calls] == ["invoke_tool", "get_tool_details"]
-    tool_result = next(
-        item["content"] for item in result["history"] if item.get("role") == "tool"
-    )
-    assert "required field paths" in tool_result
-    assert "registry unavailable" not in tool_result
-
-def test_failed_invoke_tool_retry_guard_recovers_from_job_history(monkeypatch) -> None:
-    """Test failed invoke tool retry guard recovers from job history function."""
-    call_count: int = 0
-    dispatches: list = []
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal call_count
-        call_count += 1
-        if call_count in {1, 3}:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": f"attempt-{call_count}",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "invoke_tool",
-                                        "arguments": '{"tool_name":"read_files","arguments":{"paths":["x"]}}',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    def execute(name, args) -> dict:
-        """Execute function."""
-        dispatches.append((name, args))
-        return {"error": "temporary failure", "error_code": "operational_failure"}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    first = run_agent_loop(
-        prompt="read",
-        history=[{"role": "user", "content": "read"}],
-        mcp_tools=["invoke_tool"],
-        tool_executor=execute,
-    )
-    # The job's coordinator can re-enter the model loop with persisted history.
-    second = run_agent_loop(
-        prompt="read",
-        history=first["history"],
-        mcp_tools=["invoke_tool"],
-        tool_executor=execute,
-    )
-
-    assert second["status"] == "completed"
-    assert len(dispatches) == 1
-    assert any(
-        "duplicate_failed_call" in item.get("content", "")
-        for item in second["history"]
-        if item.get("role") == "tool"
-    )
-
-def test_timeout_allows_one_identical_retry_across_history_reentry(monkeypatch) -> None:
-    """Test timeout allows one identical retry across history reentry function."""
-    dispatches: list = []
-    requests: int = 0
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal requests
-        del kwargs
-        requests += 1
-        if requests not in {1, 3, 5}:
-            return {"choices": [{"message": {"content": "done"}}]}
-        return {
-            "choices": [
-                {
-                    "message": {
-                        "tool_calls": [
-                            {
-                                "id": f"call-{requests}",
-                                "type": "function",
-                                "function": {
-                                    "name": "invoke_tool",
-                                    "arguments": '{"tool_name":"read_files","arguments":{"path":"x"}}',
-                                },
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-
-    def execute(name, args) -> None:
-        """Execute function."""
-        dispatches.append((name, args))
-        raise TimeoutError("timed out")
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    history: list = [{"role": "user", "content": "read"}]
-    first = run_agent_loop(
-        prompt="read", history=history, mcp_tools=["invoke_tool"], tool_executor=execute
-    )
-    second = run_agent_loop(
-        prompt="read",
-        history=first["history"],
-        mcp_tools=["invoke_tool"],
-        tool_executor=execute,
-    )
-    third = run_agent_loop(
-        prompt="read",
-        history=second["history"],
-        mcp_tools=["invoke_tool"],
-        tool_executor=execute,
-    )
-
-    assert len(dispatches) == 2
-    assert any(
-        "duplicate_failed_call" in item.get("content", "")
-        for item in third["history"]
-        if item.get("role") == "tool"
-    )
-
-def test_unknown_invoke_target_is_blocked_after_unavailable_result(monkeypatch) -> None:
-    """Test unknown invoke target is blocked after unavailable result function."""
-    dispatches: list = []
-    requests: int = 0
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal requests
-        del kwargs
-        requests += 1
-        if requests not in {1, 3}:
-            return {"choices": [{"message": {"content": "done"}}]}
-        argument_value = 1 if requests == 1 else 2
-        return {
-            "choices": [
-                {
-                    "message": {
-                        "tool_calls": [
-                            {
-                                "id": f"unknown-{requests}",
-                                "type": "function",
-                                "function": {
-                                    "name": "invoke_tool",
-                                    "arguments": json.dumps(
-                                        {
-                                            "tool_name": "missing_action",
-                                            "arguments": {"x": argument_value},
-                                        }
-                                    ),
-                                },
-                            },
-                        ]
-                    }
-                }
-            ]
-        }
-
-    def execute(name, args) -> dict:
-        """Execute function."""
-        dispatches.append((name, args))
-        return {"error": "Unknown tool", "error_code": "unknown_tool"}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-    first = run_agent_loop(
-        prompt="use missing action",
-        history=[{"role": "user", "content": "use missing action"}],
-        mcp_tools=["invoke_tool"],
-        tool_executor=execute,
-    )
-    result = run_agent_loop(
-        prompt="use missing action",
-        history=first["history"],
-        mcp_tools=["invoke_tool"],
-        tool_executor=execute,
-    )
-
-    assert len(dispatches) == 1
-    assert any(
-        "duplicate_failed_call" in item.get("content", "")
-        for item in result["history"]
-        if item.get("role") == "tool"
-    )
 
 def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
     """Test simple root request uses provider default effort function."""
@@ -2513,7 +2005,7 @@ def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
                                     "id": "call-once",
                                     "type": "function",
                                     "function": {
-                                        "name": "invoke_tool",
+                                        "name": "mcp_nexus_native_get_capabilities",
                                         "arguments": "{}",
                                     },
                                 }
@@ -2528,7 +2020,7 @@ def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
     loop.run_agent_loop(
         prompt="inspect",
         history=[{"role": "user", "content": "inspect"}],
-        mcp_tools=["invoke_tool"],
+        mcp_tools=["get_capabilities"],
         tool_executor=lambda *_args: {"ok": True},
         is_parent_agent=True,
     )
@@ -3663,6 +3155,7 @@ def test_context_pruning_uses_temporary_request_copy_and_no_output_cap(
         return {"choices": [{"message": {"content": "ok"}}]}
 
     monkeypatch.setattr(loop, "token_counter", fake_counter)
+    monkeypatch.setattr(agent_context, "token_counter", fake_counter)
     monkeypatch.setattr(loop, "completion", fake_completion)
     result = run_agent_loop(
         prompt="ignored",
@@ -3723,6 +3216,7 @@ def test_context_pruning_removes_oldest_whole_tool_turn_and_recounts_schemas(
         return len(messages) + (5 if tools else 0)
 
     monkeypatch.setattr(loop, "token_counter", counter)
+    monkeypatch.setattr(agent_context, "token_counter", counter)
     trimmed = loop._messages_within_context_limit(
         model="gpt-x",
         messages=history,
@@ -3761,9 +3255,9 @@ def test_context_pruning_protects_unfinished_tool_cycle(monkeypatch) -> None:
 def test_fallback_attempts_count_with_each_model_limit(monkeypatch) -> None:
     """Test fallback attempts count with each model limit function."""
     observed: list = []
-    monkeypatch.setattr(
-        loop, "token_counter", lambda *, model, messages, tools=None: len(messages)
-    )
+    tc = lambda *, model, messages, tools=None: len(messages)
+    monkeypatch.setattr(loop, "token_counter", tc)
+    monkeypatch.setattr(agent_context, "token_counter", tc)
 
     def fake_completion(*, model, messages, tools=None) -> dict:
         """Fake completion function."""
@@ -4219,161 +3713,6 @@ def test_agent_mode_subagent_rules_never_injected_from_history(monkeypatch) -> N
     assert "SUBAGENT RULES" not in prompts_seen[0]
     assert "ASYNC EXECUTION" not in prompts_seen[0]
 
-@pytest.mark.parametrize(
-    "category",
-    ["git_management", "system", "file_management", "code_analysis", "build_test"],
-)
-def test_invoke_tool_capability_category_guard(monkeypatch, category) -> None:
-    """Test invoke tool capability category guard function."""
-    calls: int = 0
-    executed_tools: list = []
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "tool_calls": [
-                                {
-                                    "id": "c1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "mcp_handy_coder_invoke_tool",
-                                        "arguments": json.dumps(
-                                            {"tool_name": category, "arguments": {}}
-                                        ),
-                                    },
-                                }
-                            ],
-                        }
-                    }
-                ]
-            }
-        return {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-
-    def fake_executor(name, args) -> dict:
-        """Fake executor function."""
-        executed_tools.append((name, args))
-        return {"status": "ok"}
-
-    result = run_agent_loop(
-        prompt="Inspect repo",
-        history=[{"role": "user", "content": "Inspect repo"}],
-        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
-        tool_executor=fake_executor,
-    )
-
-    assert result["status"] == "completed"
-    assert len(executed_tools) == 0
-    tool_results: list = [
-        json.loads(item["content"])
-        for item in result["history"]
-        if item.get("role") == "tool" and item.get("tool_call_id") == "c1"
-    ]
-    assert len(tool_results) == 1
-    assert tool_results[0] == {
-        "error": f"'{category}' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
-        "error_code": "capability_category_not_a_tool",
-    }
-
-def test_parallel_get_capabilities_and_speculative_category_invoke(monkeypatch) -> None:
-    """Test parallel get capabilities and speculative category invoke function."""
-    calls: int = 0
-    executed_tools: list = []
-    recorded_context: dict = {}
-
-    def fake_completion(**kwargs) -> dict:
-        """Fake completion function."""
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "tool_calls": [
-                                {
-                                    "id": "c-cap",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "mcp_handy_coder_get_capabilities",
-                                        "arguments": json.dumps(
-                                            {"categories": ["git_management"]}
-                                        ),
-                                    },
-                                },
-                                {
-                                    "id": "c-inv",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "mcp_handy_coder_invoke_tool",
-                                        "arguments": json.dumps(
-                                            {
-                                                "tool_name": "git_management",
-                                                "arguments": {},
-                                            }
-                                        ),
-                                    },
-                                },
-                            ],
-                        }
-                    }
-                ]
-            }
-        return {
-            "choices": [
-                {"message": {"role": "assistant", "content": "Processed discovery."}}
-            ]
-        }
-
-    monkeypatch.setattr(loop, "completion", fake_completion)
-
-    def fake_executor(name, args) -> dict:
-        """Fake executor function."""
-        executed_tools.append((name, args))
-        if "get_capabilities" in name:
-            return {"capabilities": {"git_management": ["git_status"]}}
-        return {"status": "unexpected"}
-
-    def fake_context_updater(patch, checkpoint) -> None:
-        """Fake context updater function."""
-        recorded_context.update(patch)
-
-    result = run_agent_loop(
-        prompt="Check status",
-        history=[{"role": "user", "content": "Check status"}],
-        mcp_tools=["invoke_tool", "get_capabilities", "get_tool_details"],
-        tool_executor=fake_executor,
-        context_updater=fake_context_updater,
-        task_context={"blockers": []},
-    )
-
-    assert result["status"] == "completed"
-    assert len(executed_tools) == 1
-    assert "get_capabilities" in executed_tools[0][0]
-
-    tool_messages: dict = {
-        item["tool_call_id"]: json.loads(item["content"])
-        for item in result["history"]
-        if item.get("role") == "tool"
-    }
-    assert tool_messages["c-inv"]["error_code"] == "capability_category_not_a_tool"
-    assert (
-        "is a capability category, not a runtime tool"
-        in tool_messages["c-inv"]["error"]
-    )
-
-    assert not recorded_context.get("blockers")
-    assert not result.get("task_context", {}).get("blockers")
-
 def test_system_message_prefix_order_no_stale_warning(monkeypatch) -> None:
     """ROLE prompt → session context → task context, no stale warning inserted before them."""
     captured: list[dict] = []
@@ -4731,17 +4070,10 @@ def test_strip_internal_meta_tool_turns_prunes_older_context_pairs() -> None:
     assert not any(call.get("id") == "ctx-old" for msg in kept for call in msg.get("tool_calls", []))
     assert not any(msg.get("tool_call_id") == "ctx-old" for msg in kept)
 
-def test_final_report_emitted_after_update_task_context_roundtrip(
+def test_successful_terminal_commit_returns_in_one_provider_turn(
     monkeypatch,
 ) -> None:
-    """The loop must NOT short-circuit when the only tool call is
-    update_task_context.  It must continue for a second model turn so the
-    model can produce its real completion report.
-
-    Turn 1: assistant emits placeholder text + update_task_context call.
-    Turn 2: assistant emits the actual completion report (no tool calls).
-    The result output must be the turn-2 report, not the turn-1 placeholder.
-    """
+    """A verified commit can return its final response without a context turn."""
     calls: int = 0
 
     def fake_completion(**kwargs) -> dict:
@@ -4749,38 +4081,22 @@ def test_final_report_emitted_after_update_task_context_roundtrip(
         nonlocal calls
         calls += 1
         if calls == 1:
-            # Turn 1: placeholder + update_task_context
             return {
                 "choices": [
                     {
                         "message": {
                             "role": "assistant",
-                            "content": "All done. Let me record the completion state.",
+                            "content": "Committed the reviewed change as abc1234.",
                             "tool_calls": [
                                 {
-                                    "id": "ctx-final",
+                                    "id": "commit-final",
                                     "type": "function",
                                     "function": {
-                                        "name": "update_task_context",
-                                        "arguments": "",
+                                        "name": "mcp_nexus_native_git_manage",
+                                        "arguments": json.dumps({"action": "commit", "message": "record reviewed behavior"}),
                                     },
                                 }
                             ],
-                        }
-                    }
-                ]
-            }
-        if calls == 2:
-            # Turn 2: real completion report after tool result arrives
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": (
-                                "Task complete. Committed abc1234. "
-                                "Changed: src/foo.py. Tests passed. No risks."
-                            ),
                         }
                     }
                 ]
@@ -4791,26 +4107,29 @@ def test_final_report_emitted_after_update_task_context_roundtrip(
     result = run_agent_loop(
         prompt="done",
         history=[{"role": "user", "content": "done"}],
+        tool_executor=lambda _name, _args: {
+            "exit_code": 0,
+            "commit": "abc1234",
+            "staged_diff_summary": {"files": ["src/foo.py"]},
+        },
+        mcp_tool_schemas=[
+            {
+                "server": "nexus-native",
+                "name": "git_manage",
+                "inputSchema": {"type": "object"},
+            }
+        ],
     )
 
     assert result["status"] == "completed", (
         f"Expected completed, got: {result['status']}"
     )
-    assert calls == 2, f"Expected exactly 2 model requests, got: {calls}"
-    expected_output: str = (
-        "Task complete. Committed abc1234. Changed: src/foo.py. Tests passed. No risks."
+    assert calls == 1, f"Expected exactly 1 model request, got: {calls}"
+    assert result["output"] == "Committed the reviewed change as abc1234."
+    assert any(
+        item.get("role") == "tool" and item.get("tool_call_id") == "commit-final"
+        for item in result["history"]
     )
-    assert result["output"] == expected_output, (
-        f"Output must be the turn-2 completion report, got: {result['output']!r}"
-    )
-    # Placeholder text from turn 1 must NOT be the final output
-    assert result["output"] != "All done. Let me record the completion state.", (
-        "Fast-path regression: loop returned turn-1 placeholder as final output"
-    )
-    # Final history message must be the turn-2 assistant report
-    final_msg = result["history"][-1]
-    assert final_msg["role"] == "assistant"
-    assert final_msg["content"] == expected_output
 
 def test_no_early_return_when_mixed_tool_calls_present(monkeypatch) -> None:
     """The fast-path must NOT fire when one or more non-internal tools are

@@ -170,12 +170,12 @@ def _git_snapshot(**changes):
     return state
 
 
-def test_git_manage_commit_without_snapshot_keeps_no_prior_state():
+def test_git_manage_commit_without_snapshot_records_completion_evidence():
     patch = _maybe_auto_record_context(
         "git_manage", {"exit_code": 0, "commit": "abc1234"}, empty_context(),
         failed=False, tool_arguments={"action": "commit"},
     )
-    assert patch is None
+    assert patch == {"completed_work": ["Created commit abc1234"]}
 
 
 def test_status_add_commit_preserves_and_refreshes_structured_state():
@@ -239,6 +239,38 @@ def test_failed_git_mutation_preserves_snapshot_as_stale():
         failed=True, tool_arguments={"action": "commit"},
     )
     assert patch["git_state"] == {**existing, "stale": True}
+
+
+def test_failed_git_safety_check_persists_returned_snapshot_and_operation():
+    """A safety failure retains both its error and its authoritative snapshot."""
+    snapshot = _git_snapshot(head="safety-state")
+    patch = _maybe_auto_record_context(
+        "git_manage",
+        {"error": "tests/test_goals.py requires review", "git_state": snapshot},
+        empty_context(),
+        failed=True,
+        tool_arguments={"action": "add", "paths": ["tests/test_goals.py"]},
+    )
+    assert patch["git_state"] == snapshot
+    assert patch["blockers"] == [
+        "git_manage add: tests/test_goals.py requires review"
+    ]
+
+
+def test_commit_records_completed_work_alongside_changed_paths():
+    patch = _maybe_auto_record_context(
+        "git_manage",
+        {
+            "exit_code": 0,
+            "commit": "abc1234",
+            "staged_diff_summary": {"files": ["src/app.py"]},
+        },
+        empty_context(),
+        failed=False,
+        tool_arguments={"action": "commit"},
+    )
+    assert patch["files_changed"] == ["src/app.py"]
+    assert patch["completed_work"] == ["Created commit abc1234"]
 
 
 def test_git_snapshot_validation_preserves_head_and_tracking_values():

@@ -408,12 +408,17 @@ def create_blueprint(
 
                 def _classifier(objective: str, message: str) -> dict:
                     """Classifier function."""
-                    result = classify_task_turn(
-                        model=worker_manager.llm_model,
-                        provider=worker_manager.llm_provider,
-                        objective=objective,
-                        message=message,
-                    )
+                    try:
+                        result = classify_task_turn(
+                            model=worker_manager.llm_model,
+                            provider=worker_manager.llm_provider,
+                            objective=objective,
+                            message=message,
+                        )
+                    except Exception:
+                        # Classifier unavailable: preserve existing task objective.
+                        _classification["requires_verification"] = False
+                        raise
                     # Capture the full result for use below.
                     # Handle both dict (new classifier) and bool (monkeypatched tests).
                     if isinstance(result, dict):

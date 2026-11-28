@@ -14,11 +14,12 @@ from typing import Any
 
 import httpx
 from rich.text import Text
-from textual.widgets import RichLog
+from ..ui.widgets import ConversationLog
 
 from ..shared import (
     ERROR_COLOR,
     HIGHLIGHT,
+    MUTED_COLOR,
     STATUS_COLOR,
     JobState,
     format_model_display_name,
@@ -49,7 +50,7 @@ class NexusHttpMixin:
 
     async def _check_health(self) -> None:
         """Try backend health check and update subtitle/log."""
-        log = self.query_one("#log-output", RichLog)
+        log = self.query_one("#log-output", ConversationLog)
         try:
             response = await self._request_with_backoff(
                 "GET",
@@ -60,13 +61,8 @@ class NexusHttpMixin:
                 jitter_ratio=0.25,
             )
             response.raise_for_status()
-            payload = response.json()
-            mcp_tools = payload.get("mcp_tools", [])
-            mcp_tool_count = len(mcp_tools) if isinstance(mcp_tools, list) else "?"
             self._set_connection_status(
-                f"Connected [{HIGHLIGHT}]●[/{HIGHLIGHT}] · "
-                f"Workers: [{HIGHLIGHT}]{payload.get('workers', '?')}[/{HIGHLIGHT}]"
-                f" · MCP tools: [{HIGHLIGHT}]{mcp_tool_count}[/{HIGHLIGHT}]"
+                f"Connected [{HIGHLIGHT}]●[/{HIGHLIGHT}]"
             )
             if self._is_connected is not True:
                 log.write(
@@ -266,7 +262,7 @@ class NexusHttpMixin:
             return
         self._model_update_in_progress = True
         try:
-            log = self.query_one("#log-output", RichLog)
+            log = self.query_one("#log-output", ConversationLog)
             try:
                 assert self.client is not None
                 response = await self.client.post("/llm/model", json={"id": model_id})
@@ -324,8 +320,12 @@ class NexusHttpMixin:
                 from textual.widgets import Label
 
                 label = self.query_one("#answer-model", Label)
-                label.update(f" ({escape(self._selected_model_name)})")
-                label.styles.display = "block"
+                if self._selected_model_name:
+                    label.update(
+                        f"[{MUTED_COLOR}]model:[/] [{HIGHLIGHT}]{escape(self._selected_model_name)}[/]"
+                    )
+                else:
+                    label.update(f"[{MUTED_COLOR}]model: —[/]")
             except Exception:
                 self._selected_model_name = format_model_display_name(model_id)
             log.write(
@@ -477,7 +477,7 @@ class NexusHttpMixin:
 
         self._set_connection_status(f"Disconnected [{ERROR_COLOR}]●[/{ERROR_COLOR}]")
         if self._is_connected is not False:
-            log = self.query_one("#log-output", RichLog)
+            log = self.query_one("#log-output", ConversationLog)
             log.write(
                 f"[{ERROR_COLOR}]{prefix}:[/{ERROR_COLOR}] {exc} "
                 f"(consecutive failures: {self._consecutive_request_failures})",
@@ -524,4 +524,5 @@ class NexusHttpMixin:
             outstanding_jobs=list(payload.get("outstanding_jobs", [])),
             mode=str(payload.get("mode", "agent")),
             goal=dict(raw_goal) if isinstance(raw_goal, dict) else {},
+            working_directory=payload.get("working_directory"),
         )

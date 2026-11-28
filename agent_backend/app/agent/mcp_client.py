@@ -72,7 +72,7 @@ class MCPClientManager:
             self._tool_index = {}
             return
         if not isinstance(servers, dict):
-            raise TypeError("mcp.servers must be an object")
+            raise ValueError("mcp.servers must be an object")
 
         # Publish configured fallback tools immediately. Live discovery can be
         # slow (for example, an npx server may need to install packages).
@@ -87,7 +87,7 @@ class MCPClientManager:
                     f"MCP server name '{name}' may contain only ASCII letters, digits, underscores, and hyphens"
                 )
             if not isinstance(config, dict):
-                raise TypeError(f"MCP server '{name}' must be an object")
+                raise ValueError(f"MCP server '{name}' must be an object")
 
             command = config.get("command")
             args = config.get("args", [])
@@ -96,9 +96,9 @@ class MCPClientManager:
             if not command or not isinstance(command, str):
                 raise ValueError(f"MCP server '{name}' missing valid command")
             if not isinstance(args, list):
-                raise TypeError(f"MCP server '{name}' args must be a list")
+                raise ValueError(f"MCP server '{name}' args must be a list")
             if not isinstance(tools_metadata, list):
-                raise TypeError(f"MCP server '{name}' tools must be a list")
+                raise ValueError(f"MCP server '{name}' tools must be a list")
             if not all(isinstance(tool, str) and tool for tool in tools_metadata):
                 raise ValueError(
                     f"MCP server '{name}' tools must contain non-empty strings"

@@ -20,7 +20,7 @@ from doctor.tools.scratchpad import scratchpad
 from nexus_tui.app.app import NexusTUI
 from nexus_tui.app.config import TUISettings
 from nexus_tui.app.http.client import NexusHttpMixin
-from textual.widgets import RichLog
+from nexus_tui.app.ui.widgets import ConversationLog
 
 
 def test_doctor_uses_selected_credentials_handy_path_and_only_shell_tool(tmp_path, monkeypatch):
@@ -334,13 +334,13 @@ def _tui_settings() -> TUISettings:
 )
 def test_tui_doctor_displays_success_and_api_error(monkeypatch, doctor_result, expected):
     logged = []
-    original_write = RichLog.write
+    original_write = ConversationLog.write
 
     def record_write(widget, content, *args, **kwargs):
         logged.append(str(content))
         return original_write(widget, content, *args, **kwargs)
 
-    monkeypatch.setattr(RichLog, "write", record_write)
+    monkeypatch.setattr(ConversationLog, "write", record_write)
 
     async def run_test():
         app = NexusTUI(_tui_settings())

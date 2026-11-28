@@ -49,14 +49,14 @@ def test_tool_selection_matches_current_task_and_keeps_capability_discovery():
         {"type": "function", "function": {"name": "read_files", "description": "Read project files"}},
         {"type": "function", "function": {"name": "git_commit", "description": "Create a Git commit"}},
         {"type": "function", "function": {"name": "get_capabilities", "description": "Discover available actions"}},
-        {"type": "function", "function": {"name": "invoke_tool", "description": "Invoke a discovered action"}},
+        {"type": "function", "function": {"name": "get_tool_details", "description": "Get details for a discovered tool"}},
     ]
     selected = select_task_tools(tools, task_text="Read project files")
     names = [item["function"]["name"] for item in selected]
     assert "read_files" in names
     assert "git_commit" not in names
     assert "get_capabilities" in names
-    assert "invoke_tool" in names
+    assert "get_tool_details" in names
 
 
 def test_agent_request_uses_selected_schemas_and_instruction_modules(monkeypatch):
@@ -75,8 +75,8 @@ def test_agent_request_uses_selected_schemas_and_instruction_modules(monkeypatch
         mcp_tool_schemas=[
             {"server": "local", "name": "read_files", "description": "Read project files", "inputSchema": {"type": "object"}},
             {"server": "local", "name": "deploy_service", "description": "Deploy a service", "inputSchema": {"type": "object"}},
-            {"server": "handy-coder", "name": "get_capabilities", "description": "Discover available actions", "inputSchema": {"type": "object"}},
-            {"server": "handy-coder", "name": "invoke_tool", "description": "Invoke a discovered action", "inputSchema": {"type": "object"}},
+            {"server": "nexus-native", "name": "get_capabilities", "description": "Discover available actions", "inputSchema": {"type": "object"}},
+            {"server": "nexus-native", "name": "get_tool_details", "description": "Get details for a discovered tool", "inputSchema": {"type": "object"}},
         ],
         tool_executor=lambda *_args: {},
     )
@@ -84,8 +84,8 @@ def test_agent_request_uses_selected_schemas_and_instruction_modules(monkeypatch
     assert result["status"] == "completed"
     assert "mcp_local_read_files" in names
     assert "mcp_local_deploy_service" not in names
-    assert "mcp_handy_coder_get_capabilities" in names
-    assert "mcp_handy_coder_invoke_tool" in names
+    assert "mcp_nexus_native_get_capabilities" in names
+    assert "mcp_nexus_native_get_tool_details" in names
     system = observed["messages"][0]["content"]
     assert "Never guess tools." in system
     assert "Track completion." in system
