@@ -699,6 +699,7 @@ class NexusPresentation(App):
             value = (
                 f"{'~' if job.usage_estimated else ''}{_fmt_total(job.total_tokens)}"
             )
+        indicator.update(f" | ")
         indicator.update(f"[{color}]Total: {value} tokens[/]")
 
     def _update_slash_overlay(self, input_text: str) -> None:
