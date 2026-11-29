@@ -123,6 +123,7 @@ _ACTION_FIELDS: dict[str, set[str]] = {
     "status": set(),
     "init": set(),
     "add": {"add_paths", "all"},
+    "unstage": {"add_paths"},
     "commit": {"message"},
     "diff": {"diff_stat", "name_only", "mode", "diff_paths"},
     "checkout": {"ref"},
@@ -148,6 +149,7 @@ _ACTION_HINTS: dict[str, str] = {
     "status": "status takes no action-specific fields.",
     "init": "init takes no action-specific fields.",
     "add": "Use all=true to stage all changes, add_paths=['file1', 'file2'] to stage selected files, or omit add_paths (legacy: stages all). Do not pass CLI flags such as --all as add_paths.",
+    "unstage": "Use add_paths=['file1', 'file2'] to remove selected paths from the index without changing worktree files.",
     "commit": "Use message='meaningful summary of staged changes'.",
     "diff": "Use mode=('unstaged'|'staged'|'both') and optional diff_paths=['path/to/file'].",
     "checkout": "Use ref='branch-or-tag-or-sha'.",
@@ -298,6 +300,7 @@ def _tool_description() -> str:
         "  status   — (no action-specific fields)\n"
         "  init     — (no action-specific fields; repo_path names the target dir, defaults to workspace root)\n"
         "  add      — all: bool, add_paths: list[str]  (all=true stages all; add_paths selects files; omit add_paths to stage all for compatibility; do not pass CLI flags such as --all as add_paths)\n"
+        "  unstage  — add_paths: list[str]  (remove selected paths from the index; worktree files are unchanged)\n"
         "  commit   — message: str  (required; meaningful summary of staged changes; use message NOT mode)\n"
         "  diff     — mode: 'unstaged'|'staged'|'both' (default unstaged), diff_paths: list[str], diff_stat: bool, name_only: bool  (diff_paths filters files; add_paths applies only to add)\n"
         "  checkout — ref: str  (branch, tag, or commit; required)\n"
@@ -311,7 +314,7 @@ def _tool_description() -> str:
         "  blame    — blame_path: str  (required; repository-relative path)"
     )
     return describe(
-        "Run a validated workspace Git action: status, diff, log, add, commit, push, pull, merge, rebase, checkout, branch, stash, blame, or init. "
+        "Run a validated workspace Git action: status, diff, log, add, unstage, commit, push, pull, merge, rebase, checkout, branch, stash, blame, or init. "
         f"{action_map} "
         "For add, all=true stages all repository changes; alternatively provide add_paths to stage only selected paths. For compatibility, omitting add_paths also stages all. Do not pass CLI flags such as --all as path values; use all=true. "
         "Correct invalid_argument responses by fixing the supplied fields or values; do not retry unchanged arguments. For transient Git failures, retry with backoff. If a commit outcome is ambiguous, inspect git_manage status and the recent log before retrying to avoid creating a duplicate commit. "
@@ -534,6 +537,7 @@ def git_manage(
             "diff",
             "log",
             "add",
+            "unstage",
             "commit",
             "push",
             "pull",
@@ -547,7 +551,7 @@ def git_manage(
         ],
         Field(
             description=(
-                "Git operation to run. Each action accepts ONLY action-specific fields; unsupported fields raise an error. add: all, add_paths. commit: message. diff: mode, diff_paths, diff_stat, name_only. checkout: ref. branch: branch. push: remote, ref, set_upstream, force_with_lease, tags, dry_run. pull: remote, branch. merge/rebase: refs. stash: stash_operation, stash_message. log: count, oneline, decorate, all_refs, path_regex, max_candidates, per_file_diffs. blame: blame_path. status/init: no action-specific fields. "
+                "Git operation to run. Each action accepts ONLY action-specific fields; unsupported fields raise an error. add: all, add_paths. unstage: add_paths. commit: message. diff: mode, diff_paths, diff_stat, name_only. checkout: ref. branch: branch. push: remote, ref, set_upstream, force_with_lease, tags, dry_run. pull: remote, branch. merge/rebase: refs. stash: stash_operation, stash_message. log: count, oneline, decorate, all_refs, path_regex, max_candidates, per_file_diffs. blame: blame_path. status/init: no action-specific fields. "
                 "Checkout requires one branch, tag, or commit and rejects file paths with error_code not_a_ref. Commit requires a meaningful message; the word 'commit' (whole word, case-insensitive) is forbidden in the message — use an imperative verb phrase (e.g. 'add login validation'). pull accepts optional remote/branch; merge and rebase require refs and a clean worktree. (Required: True)"
             )
         ),
@@ -789,6 +793,7 @@ def git_manage(
             "exclude_paths",
             "allow_risky",
         },
+        "unstage": {"add_paths"},
         "commit": {"message", "risk_policy"},
         "checkout": {"ref"},
         "push": {
@@ -830,6 +835,8 @@ def git_manage(
         raise ValueError(
             "all=true cannot be combined with add_paths; use either all=true or add_paths"
         )
+    if action == "unstage" and not add_paths:
+        raise ValueError("unstage requires one or more add_paths")
     if _is_empty(add_paths):
         add_paths: None = None
     if _is_empty(repo_path):
@@ -857,6 +864,8 @@ def git_manage(
 
     args: list[str] = []
     if action == "add":
+        args = list(add_paths or [])
+    elif action == "unstage":
         args = list(add_paths or [])
     elif action == "commit":
         if message is None or not message.strip():
@@ -931,6 +940,7 @@ def git_manage(
         "diff",
         "log",
         "add",
+        "unstage",
         "commit",
         "push",
         "pull",
@@ -1010,9 +1020,10 @@ def git_manage(
         ) or any(arg.startswith("-") for arg in args[message_index + 2 :]):
             raise ValueError("Only -a and -m commit options are accepted")
     add_all = action == "add" and (all is True or not add_paths)
-    if action == "add" and (any(arg.startswith("-") for arg in args) or "all" in args):
+    if action in {"add", "unstage"} and (any(arg.startswith("-") for arg in args) or "all" in args):
         raise ValueError(
-            "add add_paths must be repository-relative add_paths; CLI flags such as --all are not valid path values. Use all=true to stage all changes."
+            f"{action} add_paths must be repository-relative paths; CLI flags such as --all are not valid path values."
+            + (" Use all=true to stage all changes." if action == "add" else "")
         )
     if action == "push":
         allowed_push_flags: set = {
@@ -1306,7 +1317,7 @@ def git_manage(
                 *diff_paths,
             ]
     path_indexes: list = []
-    if action == "add" and not add_all:
+    if action in ("add", "unstage") and not add_all:
         path_indexes = list(range(len(git_args)))
     elif action == "diff" and "--" in git_args:
         separator = git_args.index("--")
@@ -1333,7 +1344,7 @@ def git_manage(
             # Git stages its removal from the index. Filesystem existence alone
             # cannot distinguish that case from a typo, so ask the index.
             tracked_deleted: bool = False
-            if action == "add":
+            if action in {"add", "unstage"}:
                 relative = resolved.relative_to(selected_path.resolve()).as_posix()
                 tracked = run_process(
                     [git, "ls-files", "--error-unmatch", "--", relative],
@@ -1362,26 +1373,33 @@ def git_manage(
         ):
             git_args.append(str(selected_path / ".gitignore"))
 
-        # --- Staging validation integration (Task 4.5) ---
-        _do_validate = add_all or add_paths is None  # full-add paths only
-        if _do_validate:
-            try:
-                _policy = PolicyManager.parse_policy(risk_policy or "balanced")
-                _policy_override = PolicyManager.load_override(selected_path)
-                _classifier = FileClassifier(
-                    selected_path, policy_override=_policy_override
-                )
-                _orchestrator = StagingOrchestrator(
-                    repo_root=selected_path,
-                    classifier=_classifier,
-                    policy=_policy,
-                )
-                _staging_result = _orchestrator.prepare_staging(
-                    preview_only=bool(preview_only),
-                    exclude_paths=list(exclude_paths) if exclude_paths else None,
-                    allow_risky=list(allow_risky) if allow_risky else None,
-                )
+        # --- Staging validation integration ---
+        # Both full-add and selected-path calls use the same policy gate.  A
+        # selected path is passed as an inclusion set so validation cannot
+        # accidentally stage unrelated files.
+        try:
+            _policy = PolicyManager.parse_policy(risk_policy or "balanced")
+            _policy_override = PolicyManager.load_override(selected_path)
+            _classifier = FileClassifier(
+                selected_path, policy_override=_policy_override
+            )
+            _orchestrator = StagingOrchestrator(
+                repo_root=selected_path,
+                classifier=_classifier,
+                policy=_policy,
+            )
+            _staging_result = _orchestrator.prepare_staging(
+                preview_only=bool(preview_only),
+                exclude_paths=list(exclude_paths) if exclude_paths else None,
+                allow_risky=list(allow_risky) if allow_risky else None,
+                include_paths=(
+                    None
+                    if add_all
+                    else [*(add_paths or []), ".gitignore"]
+                ),
+            )
 
+            if _staging_result is not None:
                 if preview_only:
                     if _staging_result.outcome == "blocked":
                         preview_hint = (
@@ -1454,13 +1472,13 @@ def git_manage(
                     "hint": _ADD_FOLLOWUP_HINT,
                 }
 
-            except ValidationError as exc:
-                return exc.to_dict() | {"exit_code": 1, "supported": True}
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Staging validation error (falling back to raw add): %s", exc
-                )
-                # Fall through to raw git add on unexpected errors
+        except ValidationError as exc:
+            return exc.to_dict() | {"exit_code": 1, "supported": True}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Staging validation error (falling back to raw add): %s", exc
+            )
+            # Fall through to raw git add on unexpected errors
 
     elif action == "commit":
         # --- Validation gate integration (Task 4.6) ---
@@ -1514,9 +1532,26 @@ def git_manage(
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
         return result
+    if action == "unstage":
+        command = [git, "restore", "--staged", "--", *git_args]
+    else:
+        command = [git, action, *git_args]
     result = _route_failure_to_stderr(
-        run_process([git, action, *git_args], cwd=selected_path)
+        run_process(command, cwd=selected_path)
     )
+    if (
+        action == "unstage"
+        and result.get("exit_code") != 0
+        and "could not resolve HEAD" in result.get("stderr", "").casefold()
+    ):
+        # ``git restore --staged`` needs HEAD in an unborn repository.  Reset
+        # only the index entries as a compatible fallback; worktree files stay.
+        result = _route_failure_to_stderr(
+            run_process(
+                [git, "rm", "--cached", "--ignore-unmatch", "--", *git_args],
+                cwd=selected_path,
+            )
+        )
     if action == "add" and result.get("exit_code") == 0:
         result["staged_diff_summary"] = _staged_diff_summary(git, selected_path)
         result["hint"] = _ADD_FOLLOWUP_HINT

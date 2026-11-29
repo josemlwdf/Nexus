@@ -8,7 +8,8 @@ Inspect or modify Git repositories within the workspace. The input schema is fla
 | --- | --- | --- |
 | `status` | none | Reports staged, working-tree, and untracked changes. |
 | `init` | none | `repo_path` optionally selects the directory to initialize; defaults to workspace root. |
-| `add` | `all`, `add_paths` | Set `all: true` to stage all changes, or provide one or more repository-relative paths. For compatibility, omitting `add_paths` also stages all changes. `all: true` cannot be combined with `add_paths`. |
+| `add` | `all`, `add_paths` | Set `all: true` to stage all changes, or provide one or more repository-relative paths. Both forms use the same risk-policy validation. For compatibility, omitting `add_paths` also stages all changes. `all: true` cannot be combined with `add_paths`. |
+| `unstage` | `add_paths` | Removes selected paths from the index with `git restore --staged`; worktree contents are unchanged. |
 | `commit` | `message` | A meaningful summary of staged changes is required. Missing or blank message returns guidance without committing. |
 | `diff` | `mode`, `diff_paths`, `diff_stat`, `name_only` | `mode` is `unstaged` (default), `staged`, or `both`. `diff_paths` filters by repository-relative paths. |
 | `checkout` | `ref` | Supply one branch, tag, or commit. File paths are rejected. |
@@ -21,7 +22,7 @@ Inspect or modify Git repositories within the workspace. The input schema is fla
 | `log` | `count`, `oneline`, `decorate`, `all_refs`, `path_regex`, `max_candidates`, `per_file_diffs` | `max_candidates` and `per_file_diffs` require `path_regex`; counts must be positive. |
 | `blame` | `blame_path` | One repository-relative file is required. |
 
-Use the distinct path fields for their distinct purposes: `add_paths` stages files with `add`, `diff_paths` filters a `diff`, and `blame_path` selects the file for `blame`.
+Use the distinct path fields for their distinct purposes: `add_paths` stages or un-stages files with `add`/`unstage`, `diff_paths` filters a `diff`, and `blame_path` selects the file for `blame`.
 
 ## Examples
 
@@ -29,6 +30,7 @@ Use the distinct path fields for their distinct purposes: `add_paths` stages fil
 {"action": "status"}
 {"action": "add", "all": true}
 {"action": "add", "add_paths": ["src/app.py"]}
+{"action": "unstage", "add_paths": ["src/app.py"]}
 {"action": "add"}
 {"action": "commit", "message": "fix: handle empty input"}
 {"action": "diff", "mode": "staged", "diff_paths": ["src/app.py"]}

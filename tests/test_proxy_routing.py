@@ -38,7 +38,7 @@ def test_provider_sees_only_get_capabilities_by_default(monkeypatch) -> None:
     )
 
     names = [item["function"]["name"] for item in observed["tools"]]
-    assert "mcp_nexus_native_get_capabilities" in names
+    assert "get_capabilities" in names
 
 
 def test_native_tool_direct_call_dispatches_to_executor(monkeypatch) -> None:

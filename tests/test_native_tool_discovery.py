@@ -13,14 +13,13 @@ CORE = {
 }
 
 
-def test_native_core_is_visible_before_capability_discovery_and_expands_after(
+def test_native_core_is_visible_after_capability_discovery(
     tmp_path, monkeypatch
 ) -> None:
     client = NativeToolClient(str(tmp_path))
     initial_schemas = client.tool_schemas()
     first = {item["name"] for item in initial_schemas}
-    assert CORE <= first
-    assert "get_capabilities" in first
+    assert first == {"get_capabilities"}
     assert "search_text" not in first
 
     requests = []
@@ -39,13 +38,12 @@ def test_native_core_is_visible_before_capability_discovery_and_expands_after(
     first_request_names = {
         item["function"]["name"] for item in requests[0]["tools"]
     }
-    assert CORE <= first_request_names
-    assert not any("handy_coder" in name or "invoke_tool" in name for name in first_request_names)
+    assert first_request_names == {"get_capabilities"}
 
     history = [{
         "role": "assistant",
         "tool_calls": [{
-            "function": {"name": "mcp_nexus_native_get_capabilities"},
+            "function": {"name": "get_capabilities"},
         }],
     }]
     expanded = {item["name"] for item in client.tool_schemas(history)}

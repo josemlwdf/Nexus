@@ -38,6 +38,8 @@ logs/
 *.sqlite
 *.sqlite3
 *.sqlitedb
+# NEXUS runtime database files are never source snapshots.
+agent_backend/agent.db*
 .next/
 coverage/
 node_modules/

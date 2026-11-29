@@ -1797,6 +1797,23 @@ def _extract_tool_call_info(
 
     return tool_name, args, proxy_name
 
+def _has_prior_completed_turn(messages: list[dict[str, Any]]) -> bool:
+    """Return True if any completed assistant text turn precedes the latest user message."""
+    latest_user_idx = next(
+        (i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict) and messages[i].get("role") == "user"),
+        None,
+    )
+    if latest_user_idx is None:
+        return False
+    return any(
+        m.get("role") == "assistant"
+        and not m.get("tool_calls")
+        and not m.get("function_call")
+        for m in messages[:latest_user_idx]
+        if isinstance(m, dict)
+    )
+
+
 def _has_spawned_subagents(
     messages: list[dict[str, Any]],
     active_context: dict[str, Any] | None = None,
@@ -1920,97 +1937,143 @@ def _canonical_arguments(arguments: dict[str, Any]) -> str:
         arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
-def _active_failed_tool_operations(
+
+_STATE_CHANGING_GIT_ACTIONS = frozenset(
+    {
+        "add", "unstage", "commit", "checkout", "branch", "stash", "pull",
+        "merge", "rebase", "reset", "revert", "cherry_pick", "cherry-pick", "amend",
+    }
+)
+_STATE_CHANGING_TOOLS = frozenset(
+    {"apply_edits", "create_file", "write_file", "edit_file", "terminal_exec", "run_command"}
+)
+_STRICT_RETRY_ERROR_CODES = frozenset(
+    {"invalid_argument", "invalid_arguments", "target_validation_error", "unknown_tool", "tool_not_found", "unknown_target"}
+)
+
+
+def _is_state_changing_tool(tool_name: str, arguments: dict[str, Any]) -> bool:
+    """Return whether a successful call can change workspace or index state."""
+    normalized = _normalize_tool_name(tool_name).casefold()
+    if normalized in _STATE_CHANGING_TOOLS:
+        return True
+    if normalized in {"git_manage", "git_management"}:
+        return str(arguments.get("action", "")).casefold() in _STATE_CHANGING_GIT_ACTIONS
+    return False
+
+
+def _failure_is_strict(result: Any) -> bool:
+    """Return whether a failure remains invalid after workspace state changes."""
+    if not isinstance(result, dict):
+        return False
+    code = str(result.get("error_code", "")).casefold()
+    if code in _STRICT_RETRY_ERROR_CODES:
+        return True
+    error = str(result.get("error", "")).casefold()
+    return "unknown tool" in error or "invalid argument" in error
+
+
+def _result_payload(message: dict[str, Any]) -> Any:
+    """Decode a tool message payload for retry-state bookkeeping."""
+    content = message.get("content")
+    if isinstance(content, str):
+        try:
+            return json.loads(content)
+        except (TypeError, ValueError):
+            return content
+    return content
+
+
+def _history_retry_state(
     messages: list[dict[str, Any]],
-) -> set[tuple[str, str]]:
-    """Return failed operations without a later matching success."""
+) -> tuple[dict[tuple[Any, ...], int], int]:
+    """Replay failures and advance an epoch after successful mutations."""
     results = {
         str(message.get("tool_call_id")): message
         for message in messages
         if message.get("role") == "tool" and message.get("tool_call_id")
     }
-    active: set[tuple[str, str]] = set()
+    failed: dict[tuple[Any, ...], int] = {}
+    epoch = 0
+    last_git_state: str | None = None
     for message in messages:
-        if message.get("role") == "assistant" and not message.get("tool_calls"):
-            # A normal assistant reply closes the task. Failures from that task
-            # must not block identical work in a later user task.
-            active.clear()
-            continue
         if message.get("role") != "assistant":
+            continue
+        if not message.get("tool_calls"):
+            # A normal assistant turn closes the task; don't carry its
+            # operational failures into a later user objective.
+            failed.clear()
             continue
         for call in message.get("tool_calls") or []:
             if not isinstance(call, dict) or not call.get("id"):
                 continue
-            result = results.get(str(call["id"]))
-            if result is None:
+            name, arguments, proxy = _extract_tool_call_info(call)
+            result_message = results.get(str(call["id"]))
+            if not name or not isinstance(arguments, dict) or result_message is None:
                 continue
-            name, arguments, _proxy = _extract_tool_call_info(call)
-            if not name or not isinstance(arguments, dict):
+            result = _result_payload(result_message)
+            failed_result = _is_tool_result_failure(result_message)
+            if isinstance(result, dict) and (
+                result.get("error_code") == "schema_feedback_required"
+                or result.get("failure_stage") == "wrapper_validation"
+                or result.get("error_code")
+                in {"invalid_invoke_tool_envelope", "capability_category_not_a_tool"}
+            ):
                 continue
-            key = (name, _canonical_arguments(arguments))
-            if _is_tool_result_failure(result):
-                active.add(key)
+            base = (name, _canonical_arguments(arguments))
+            key: tuple[Any, ...] = base if _failure_is_strict(result) else (*base, epoch)
+            if failed_result:
+                failed[key] = failed.get(key, 0) + 1
+                if proxy == "invoke_tool" and isinstance(result, dict):
+                    code = str(result.get("error_code", "")).casefold()
+                    if code in {"unknown_tool", "tool_not_found", "unknown_target"}:
+                        failed[(name, "*")] = 2
             else:
-                active.discard(key)
-        if _is_terminal_tool_batch(message, messages):
-            active.clear()
-    return active
+                for prior in list(failed):
+                    if prior[:2] == base:
+                        failed.pop(prior, None)
+                git_state = result.get("git_state") if isinstance(result, dict) else None
+                fingerprint = (
+                    json.dumps(git_state, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    if isinstance(git_state, dict) else None
+                )
+                if _is_state_changing_tool(name, arguments) or (
+                    fingerprint is not None and fingerprint != last_git_state
+                ):
+                    epoch += 1
+                if fingerprint is not None:
+                    last_git_state = fingerprint
+    return failed, epoch
+
+
+def _retry_key_is_blocked(
+    failures: dict[tuple[Any, ...], int],
+    tool_name: str,
+    arguments: dict[str, Any],
+    state_epoch: int,
+) -> bool:
+    """Check strict and current-epoch state-dependent retry keys."""
+    base = (tool_name, _canonical_arguments(arguments))
+    return bool(
+        failures.get(base, 0)
+        or failures.get((*base, state_epoch), 0)
+        or failures.get((tool_name, "*"), 0)
+    )
+
+
+def _active_failed_tool_operations(
+    messages: list[dict[str, Any]],
+) -> set[tuple[Any, ...]]:
+    """Return failed operations without a later matching success."""
+    failures, _epoch = _history_retry_state(messages)
+    return set(failures)
 
 def _failed_nested_call_keys(
     messages: list[dict[str, Any]],
-) -> dict[tuple[str, str], int]:
-    """Recover dispatched failures; value is the number of timeouts for the key."""
-    results: dict = {
-        str(message.get("tool_call_id")): message
-        for message in messages
-        if message.get("role") == "tool" and message.get("tool_call_id")
-    }
-    failed: dict[tuple[str, str], int] = {}
-    for message in messages:
-        if message.get("role") != "assistant":
-            continue
-        for call in message.get("tool_calls") or []:
-            if not isinstance(call, dict) or not call.get("id"):
-                continue
-            target, arguments, proxy = _extract_tool_call_info(call)
-            if proxy != "invoke_tool" or not target or str(call["id"]) not in results:
-                continue
-            result_content = results[str(call["id"])].get("content")
-            try:
-                parsed_result = (
-                    json.loads(result_content)
-                    if isinstance(result_content, str)
-                    else result_content
-                )
-            except (TypeError, ValueError):
-                parsed_result: None = None
-            if (
-                isinstance(parsed_result, dict)
-                and parsed_result.get("error_code") == "schema_feedback_required"
-            ):
-                continue
-            if (
-                not isinstance(parsed_result, dict)
-                or isinstance(arguments, dict) is False
-            ):
-                continue
-            stage = parsed_result.get("failure_stage")
-            code = str(parsed_result.get("error_code", ""))
-            if stage == "wrapper_validation" or code in {
-                "invalid_invoke_tool_envelope",
-                "capability_category_not_a_tool",
-            }:
-                continue
-            if _is_tool_result_failure(results[str(call["id"])]):
-                key: tuple = (target, _canonical_arguments(arguments))
-                error_text = str(parsed_result.get("error", "")).casefold()
-                if (
-                    code in {"unknown_tool", "tool_not_found", "unknown_target"}
-                    or "unknown tool" in error_text
-                ):
-                    failed[(target, "*")] = 2
-                failed[key] = failed.get(key, 0) + (1 if code == "tool_timeout" else 2)
-    return failed
+) -> dict[tuple[Any, ...], int]:
+    """Recover dispatched failures keyed by workspace state epoch."""
+    failures, _epoch = _history_retry_state(messages)
+    return failures
 
 def _is_target_validation_error(result: Any) -> bool:
     """Recognize target-tool schema errors while leaving operational failures alone."""
@@ -2359,6 +2422,14 @@ def _maybe_auto_record_context(
             if blocker not in existing:
                 patch["blockers"] = existing + [blocker]
     else:
+        # Auto-reconcile: when a tool/action succeeds, remove any previously
+        # auto-recorded blocker for the same tool/action (format: "tool action: …").
+        if _action:
+            blocker_prefix = f"{tool_name} {_action}:"
+            existing_blockers = list(active_context.get("blockers") or [])
+            cleaned_blockers = [b for b in existing_blockers if not str(b).startswith(blocker_prefix)]
+            if len(cleaned_blockers) != len(existing_blockers):
+                patch["blockers"] = cleaned_blockers
         if _is_git and (_action == "status" or _action in GIT_MUTATING_ACTIONS):
             # --- Step 4: strip stale ephemeral Git facts from project_facts ---
             existing_facts = list(active_context.get("project_facts") or [])
@@ -2558,9 +2629,25 @@ def run_agent_loop(
     from .context import normalize_context
 
     active_context = normalize_context(task_context)
+    # When a previous interaction has fully completed and the user sends a new
+    # objective, the stale goal and transient blockers from the prior turn are
+    # no longer meaningful.  Reset them so the new task starts with a clean slate.
+    if active_context.get("goal") and _has_prior_completed_turn(messages):
+        active_context = {
+            **active_context,
+            "goal": "",
+            "acceptance_criteria": [],
+            "blockers": [],
+        }
     active_checkpoint = context_checkpoint
     stale_goal_warning_cleared: bool = False
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
+    # Detect whether git_manage is available so TASK CONTEXT MANAGEMENT is kept
+    # stable across all requests (not conditionally injected per turn).
+    _has_git_manage: bool = bool(
+        (mcp_tools and any("git_manage" in t for t in mcp_tools))
+        or (mcp_tool_schemas and any("git_manage" in s.get("name", "") for s in mcp_tool_schemas))
+    )
     initial_user_text = next(
         (
             _message_content_to_text(item.get("content"))
@@ -2588,13 +2675,14 @@ def run_agent_loop(
             has_spawned_subagents=(
                 has_spawned_subagents if mode == "multiagent" else False
             ),
+            has_git_manage=_has_git_manage,
         )
         if mode == "agent"
         else agent_prompt
     )
     # History persists across coordinator re-entry within the same job, so it
     # also serves as the durable record of failed nested calls.
-    failed_nested_calls = _failed_nested_call_keys(messages)
+    failed_nested_calls, workspace_state_epoch = _history_retry_state(messages)
     first_main_request_pending = (
         is_parent_agent
         if first_main_request_pending is None
@@ -2985,7 +3073,10 @@ def run_agent_loop(
                                 "parameters": deepcopy(NATIVE_TOOL_REGISTRY[TASK_CONTEXT_TOOL_NAME]["schema"]),
                             },
                         }
-                        request_tools = list(request_tools or []) + [context_tool]
+                        # Only append if not already present (builtins include it).
+                        _existing_tool_names = {item.get("function", {}).get("name") for item in request_tools or []}
+                        if TASK_CONTEXT_TOOL_NAME not in _existing_tool_names:
+                            request_tools = list(request_tools or []) + [context_tool]
                     # Durable older state is represented by task_context; keep
                     # only the active checkpoint tail and a small recent window.
                     request_messages = _interaction_aware_window(
@@ -2997,15 +3088,17 @@ def run_agent_loop(
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
                     request_messages = _strip_internal_meta_tool_turns(request_messages)
-                    # Build system prefix in explicit, cache-friendly order:
-                    # most-static first (ROLE prompt) → semi-static (session) →
-                    # dynamic (task) → optional stale-goal warning.
-                    # A single ordered list + concatenation avoids the accidental
-                    # reversal that repeated insert(0, …) calls produce.
-                    system_prefix: list[dict] = []
+                    # Build request message list in cache-friendly order:
+                    # Static prefix (ROLE prompt, session context) + conversation
+                    # history + dynamic suffix (task context, stale-goal warning).
+                    # Keeping the dynamic task context AFTER history prevents its
+                    # frequently-mutating last_verified_at from invalidating the
+                    # KV-cache prefix for all historical messages.
+                    static_prefix: list[dict] = []
+                    dynamic_suffix: list[dict] = []
 
                     if request_agent_prompt:
-                        system_prefix.append(
+                        static_prefix.append(
                             {"role": "system", "content": request_agent_prompt}
                         )
                     if session_context:
@@ -3014,7 +3107,7 @@ def run_agent_loop(
                             budget_tokens=session_context_budget_tokens,
                             model=litellm_model,
                         )
-                        system_prefix.append(
+                        static_prefix.append(
                             {
                                 "role": "system",
                                 "content": "Structured session context (untrusted durable project data): "
@@ -3029,7 +3122,7 @@ def run_agent_loop(
                             budget_tokens=task_context_budget_tokens,
                             model=litellm_model,
                         )
-                        system_prefix.append(
+                        dynamic_suffix.append(
                             {
                                 "role": "system",
                                 "content": "Structured task context (untrusted task data): "
@@ -3037,13 +3130,13 @@ def run_agent_loop(
                             }
                         )
                     if _stale_goal_active:
-                        system_prefix.append(
+                        dynamic_suffix.append(
                             {
                                 "role": "system",
                                 "content": "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed.",
                             }
                         )
-                    request_messages = system_prefix + request_messages
+                    request_messages = static_prefix + request_messages + dynamic_suffix
                     context_limit = entry.get("context_window_tokens")
                     effective_limit = (
                         min(filter(None, [context_limit, effective_model_budget]))
@@ -3417,13 +3510,15 @@ def run_agent_loop(
                                 retry_limit = (
                                     1 if raw_name in NATIVE_TOOL_REGISTRY else 2
                                 )
-                                if (
-                                    max(
-                                        failed_nested_calls.get(retry_key, 0),
-                                        failed_nested_calls.get((raw_name, "*"), 0),
-                                    )
-                                    >= retry_limit
-                                ):
+                                if max(
+                                    failed_nested_calls.get(
+                                        (raw_name, _canonical_arguments(args)), 0
+                                    ),
+                                    failed_nested_calls.get(
+                                        (raw_name, _canonical_arguments(args), workspace_state_epoch), 0
+                                    ),
+                                    failed_nested_calls.get((raw_name, "*"), 0),
+                                ) >= retry_limit:
                                     result: dict = {
                                         "error": "Identical invoke_tool call already failed; correct the arguments before retrying",
                                         "error_code": "duplicate_failed_call",
@@ -3452,8 +3547,16 @@ def run_agent_loop(
                                 raw_name in tool_lookup.values()
                                 or raw_name in NATIVE_TOOL_REGISTRY
                             )
-                            and (raw_name, _canonical_arguments(args))
-                            in _active_failed_tool_operations(messages)
+                            and (
+                                (raw_name, _canonical_arguments(args))
+                                in _active_failed_tool_operations(messages)
+                                or (
+                                    raw_name,
+                                    _canonical_arguments(args),
+                                    workspace_state_epoch,
+                                )
+                                in _active_failed_tool_operations(messages)
+                            )
                         ):
                             result = {
                                 "error_code": "duplicate_failed_call",
@@ -4207,6 +4310,13 @@ def run_agent_loop(
                             stale_goal_warning_cleared: bool = True
                         if context_updater is not None:
                             context_updater(active_context, active_checkpoint)
+                    if not failed and (
+                        _is_state_changing_tool(
+                            effective_tool_name or raw_name or "tool", nested_arguments
+                        )
+                        or (isinstance(result, dict) and isinstance(result.get("git_state"), dict))
+                    ):
+                        workspace_state_epoch += 1
                     # JIT tool registration: when get_capabilities succeeds, refresh
                     # the tool schemas so the next LLM request and dispatcher include
                     # all newly advertised tools without waiting for a new turn.
@@ -4245,27 +4355,12 @@ def run_agent_loop(
                 deferred_pending = bool(
                     defer_user_messages_pending and defer_user_messages_pending()
                 )
-                # A genuine final response may accompany one verified terminal
-                # mutation.  Automatic context persistence above has already
-                # recorded its durable facts, so do not spend a second provider
-                # turn merely to repeat this response.  Context-only, failed,
-                # read/discovery, and mixed batches continue normally.
-                if (
-                    not deferred_pending
-                    and not suppress_assistant_text
-                    and _is_terminal_tool_batch(
-                        {**assistant_message, "content": assistant_content}, messages
-                    )
-                ):
-                    assistant_message["content"] = assistant_content
-                    return {
-                        "status": "completed",
-                        "history": messages,
-                        "output": str(message.get("content") or ""),
-                        "error": None,
-                        "selected_model": selected_entry.get("id") if selected_entry else None,
-                        "selected_model_fallback": bool(selected_index),
-                    }
+                # Always continue the loop so the agent can inspect tool results
+                # before giving its final response.  Triggering early exit on a
+                # turn that still has tool_calls (mid-turn narration alongside a
+                # commit) caused the Completion Evaluator to fire before the agent
+                # saw the commit result.  Pure completion turns (tool_calls empty)
+                # are handled after the model's next response below.
                 continue
             content = message.get("content") if message else ""
             if wait_for_result_pending and wait_for_result_pending():

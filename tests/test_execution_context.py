@@ -84,8 +84,8 @@ def test_agent_request_uses_selected_schemas_and_instruction_modules(monkeypatch
     assert result["status"] == "completed"
     assert "mcp_local_read_files" in names
     assert "mcp_local_deploy_service" not in names
-    assert "mcp_nexus_native_get_capabilities" in names
-    assert "mcp_nexus_native_get_tool_details" in names
+    assert "get_capabilities" in names
+    assert "get_tool_details" in names
     system = observed["messages"][0]["content"]
     assert "Never guess tools." in system
     assert "Track completion." in system

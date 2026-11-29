@@ -37,7 +37,7 @@ class StagingResult:
 
     outcome: str
     safe_staging_set: list[str]
-    excluded_files: list[str]
+    excluded_files: list[dict[str, str]]
     files_requiring_review: list[FileClassification]
     blocked_files: list[FileClassification]
     staging_token: StagingToken | None
@@ -170,7 +170,7 @@ class StagingOrchestrator:
         allow_risky_set: set[str] = set(allow_risky or []) - {"sensitive"}
 
         safe: list[str] = []
-        excluded: list[str] = []
+        excluded: list[dict[str, str]] = []
         review: list[FileClassification] = []
         blocked: list[FileClassification] = []
 
@@ -193,7 +193,13 @@ class StagingOrchestrator:
             if cat in rules.allow_categories:
                 safe.append(fc.path)
             elif cat in rules.exclude_categories:
-                excluded.append(fc.path)
+                excluded.append(
+                    {
+                        "path": fc.path,
+                        "category": fc.category,
+                        "reason": fc.reason,
+                    }
+                )
             elif cat in rules.review_categories:
                 review.append(fc)
             else:
@@ -247,8 +253,14 @@ class StagingOrchestrator:
         for path in staging_result.safe_staging_set:
             excluded_by: str | None = match_exclude_pattern(path, exclude_paths)
             if excluded_by is not None:
-                if path not in new_excluded:
-                    new_excluded.append(path)
+                if not any(item.get("path") == path for item in new_excluded):
+                    new_excluded.append(
+                        {
+                            "path": path,
+                            "category": "excluded",
+                            "reason": f"Excluded by exclude_paths pattern: {excluded_by}",
+                        }
+                    )
                 logger.debug(
                     "exclude_paths: removing %r (matched %r)", path, excluded_by
                 )
@@ -337,6 +349,7 @@ class StagingOrchestrator:
         preview_only: bool = True,
         exclude_paths: list[str] | None = None,
         allow_risky: list[str] | None = None,
+        include_paths: list[str] | None = None,
     ) -> StagingResult:
         """Prepare and optionally execute staged file selection.
 
@@ -347,6 +360,8 @@ class StagingOrchestrator:
             allow_risky: Risk categories to promote from excluded/review to safe.
                 Allowed values: ``["large-binary", "unknown"]``.
                 ``"sensitive"`` is never allowed.
+            include_paths: Optional repository-relative paths to classify and stage.
+                When omitted, all changed and untracked paths are considered.
 
         Returns:
             ``StagingResult`` describing what was (or would be) staged.
@@ -365,15 +380,35 @@ class StagingOrchestrator:
             len(already_staged),
         )
 
-        # Pre-filter exclude_paths before classification so excluded files
-        # move straight to excluded_files and never trigger outcome='blocked'.
-        pre_excluded: list[str] = []
+        # Pre-filter include/exclude paths before classification.  Selected-path
+        # staging must validate exactly the paths requested by the caller rather
+        # than silently classifying and staging the whole worktree.
+        selected_paths = {
+            str(Path(path).as_posix()).lstrip("./")
+            for path in (include_paths or [])
+        }
+
+        def selected(path: str) -> bool:
+            if not selected_paths:
+                return True
+            normalized = str(Path(path).as_posix()).lstrip("./")
+            return normalized in selected_paths
+
+        pre_excluded: list[dict[str, str]] = []
         candidate_files: list[tuple[str, str]] = []
         for path, status_code in git_files:
+            if not selected(path):
+                continue
             matched_pat = match_exclude_pattern(path, exclude_paths)
             if matched_pat is not None:
-                if path not in pre_excluded:
-                    pre_excluded.append(path)
+                if not any(item.get("path") == path for item in pre_excluded):
+                    pre_excluded.append(
+                        {
+                            "path": path,
+                            "category": "excluded",
+                            "reason": f"Excluded by exclude_paths pattern: {matched_pat}",
+                        }
+                    )
                 logger.debug(
                     "exclude_paths (pre-filter): excluding %r (matched %r)",
                     path,
@@ -384,10 +419,20 @@ class StagingOrchestrator:
 
         remaining_already_staged: list[str] = []
         for path in already_staged:
+            if not selected(path):
+                # Existing staged entries outside a selected add set must remain
+                # untouched, but do not include them in this staging operation.
+                continue
             matched_pat = match_exclude_pattern(path, exclude_paths)
             if matched_pat is not None:
-                if path not in pre_excluded:
-                    pre_excluded.append(path)
+                if not any(item.get("path") == path for item in pre_excluded):
+                    pre_excluded.append(
+                        {
+                            "path": path,
+                            "category": "excluded",
+                            "reason": f"Excluded by exclude_paths pattern: {matched_pat}",
+                        }
+                    )
             else:
                 remaining_already_staged.append(path)
 
@@ -404,9 +449,11 @@ class StagingOrchestrator:
         # Merge pre-excluded files into excluded_files
         if pre_excluded:
             merged_excluded = list(pre_excluded)
-            for path in result.excluded_files:
-                if path not in merged_excluded:
-                    merged_excluded.append(path)
+            excluded_paths_seen = {item.get("path") for item in merged_excluded}
+            for item in result.excluded_files:
+                if item.get("path") not in excluded_paths_seen:
+                    merged_excluded.append(item)
+                    excluded_paths_seen.add(item.get("path"))
             result = StagingResult(
                 outcome=result.outcome,
                 safe_staging_set=result.safe_staging_set,

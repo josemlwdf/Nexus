@@ -315,7 +315,7 @@ class ValidationGate:
                 )
             if categories - {"sensitive"}:
                 suggested.append(
-                    "Use exclude_paths parameter to automatically exclude these files."
+                    "Use git_manage(action='unstage', add_paths=[...]) to remove excluded files from the index, or exclude them before staging."
                 )
             raise ValidationError(
                 reason=(

@@ -105,6 +105,7 @@ def select_instruction_modules(
     mode: str,
     task_context: dict[str, Any] | None = None,
     has_spawned_subagents: bool = False,
+    has_git_manage: bool = False,
 ) -> str:
     """Keep the core contract and add optional instruction sections as needed."""
     lines = prompt.splitlines()
@@ -161,7 +162,7 @@ def select_instruction_modules(
     for name, content in sections:
         keep = name is None or name in _CORE_INSTRUCTION_SECTIONS
         if name == "TASK CONTEXT MANAGEMENT":
-            keep = context_needed
+            keep = context_needed or has_git_manage
         elif name in {"SUBAGENT RULES", "ASYNC EXECUTION"}:
             keep = delegation_needed
         elif name in _OPTIONAL_INSTRUCTION_SECTIONS:
