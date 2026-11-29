@@ -2478,8 +2478,8 @@ def test_evaluate_commit_cleanliness(result, expected) -> None:
 
     assert evaluate_commit_cleanliness(result) == expected
 
-def test_complex_initial_request_escalates_effort(monkeypatch) -> None:
-    """Test complex initial request escalates effort function."""
+def test_complex_initial_request_uses_default_effort(monkeypatch) -> None:
+    """Test complex requests use the model's default effort unless changed."""
     sent: list = []
     monkeypatch.setattr(
         loop,
@@ -2498,7 +2498,7 @@ def test_complex_initial_request_escalates_effort(monkeypatch) -> None:
         ],
         is_parent_agent=True,
     )
-    assert sent[0]["reasoning_effort"] == "high"
+    assert sent[0]["reasoning_effort"] == "medium"
 
 def test_context_patch_keeps_supported_verification_and_omits_unsupported(
     monkeypatch,
