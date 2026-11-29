@@ -16,7 +16,7 @@ The JSON Schema below is the registered input contract. Required fields appear i
 {
   "properties": {
     "tool_name": {
-      "description": "Canonical registered tool name (for example 'read_files'). Prefixed aliases such as 'handy_coder_read_files' are accepted. (Required: True)",
+      "description": "Canonical registered tool name (for example 'read_files'). Prefixed aliases such as 'nexus_read_files' are accepted. (Required: True)",
       "title": "Tool Name",
       "type": "string"
     }
