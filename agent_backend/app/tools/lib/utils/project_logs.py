@@ -31,9 +31,9 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 def _project_dir() -> Path:
-    """Return workspace log directory under .handy-coder/.logs."""
+    """Return workspace log directory under the session state directory (.logs)."""
     root = Path(support.ROOT)
-    state_dir = support.ensure_handy_coder_state_dir(root)
+    state_dir = support.ensure_state_dir(root)
     return state_dir / ".logs"
 
 def _ensure_dirs() -> dict[str, Path]:

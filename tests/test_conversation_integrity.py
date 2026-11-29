@@ -289,6 +289,31 @@ class TestInteractionAwareWindow:
 
 
 class TestToolAttemptPruning:
+    def test_failed_call_stays_in_window_until_matching_success(self) -> None:
+        from agent_backend.app.agent.loop import _interaction_aware_window
+
+        messages = [
+            {"role": "user", "content": "Fix the file"},
+            {"role": "assistant", "tool_calls": [_tool_call("failed", "read_files", {"path": "x"})]},
+            {"role": "tool", "tool_call_id": "failed", "content": '{"error_code":"not_found"}'},
+            {"role": "assistant", "tool_calls": [_tool_call("other", "list_dir", {})]},
+            {"role": "tool", "tool_call_id": "other", "content": "ok"},
+        ]
+        window = _interaction_aware_window(messages, target_recent=1)
+        assert any(m.get("tool_call_id") == "failed" for m in window)
+        assert any(m.get("role") == "assistant" and any(
+            call.get("id") == "failed" for call in m.get("tool_calls", [])
+        ) for m in window)
+
+        messages.extend([
+            {"role": "assistant", "tool_calls": [_tool_call("success", "read_files", {"path": "x"})]},
+            {"role": "tool", "tool_call_id": "success", "content": "ok"},
+        ])
+        window = _interaction_aware_window(messages, target_recent=1)
+        from agent_backend.app.agent.loop import _prune_superseded_tool_attempts
+        window = _prune_superseded_tool_attempts(window)
+        assert all(m.get("tool_call_id") != "failed" for m in window)
+
     def test_superseded_narrated_call_drops_message_and_result(self) -> None:
         messages = [
             {"role": "user", "content": "Retry this"},

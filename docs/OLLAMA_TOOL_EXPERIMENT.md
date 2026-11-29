@@ -2,13 +2,13 @@
 
 **Run date:** 2026-10-31 (Europe/Paris)  
 **Model:** `ollama-gemma4` / `gemma4:e2b`  
-**Result:** The model and Nexus backend exercised the registered Handy Coder tool set. Of 22 registry entries, 19 completed successfully, 2 were partial, and 1 failed at the tool level. Full job transcripts and a consolidated summary are saved under `tmp/ollama-tool-experiment/20261031-122230-158b5d03/evidence/`.
+**Result:** The model and Nexus backend exercised the registered Nexus tool set. Of 22 registry entries, 19 completed successfully, 2 were partial, and 1 failed at the tool level. Full job transcripts and a consolidated summary are saved under `tmp/ollama-tool-experiment/20261031-122230-158b5d03/evidence/`.
 
 ## Scope and setup
 
-The configured MCP server is `handy-coder`. It exposes four tools directly to Nexus: `discover_tools`, `get_capabilities`, `get_tool_details`, and `invoke_tool`. Calling `discover_tools` with `query="*"` through a Nexus job returned 22 registry entries. This distinction matters: Gemma receives the four wrapper functions, and it reaches the 22 registered operations through `invoke_tool`.
+The configured MCP server is `nexus`. It exposes four tools directly to Nexus: `discover_tools`, `get_capabilities`, `get_tool_details`, and `invoke_tool`. Calling `discover_tools` with `query="*"` through a Nexus job returned 22 registry entries. This distinction matters: Gemma receives the four wrapper functions, and it reaches the 22 registered operations through `invoke_tool`.
 
-The selected model in the current config is `ollama-gemma4`. The running backend was reachable at `http://127.0.0.1:8000`; `GET /mcp` reported live discovery of all four wrapper tools, and `GET /llm/models` reported Ollama selected. The Handy Coder server and Nexus app are running in the Kali WSL distro. The earlier zero-tool run used the default WSL distro (CTFEnum), where `/opt/handy-coder-mcp` is absent. That earlier result was an environment selection mistake and is superseded by the live API evidence below.
+The selected model in the current config is `ollama-gemma4`. The running backend was reachable at `http://127.0.0.1:8000`; `GET /mcp` reported live discovery of all four wrapper tools, and `GET /llm/models` reported Ollama selected. The Nexus MCP server and Nexus app are running in the Kali WSL distro. The earlier zero-tool run used the default WSL distro (CTFEnum), where the MCP server is absent. That earlier result was an environment selection mistake and is superseded by the live API evidence below.
 
 The original API instance left two probe jobs running without tool history (`apply_edits` and `code_get_diagnostics`). To avoid queueing more work behind those jobs, I launched a separate Nexus `create_app()` instance on port 8001 with an isolated database and a 30-second MCP timeout. It used the same config and MCP server, with Ollama selected. The app was started by [run_ollama_sweep_backend.py](../scripts/run_ollama_sweep_backend.py).
 

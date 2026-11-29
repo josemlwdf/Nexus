@@ -1,6 +1,6 @@
-"""End-to-end timeout contract check against an installed Handy Coder MCP server.
+"""End-to-end timeout contract check against an installed Nexus MCP server.
 
-Run with ``$env:NEXUS_RUN_HANDY_CODER_TIMEOUT_INTEGRATION='1'; pytest -q
+Run with ``$env:NEXUS_RUN_TIMEOUT_INTEGRATION='1'; pytest -q
 tests/test_run_tests_timeout_integration.py``. The configured MCP server must be
 available on this machine; the model response itself is fully deterministic.
 """
@@ -22,8 +22,8 @@ from agent_backend.app.agent.mcp_client import MCPClientManager
 
 
 pytestmark = pytest.mark.skipif(
-    os.getenv("NEXUS_RUN_HANDY_CODER_TIMEOUT_INTEGRATION") != "1",
-    reason="set NEXUS_RUN_HANDY_CODER_TIMEOUT_INTEGRATION=1 to run Handy Coder",
+    os.getenv("NEXUS_RUN_TIMEOUT_INTEGRATION") != "1",
+    reason="set NEXUS_RUN_TIMEOUT_INTEGRATION=1 to run the Nexus MCP integration test",
 )
 
 
@@ -48,13 +48,13 @@ def test_run_tests_timeout_result_survives_backend_job(
     source_config = Path(os.getenv("NEXUS_CONFIG_PATH", root / "config.json"))
     source = json.loads(source_config.read_text(encoding="utf-8"))
     servers = source.get("mcp", [])
-    handy = next((item for item in servers if item.get("name") == "handy-coder"), None)
+    handy = next((item for item in servers if item.get("name") == "nexus"), None)
     if not handy:
-        pytest.skip("configured Handy Coder MCP server is unavailable")
+        pytest.skip("configured Nexus MCP server is unavailable")
     command = handy.get("command")
     executable = Path(command) if isinstance(command, str) else None
     if executable is not None and not executable.exists():
-        pytest.skip(f"Handy Coder MCP executable is not installed: {executable}")
+        pytest.skip(f"Nexus MCP executable is not installed: {executable}")
 
     fixture = tmp_path / "test_timeout_fixture.py"
     fixture.write_text(

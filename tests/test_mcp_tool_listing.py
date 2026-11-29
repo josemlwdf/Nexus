@@ -13,7 +13,7 @@ def test_mcp_info_lists_native_then_each_server_alphabetically() -> None:
         def json(self) -> dict:
             return {
                 "servers": [
-                    {"name": "handy-coder", "tools": ["invoke_tool", "get_tool_details"]},
+                    {"name": "nexus", "tools": ["invoke_tool", "get_tool_details"]},
                     {"name": "mcp-y", "tools": ["zeta", "alpha"]},
                     {"name": "mcp-x", "tools": ["second", "first"]},
                 ],

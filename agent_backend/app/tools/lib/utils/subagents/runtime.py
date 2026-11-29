@@ -43,7 +43,7 @@ _CANCEL_EVENTS: dict[str, threading.Event] = {}
 # status "unavailable" and opens no frame and creates no task.
 _COOP_EXPLICIT: bool = False
 
-# In-process git_state store; persisted to .handy-coder/state.json by on_tool_result.
+# In-process git_state store; persisted to the session state directory (state.json) by on_tool_result.
 _GIT_STATE_STORE: dict = {}
 
 def configure_runtime(
@@ -234,11 +234,11 @@ def _changed_files(tool_name: str, result: Any, args: dict[str, Any]) -> list[st
 
 def _project_state_path() -> Path:
     """Return the workspace-local path for shared project state."""
-    return support.ensure_handy_coder_state_dir() / _PROJECT_STATE_FILE
+    return support.ensure_state_dir() / _PROJECT_STATE_FILE
 
 def _legacy_auto_commit_state_path() -> Path:
     """Return the legacy automatic-commit state path used before state.json."""
-    return support.ensure_handy_coder_state_dir() / _LEGACY_AUTO_COMMIT_STATE_FILE
+    return support.ensure_state_dir() / _LEGACY_AUTO_COMMIT_STATE_FILE
 
 def _sanitize_pending_change_summaries(raw: Any) -> list[dict[str, Any]]:
     """Normalize persisted pending change summaries into a safe canonical shape."""

@@ -11,7 +11,7 @@ Skills are Markdown files with a small frontmatter block::
     Body of the skill...
 
 They live in ``skills/<name>/SKILL.md`` (override the base directory with
-``HANDY_CODER_SKILLS_DIR``).
+``NEXUS_SKILLS_DIR``).
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from pydantic import Field
 
 from ...utils.support import describe
 
-SKILLS_DIR_ENV: str = "HANDY_CODER_SKILLS_DIR"
+SKILLS_DIR_ENV: str = "NEXUS_SKILLS_DIR"
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parents[4] / "skills"
 BASELINE_SKILLS = frozenset(
     {"grill-me", "handoff", "mcp-tools-only", "plan"}

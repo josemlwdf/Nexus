@@ -780,7 +780,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     pending_system_messages
                 )
             log.write(
-                f"[bold {HIGHLIGHT}]Started session[/bold {HIGHLIGHT}] {job_id}",
+                f"[bold {HIGHLIGHT}]Started session[/bold {HIGHLIGHT}] {job_id}. You'll be redirected soon...",
                 scroll_end=False,
             )
             await self._fetch_and_store_job(job_id)

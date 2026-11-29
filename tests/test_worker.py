@@ -1057,7 +1057,7 @@ def test_subagent_mcp_rpc_uses_parent_conversation_client() -> None:
         target=JobWorkerManager._serve_subagent_mcp, args=(parent, conversation)
     )
     server.start()
-    tool_id = '["handy-coder","invoke_tool"]'
+    tool_id = '["nexus","invoke_tool"]'
     child.send({"type": "tool_call", "id": "call-1", "name": tool_id, "arguments": {"operation": "read"}})
     response = child.recv()
     child.send({"type": "result"})

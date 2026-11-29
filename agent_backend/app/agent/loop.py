@@ -68,12 +68,12 @@ from .tool_names import (
     is_capability_category,
 )
 from .tool_names import (
-    normalize_handy_coder_tool_name as _normalize_handy_coder_tool_name,
+    normalize_tool_name as _normalize_tool_name,
 )
 from .tools.question import validate_question_arguments
 from .tools.task_context import validate_task_context_arguments
 
-HANDY_CODER_PROXY_NAMES = frozenset(
+PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
 )
 
@@ -131,9 +131,9 @@ def _message_content_to_text(content: Any) -> str:
 def _is_proxy_tool_reference(name: Any) -> bool:
     """Recognize proxy names and their qualified MCP server/tool IDs."""
     if isinstance(name, str):
-        if _normalize_handy_coder_tool_name(name) == "invoke_tool":
+        if _normalize_tool_name(name) == "invoke_tool":
             return True
-        if name in HANDY_CODER_PROXY_NAMES:
+        if name in PROXY_NAMES:
             return True
         try:
             qualified = json.loads(name)
@@ -142,14 +142,14 @@ def _is_proxy_tool_reference(name: Any) -> bool:
         return (
             isinstance(qualified, list)
             and len(qualified) == 2
-            and qualified[0] == "handy-coder"
-            and qualified[1] in HANDY_CODER_PROXY_NAMES
+            and qualified[0] == "nexus"
+            and qualified[1] in PROXY_NAMES
         )
     return False
 
 def _is_subagent_only_proxy_tool(name: Any) -> bool:
     """Return whether a tool reference targets a subagent-only Handy Coder tool."""
-    if _normalize_handy_coder_tool_name(name) in {"invoke_tool", "get_tool_details"}:
+    if _normalize_tool_name(name) in {"invoke_tool", "get_tool_details"}:
         return True
     if not isinstance(name, str):
         return False
@@ -160,7 +160,7 @@ def _is_subagent_only_proxy_tool(name: Any) -> bool:
     return (
         isinstance(qualified, list)
         and len(qualified) == 2
-        and qualified[0] == "handy-coder"
+        and qualified[0] == "nexus"
         and qualified[1] in {"invoke_tool", "get_tool_details"}
     )
 
@@ -436,7 +436,7 @@ def _to_litellm_tool_schemas(
             continue
         # The agent-facing tool contract is the local nexus-native registry.
         # Do not publish legacy Handy Coder aliases or wrapper entry points.
-        if server_name.casefold() == "handy-coder":
+        if server_name.casefold() == "nexus":
             continue
         tool_id = item.get("tool_id")
         if not isinstance(tool_id, str):
@@ -444,8 +444,13 @@ def _to_litellm_tool_schemas(
         if tool_id in published_tool_ids:
             continue
         published_tool_ids.add(tool_id)
-        # Qualify registered tools with the server namespace for provider calls.
-        function_name_source = f"mcp_{server_name.replace('-', '_')}_{raw_name}"
+        # Native tools have globally unique registry names and are exposed bare;
+        # external MCP tools retain their server namespace.
+        function_name_source = (
+            raw_name
+            if server_name.casefold() == "nexus-native"
+            else f"mcp_{server_name.replace('-', '_')}_{raw_name}"
+        )
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", function_name_source)
         name = re.sub(r"_+", "_", name).strip("_") or "mcp_tool"
         if not name[0].isalpha():
@@ -1057,9 +1062,38 @@ def _interaction_aware_window(
 
     # Filter groups within the active checkpoint window.
     # If checkpoint > 0, include groups that have messages at or after checkpoint.
+    active_failures = _active_failed_tool_operations(messages)
+    result_by_id = {
+        str(message.get("tool_call_id")): message
+        for message in messages
+        if message.get("role") == "tool" and message.get("tool_call_id")
+    }
+
+    def contains_active_failure(group: list[dict[str, Any]]) -> bool:
+        for message in group:
+            if message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict) or not call.get("id"):
+                    continue
+                name, arguments, _proxy = _extract_tool_call_info(call)
+                result = result_by_id.get(str(call["id"]))
+                key = (name, _canonical_arguments(arguments)) if name else None
+                if (
+                    key in active_failures
+                    and result is not None
+                    and _is_tool_result_failure(result)
+                ):
+                    return True
+        return False
+
     eligible_groups: list[tuple[list[dict[str, Any]], list[int]]] = []
     for group, indices in groups_with_indices:
-        if checkpoint <= 0 or any(idx >= checkpoint for idx in indices):
+        if (
+            checkpoint <= 0
+            or any(idx >= checkpoint for idx in indices)
+            or contains_active_failure(group)
+        ):
             eligible_groups.append((group, indices))
 
     # The low-level partitioner keeps assistant tool batches separate. For
@@ -1098,6 +1132,37 @@ def _interaction_aware_window(
         if count >= target_recent:
             break
     selected_groups.reverse()
+
+    # Failed operations remain visible for the lifetime of the active task,
+    # even when newer turns push them outside the ordinary recent window.
+    if active_failures:
+        selected_ids = {id(group) for group in selected_groups}
+        pinned: list[tuple[list[dict[str, Any]], list[int]]] = []
+        for group, _indices in eligible_groups:
+            if id(group) in selected_ids:
+                continue
+            should_pin = False
+            for message in group:
+                if message.get("role") != "assistant":
+                    continue
+                for call in message.get("tool_calls") or []:
+                    if not isinstance(call, dict) or not call.get("id"):
+                        continue
+                    name, arguments, _proxy = _extract_tool_call_info(call)
+                    result = result_by_id.get(str(call["id"]))
+                    key = (name, _canonical_arguments(arguments)) if name else None
+                    if (
+                        key in active_failures
+                        and result is not None
+                        and _is_tool_result_failure(result)
+                    ):
+                        should_pin = True
+                        break
+                if should_pin:
+                    break
+            if should_pin:
+                pinned.append((group, _indices))
+        selected_groups = [group for group, _ in pinned] + selected_groups
 
     has_user = any(m.get("role") == "user" for g in selected_groups for m in g)
 
@@ -1217,7 +1282,7 @@ def _successful_tool_evidence(
                 continue
             args = event.get("arguments")
             args = args if isinstance(args, dict) else {}
-            if _normalize_handy_coder_tool_name(event.get("name")) == "invoke_tool":
+            if _normalize_tool_name(event.get("name")) == "invoke_tool":
                 name = str(args.get("tool_name") or "")
                 nested = args.get("arguments")
                 if isinstance(nested, str):
@@ -1699,6 +1764,8 @@ def _extract_tool_call_info(
         args: dict = {}
 
     tool_name = str(raw_name).strip()
+    if tool_name.startswith("mcp_nexus_native_"):
+        tool_name = tool_name[len("mcp_nexus_native_") :]
     if tool_name.startswith("["):
         try:
             legacy_names = json.loads(tool_name)
@@ -1709,7 +1776,7 @@ def _extract_tool_call_info(
         except (TypeError, ValueError):
             pass
 
-    canonical_name = _normalize_handy_coder_tool_name(tool_name)
+    canonical_name = _normalize_tool_name(tool_name)
     proxy_name: None = None
     if canonical_name == "invoke_tool":
         proxy_name: str = "invoke_tool"
@@ -1852,6 +1919,42 @@ def _canonical_arguments(arguments: dict[str, Any]) -> str:
     return json.dumps(
         arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
+
+def _active_failed_tool_operations(
+    messages: list[dict[str, Any]],
+) -> set[tuple[str, str]]:
+    """Return failed operations without a later matching success."""
+    results = {
+        str(message.get("tool_call_id")): message
+        for message in messages
+        if message.get("role") == "tool" and message.get("tool_call_id")
+    }
+    active: set[tuple[str, str]] = set()
+    for message in messages:
+        if message.get("role") == "assistant" and not message.get("tool_calls"):
+            # A normal assistant reply closes the task. Failures from that task
+            # must not block identical work in a later user task.
+            active.clear()
+            continue
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict) or not call.get("id"):
+                continue
+            result = results.get(str(call["id"]))
+            if result is None:
+                continue
+            name, arguments, _proxy = _extract_tool_call_info(call)
+            if not name or not isinstance(arguments, dict):
+                continue
+            key = (name, _canonical_arguments(arguments))
+            if _is_tool_result_failure(result):
+                active.add(key)
+            else:
+                active.discard(key)
+        if _is_terminal_tool_batch(message, messages):
+            active.clear()
+    return active
 
 def _failed_nested_call_keys(
     messages: list[dict[str, Any]],
@@ -2058,6 +2161,7 @@ def _prune_duplicate_tool_calls(
         call_id
         for call_id, name, args_key, batch_index in completed
         if latest_batch.get((name, args_key)) != batch_index
+        and not _is_tool_result_failure(result_by_id.get(call_id, {}))
     }
 
     if not remove_ids:
@@ -2366,7 +2470,7 @@ def _reconcile_available_tool_blockers(
         available.add(actual_name)
         if proxy_name == "invoke_tool" or actual_name in {
             "invoke_tool",
-            "mcp_handy_coder_invoke_tool",
+            "mcp_nexus_invoke_tool",
         }:
             available.add("invoke_tool")
 
@@ -2432,8 +2536,8 @@ def run_agent_loop(
     wait_for_result_pending: Callable[[], bool] | None = None,
     execution_registry_callback: Callable[[dict[str, Any]], Any] | None = None,
     execution_registry_conversation_id: str | None = None,
-    handy_coder_categories: list[str] | None = None,
-    handy_coder_capability_map: dict[str, list[str]] | None = None,
+    nexus_categories: list[str] | None = None,
+    nexus_capability_map: dict[str, list[str]] | None = None,
     coordinator_working_path: str | None = None,
     mode: str | None = None,
     plan_path: str | None = None,
@@ -2444,6 +2548,7 @@ def run_agent_loop(
     stale_goal_warning_state_provider: Callable[[], bool] | None = None,
     compaction_trigger_ratio: float = 0.6,
     overflow_compaction_retries: int = 1,
+    mcp_tool_schemas_provider: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
     # Legacy direct callers that identify a root coordinator retain that role;
@@ -2498,8 +2603,8 @@ def run_agent_loop(
             and (is_parent_agent or mode in {"agent", "plan"})
         )
     )
-    handy_coder_actions: set = set()
-    handy_coder_invoke_id: str = "invoke_tool"
+    nexus_actions: set = set()
+    nexus_invoke_id: str = "invoke_tool"
     if mcp_tool_schemas:
         provider_schemas: list = list(mcp_tool_schemas)
         if mode == "plan":
@@ -2691,7 +2796,14 @@ def run_agent_loop(
     task_execution_outcome_seen = False
 
     def resolve_provider_tool_name(function_name: Any) -> Any:
-        return tool_lookup.get(function_name) or function_name
+        resolved = tool_lookup.get(function_name)
+        if resolved is not None:
+            return resolved
+        if isinstance(function_name, str) and function_name.startswith(
+            "mcp_nexus_native_"
+        ):
+            return function_name[len("mcp_nexus_native_") :]
+        return function_name
 
     if not messages:
         messages: list = [{"role": "user", "content": prompt}]
@@ -2849,7 +2961,22 @@ def run_agent_loop(
                             agent_prompt,
                             litellm_tools,
                         )
-                    if task_execution_outcome_seen or bool(active_context.get("blockers")):
+                    # Compute stale-goal state once so both tool-gating and
+                    # the system-prefix injection use the same value.
+                    from .context import bound_structured_context, is_goal_likely_stale
+
+                    _warning_cleared = (
+                        stale_goal_warning_cleared
+                        or (
+                            stale_goal_warning_state_provider()
+                            if stale_goal_warning_state_provider is not None
+                            else False
+                        )
+                    )
+                    _stale_goal_active = not _warning_cleared and is_goal_likely_stale(
+                        active_context, len(messages), active_checkpoint
+                    )
+                    if task_execution_outcome_seen or bool(active_context.get("blockers")) or _stale_goal_active:
                         context_tool = {
                             "type": "function",
                             "function": {
@@ -2875,8 +3002,6 @@ def run_agent_loop(
                     # dynamic (task) → optional stale-goal warning.
                     # A single ordered list + concatenation avoids the accidental
                     # reversal that repeated insert(0, …) calls produce.
-                    from .context import bound_structured_context, is_goal_likely_stale
-
                     system_prefix: list[dict] = []
 
                     if request_agent_prompt:
@@ -2911,17 +3036,7 @@ def run_agent_loop(
                                 + json.dumps(bounded_active, ensure_ascii=False),
                             }
                         )
-                    warning_cleared = (
-                        stale_goal_warning_cleared
-                        or (
-                            stale_goal_warning_state_provider()
-                            if stale_goal_warning_state_provider is not None
-                            else False
-                        )
-                    )
-                    if not warning_cleared and is_goal_likely_stale(
-                        active_context, len(messages), active_checkpoint
-                    ):
+                    if _stale_goal_active:
                         system_prefix.append(
                             {
                                 "role": "system",
@@ -2951,32 +3066,10 @@ def run_agent_loop(
                         request_messages, task_context=active_context
                     )
                     completion_kwargs["messages"] = request_messages
-                    if first_main_request_pending and thinking_level is None:
-                        complexity_text = task_text.casefold()
-                        complexity_signals: tuple = (
-                            "implement",
-                            "implementation",
-                            "debug",
-                            "troubleshoot",
-                            "refactor",
-                            "migrate",
-                            "multi-step",
-                            "step by step",
-                            "planning",
-                            "architecture",
-                            "security",
-                            "production",
-                            "high impact",
-                            "breaking change",
-                        )
-                        if len(complexity_text.split()) >= 8 and any(
-                            signal in complexity_text for signal in complexity_signals
-                        ):
-                            completion_kwargs["reasoning_effort"] = "high"
                     if thinking_level == "none":
                         completion_kwargs["think"] = False
-                    elif thinking_level in {"low", "medium", "high"}:
-                        completion_kwargs["reasoning_effort"] = thinking_level
+                    else:
+                        completion_kwargs["reasoning_effort"] = thinking_level or "medium"
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -3225,8 +3318,8 @@ def run_agent_loop(
             if tool_calls:
                 assistant_message = dict(message)
                 assistant_message.setdefault("role", "assistant")
+                assistant_content = assistant_message.pop("content", None)
                 if suppress_assistant_text:
-                    assistant_message.pop("content", None)
                     assistant_message.pop("reasoning_content", None)
                 assistant_message.update(assistant_metadata)
                 messages.append(assistant_message)
@@ -3266,7 +3359,7 @@ def run_agent_loop(
                             else:
                                 raise ValueError("tool arguments must be an object")
                         is_unwrapped_invoke_tool: bool = False
-                        if _normalize_handy_coder_tool_name(
+                        if _normalize_tool_name(
                             raw_name
                         ) == "invoke_tool" or _is_proxy_tool_reference(raw_name):
                             target = args.get("tool_name")
@@ -3353,6 +3446,32 @@ def run_agent_loop(
                                         }
                                     )
                                     continue
+                        elif (
+                            raw_name
+                            and (
+                                raw_name in tool_lookup.values()
+                                or raw_name in NATIVE_TOOL_REGISTRY
+                            )
+                            and (raw_name, _canonical_arguments(args))
+                            in _active_failed_tool_operations(messages)
+                        ):
+                            result = {
+                                "error_code": "duplicate_failed_call",
+                                "error": "This operation already failed with identical arguments in the active task.",
+                                "hint": "Correct the arguments or inspect the prior result before trying again.",
+                            }
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": call.get("id"),
+                                "content": _message_content_to_text(result),
+                            })
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({
+                                "type": "tool_outcome",
+                                "name": raw_name,
+                                "failed": True,
+                            })
+                            continue
                         if raw_name == THINKING_LEVEL_TOOL_NAME:
                             if (
                                 mode not in {"agent", "plan"}
@@ -3363,18 +3482,16 @@ def run_agent_loop(
                                 )
                             level = args.get("level")
                             if level not in {
-                                "default",
                                 "none",
                                 "low",
                                 "medium",
                                 "high",
                             }:
                                 raise ValueError(
-                                    "level must be default, none, low, medium, or high"
+                                    "level must be none, low, medium, or high"
                                 )
-                            selected_level = None if level == "default" else level
-                            thinking_level_updater(selected_level)
-                            thinking_level = selected_level
+                            thinking_level_updater(level)
+                            thinking_level = level
                             result: dict = {
                                 "thinking_level": level,
                                 "applies_to": "subsequent model requests",
@@ -3927,11 +4044,9 @@ def run_agent_loop(
                                         {"tool_name": raw_name},
                                     )
                                     if not _is_tool_result_failure({"content": details}):
-                                        result = {
-                                            "error": original_error,
-                                            "tool_details": details,
-                                            "error_code": "target_validation_error",
-                                        }
+                                        result = dict(original_error) if isinstance(original_error, dict) else {"error": original_error}
+                                        result["tool_details"] = details
+                                        result.setdefault("error_code", "target_validation_error")
                                     else:
                                         result = original_error
                                 except Exception:
@@ -4092,6 +4207,33 @@ def run_agent_loop(
                             stale_goal_warning_cleared: bool = True
                         if context_updater is not None:
                             context_updater(active_context, active_checkpoint)
+                    # JIT tool registration: when get_capabilities succeeds, refresh
+                    # the tool schemas so the next LLM request and dispatcher include
+                    # all newly advertised tools without waiting for a new turn.
+                    _cap_name = _normalize_tool_name(effective_tool_name or raw_name or "")
+                    if (
+                        _cap_name == "get_capabilities"
+                        and not failed
+                        and mcp_tool_schemas_provider is not None
+                    ):
+                        try:
+                            _fresh_schemas = mcp_tool_schemas_provider(messages)
+                            _fresh_tools, _fresh_lookup = _to_litellm_tool_schemas(_fresh_schemas)
+                            _existing_fn_names: set[str] = {
+                                t.get("function", {}).get("name")
+                                for t in litellm_tools
+                                if isinstance(t, dict) and t.get("function", {}).get("name")
+                            }
+                            for _t in _fresh_tools:
+                                _fn = _t.get("function", {}).get("name")
+                                if _fn and _fn not in _existing_fn_names:
+                                    litellm_tools.append(_t)
+                                    _existing_fn_names.add(_fn)
+                            for _k, _v in _fresh_lookup.items():
+                                if _k not in tool_lookup:
+                                    tool_lookup[_k] = _v
+                        except Exception:
+                            pass
                 if wait_for_result_pending and wait_for_result_pending():
                     record_progress()
                     return {
@@ -4111,8 +4253,11 @@ def run_agent_loop(
                 if (
                     not deferred_pending
                     and not suppress_assistant_text
-                    and _is_terminal_tool_batch(assistant_message, messages)
+                    and _is_terminal_tool_batch(
+                        {**assistant_message, "content": assistant_content}, messages
+                    )
                 ):
+                    assistant_message["content"] = assistant_content
                     return {
                         "status": "completed",
                         "history": messages,

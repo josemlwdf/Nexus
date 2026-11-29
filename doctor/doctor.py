@@ -85,7 +85,7 @@ def load_doctor_config(config_path: str | None = None) -> tuple[dict[str, Any], 
     if not key and isinstance(key_env, str):
         key = os.getenv(key_env)
     model_cfg = {**selected, "api_key": key, "model_id": selected.get("id")}
-    handy = next((server for server in config.get("mcp", []) if isinstance(server, dict) and str(server.get("name", "")).casefold() == "handy-coder"), {})
+    handy = next((server for server in config.get("mcp", []) if isinstance(server, dict) and str(server.get("name", "")).casefold() == "nexus"), {})
     return model_cfg, handy
 
 

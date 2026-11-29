@@ -235,7 +235,8 @@ class JobWorkerManager:
             client = self._conversation_mcp.get(job["id"])
             if client is None:
                 client = NativeToolClient(
-                    workspace_root=job.get("workspace_root") or "."
+                    workspace_root=job.get("workspace_root") or ".",
+                    session_id=job.get("id"),
                 )
                 self._conversation_mcp[job["id"]] = client
         return client
@@ -954,6 +955,9 @@ class JobWorkerManager:
                     )
                 ),
                 execution_registry_conversation_id=job.get("parent_job_id") or job_id,
+                mcp_tool_schemas_provider=lambda msgs: conversation_mcp.tool_schemas(
+                    history=msgs
+                ),
             )
             result_task_id = active_task_id
 

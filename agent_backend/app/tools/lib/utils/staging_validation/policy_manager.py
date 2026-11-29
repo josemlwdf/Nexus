@@ -16,10 +16,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .. import support
+
 logger = logging.getLogger(__name__)
 
 _POLICY_FILE_NAME = "git-staging-policy.json"
-_HANDY_CODER_DIR = ".handy-coder"
 
 class RiskPolicy(str, Enum):
     """Supported risk policies for staging validation.
@@ -82,7 +83,7 @@ def get_policy_rules(policy: RiskPolicy) -> PolicyRules:
 class PolicyOverride:
     """Repository-specific classification overrides.
 
-    These values are read from ``.handy-coder/git-staging-policy.json`` and
+    These values are read from ``.nexus/sessions/<id>/git-staging-policy.json`` and
     supplement or override the default pattern databases.
 
     Attributes:
@@ -150,7 +151,7 @@ class PolicyManager:
 
     @staticmethod
     def load_override(repo_root: Path) -> PolicyOverride | None:
-        """Load repository-specific override from ``.handy-coder/git-staging-policy.json``.
+        """Load repository-specific override from ``.nexus/sessions/<id>/git-staging-policy.json``.
 
         Args:
             repo_root: Path to the repository root.
@@ -158,7 +159,7 @@ class PolicyManager:
         Returns:
             ``PolicyOverride`` if the file exists and is valid, otherwise ``None``.
         """
-        policy_file = repo_root / _HANDY_CODER_DIR / _POLICY_FILE_NAME
+        policy_file = support.ensure_state_dir(repo_root) / _POLICY_FILE_NAME
         if not policy_file.exists():
             return None
 

@@ -399,7 +399,7 @@ class NexusHttpMixin:
                 ):
                     access = (
                         "subagent-only"
-                        if server_name.casefold() == "handy-coder"
+                        if server_name.casefold() == "nexus"
                         and tool in {"invoke_tool", "get_tool_details"}
                         else f"MCP {server_name}"
                     )

@@ -31,8 +31,8 @@ def test_main_prompt_explains_subagent_wait_controls():
 def test_model_prompts_use_native_discovery_contract():
     prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
     combined = "\n".join(prompts.values())
-    assert "mcp_nexus_native_get_capabilities" in combined
-    assert "mcp_handy_coder" not in combined
+    assert "`get_capabilities`" in combined
+    assert "mcp_handy_coder" not in combined  # legacy prefix must not appear
     assert "invoke_tool" not in combined
     assert "Handy Coder access" not in combined
 
@@ -108,8 +108,8 @@ def test_plan_mode_exposes_plan_writer_without_handy_or_subagent(monkeypatch):
     names = [item["function"]["name"] for item in requests[0]["tools"]]
     assert "generate_plan" in names
     assert "search_repository" in names
-    assert "mcp_nexus_native_get_capabilities" in names
-    assert "mcp_nexus_native_get_tool_details" in names
+    assert "get_capabilities" in names
+    assert "get_tool_details" in names
     assert "mcp_other_run_shell" not in names
     assert "spawn_subagent" not in names
 
@@ -124,14 +124,14 @@ def test_agent_mode_exposes_direct_native_tools_and_optional_delegation(monkeypa
             {"server": "nexus-native", "name": name, "inputSchema": {"type": "object"}}
             for name in ("get_capabilities", "get_tool_details", "read_files", "create_file", "apply_edits", "find_files", "list_dir", "git_manage", "terminal_exec")
         ] + [
-            {"server": "handy-coder", "name": name, "inputSchema": {"type": "object"}}
+            {"server": "nexus", "name": name, "inputSchema": {"type": "object"}}
             for name in ("get_capabilities", "get_tool_details", "invoke_tool")
         ],
     )
     names = [item["function"]["name"] for item in requests[0]["tools"]]
-    assert "mcp_nexus_native_read_files" in names
-    assert "mcp_nexus_native_git_manage" in names
-    assert "mcp_nexus_native_terminal_exec" in names
+    assert "read_files" in names
+    assert "git_manage" in names
+    assert "terminal_exec" in names
     assert not any("handy_coder" in name or "invoke_tool" in name for name in names)
     assert "spawn_subagent" in names
     assert "manage_execution_registry" not in names
@@ -283,7 +283,7 @@ def test_plan_mode_fails_closed_on_handy_operations(monkeypatch, operation, argu
             return {"ok": True}
     client = Client()
     result = _plan_mode_tool_executor(
-        client, ' ["handy-coder","invoke_tool"]'.strip(),
+        client, ' ["nexus","invoke_tool"]'.strip(),
         {"tool_name": operation, "arguments": arguments},
     )
     assert result.get("error_code") == "plan_mode_read_only"

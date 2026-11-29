@@ -111,14 +111,14 @@ def run(
             )
             if result.get("failed"):
                 print(
-                    f"[handy-coder-mcp-indexer] Initial scan reported: {result['errors']}",
+                    f"[nexus-mcp-indexer] Initial scan reported: {result['errors']}",
                     file=sys.stderr,
                     flush=True,
                 )
         except Exception as exc:  # worker failures must not affect MCP startup
             code_index.set_index_status("failed", message=str(exc))
             print(
-                f"[handy-coder-mcp-indexer] Initial indexing failed: {exc}",
+                f"[nexus-mcp-indexer] Initial indexing failed: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -162,14 +162,14 @@ def run(
                 )
                 if result.get("failed"):
                     print(
-                        f"[handy-coder-mcp-indexer] Index refresh reported: {result['errors']}",
+                        f"[nexus-mcp-indexer] Index refresh reported: {result['errors']}",
                         file=sys.stderr,
                         flush=True,
                     )
             except Exception as exc:
                 code_index.set_index_status("failed", message=str(exc))
                 print(
-                    f"[handy-coder-mcp-indexer] Index refresh failed: {exc}",
+                    f"[nexus-mcp-indexer] Index refresh failed: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -188,7 +188,7 @@ def main() -> None:
         run(args.root, parent_pid=args.parent_pid)
     except Exception as exc:
         print(
-            f"[handy-coder-mcp-indexer] Worker stopped: {exc}",
+            f"[nexus-mcp-indexer] Worker stopped: {exc}",
             file=sys.stderr,
             flush=True,
         )

@@ -210,7 +210,7 @@ def uri_to_path(uri: str) -> Path | None:
 
     path_str: str | None = None
     if scheme in ("vscode-remote", "cursor-remote", "windsurf-remote"):
-        # e.g. vscode-remote://wsl%2Bkali-linux/opt/handy-coder_mcp
+        # e.g. vscode-remote://wsl%2Bkali-linux/opt/nexus-mcp
         path_str = urllib.parse.unquote(parsed.path)
     elif scheme == "file":
         raw_path = urllib.parse.unquote(parsed.path)

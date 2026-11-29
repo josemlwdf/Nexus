@@ -1,4 +1,4 @@
-"""Lightweight health and capabilities endpoint for handy-coder-mcp."""
+"""Lightweight health and capabilities endpoint for nexus."""
 
 from __future__ import annotations
 
@@ -368,7 +368,7 @@ def get_capabilities(
         "list_dir": {"available": True, "note": "always enabled"},
         "skills_manage": {
             "available": True,
-            "note": "list, get, or save skills; base dir: HANDY_CODER_SKILLS_DIR",
+            "note": "list, get, or save skills; base dir: NEXUS_SKILLS_DIR",
         },
         "orchestrator": {
             "available": True,

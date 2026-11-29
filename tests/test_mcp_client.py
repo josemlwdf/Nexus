@@ -184,7 +184,7 @@ def test_conversation_handy_sessions_are_isolated_rooted_and_reused(
     manager = MCPClientManager()
     manager.load(
         {
-            "handy-coder": {
+            "nexus": {
                 "command": "handy",
                 "args": ["server.py", "--root", "/configured"],
             }
@@ -474,7 +474,7 @@ def test_restricted_client_filters_capability_discovery_and_allows_selected_tool
 
         def list_servers(self) -> list:
             """List servers function."""
-            return ["handy-coder"]
+            return ["nexus"]
 
         def list_tools(self) -> list:
             """List tools function."""
@@ -483,13 +483,13 @@ def test_restricted_client_filters_capability_discovery_and_allows_selected_tool
         def tool_schemas(self) -> list:
             """Tool schemas function."""
             return [
-                {"server": "handy-coder", "name": name, "tool_id": name}
+                {"server": "nexus", "name": name, "tool_id": name}
                 for name in self.list_tools()
             ]
 
         def call_tool(self, name, arguments):
             """Call tool function."""
-            if name == '["handy-coder","get_capabilities"]':
+            if name == '["nexus","get_capabilities"]':
                 return capabilities
             return {"called": name, "arguments": arguments}
 
@@ -504,15 +504,15 @@ def test_restricted_client_filters_capability_discovery_and_allows_selected_tool
         "get_tool_details",
         "invoke_tool",
     ]
-    assert restricted.call_tool('["handy-coder","get_capabilities"]', {}) == {
+    assert restricted.call_tool('["nexus","get_capabilities"]', {}) == {
         "tools": {"file_management": {"read_file": {"description": "read"}}}
     }
     assert (
         restricted.call_tool(
-            '["handy-coder","invoke_tool"]',
+            '["nexus","invoke_tool"]',
             {"tool_name": "read_file", "arguments": {"path": "x"}},
         )["called"]
-        == '["handy-coder","invoke_tool"]'
+        == '["nexus","invoke_tool"]'
     )
 
 def test_restricted_client_allows_direct_invocation_and_details_outside_categories() -> (
@@ -526,7 +526,7 @@ def test_restricted_client_allows_direct_invocation_and_details_outside_categori
 
         def list_servers(self) -> list:
             """List servers function."""
-            return ["handy-coder"]
+            return ["nexus"]
 
         def list_tools(self) -> list:
             """List tools function."""
@@ -543,10 +543,10 @@ def test_restricted_client_allows_direct_invocation_and_details_outside_categori
 
     restricted = RestrictedMCPClient(_Client(), ["filesystem"])
     assert restricted.call_tool(
-        '["handy-coder","invoke_tool"]', {"tool_name": "search"}
+        '["nexus","invoke_tool"]', {"tool_name": "search"}
     )["called"]
     assert restricted.call_tool(
-        '["handy-coder","get_tool_details"]', {"tool_name": "search"}
+        '["nexus","get_tool_details"]', {"tool_name": "search"}
     )["called"]
     assert len(calls) == 2
 
@@ -561,7 +561,7 @@ def test_restricted_client_uses_parent_categories_and_rejects_others_before_call
 
         def list_servers(self) -> list:
             """List servers function."""
-            return ["handy-coder"]
+            return ["nexus"]
 
         def list_tools(self) -> list:
             """List tools function."""
@@ -577,25 +577,25 @@ def test_restricted_client_uses_parent_categories_and_rejects_others_before_call
             return {"tools": {"filesystem": {"read_file": {}}, "web": {"search": {}}}}
 
     restricted = RestrictedMCPClient(_Client(), ["filesystem"])
-    assert restricted.call_tool('["handy-coder","get_capabilities"]', {}) == {
+    assert restricted.call_tool('["nexus","get_capabilities"]', {}) == {
         "tools": {"filesystem": {"read_file": {}}}
     }
     error = restricted.call_tool(
-        '["handy-coder","get_capabilities"]', {"categories": ["web"]}
+        '["nexus","get_capabilities"]', {"categories": ["web"]}
     )
     assert "main agent must supply" in error["error"]
     assert len(calls) == 1
     assert calls[0] == {"categories": ["filesystem"]}
 
-def test_restricted_client_rejects_non_proxy_handy_coder_calls() -> None:
-    """Test restricted client rejects non proxy handy coder calls function."""
+def test_restricted_client_rejects_non_proxy_nexus_calls() -> None:
+    """Test restricted client rejects non proxy nexus calls function."""
 
     class _Client:
         """Client class."""
 
         def list_servers(self) -> list:
             """List servers function."""
-            return ["handy-coder"]
+            return ["nexus"]
 
         def list_tools(self) -> list:
             """List tools function."""
@@ -611,12 +611,12 @@ def test_restricted_client_rejects_non_proxy_handy_coder_calls() -> None:
 
     restricted = RestrictedMCPClient(_Client(), ["filesystem"])
     with pytest.raises(PermissionError, match="not exposed"):
-        restricted.call_tool('["handy-coder","delete_everything"]', {})
+        restricted.call_tool('["nexus","delete_everything"]', {})
 
-def test_capability_categories_are_read_from_handy_coder_response(monkeypatch) -> None:
-    """Test capability categories are read from handy coder response function."""
+def test_capability_categories_are_read_from_nexus_response(monkeypatch) -> None:
+    """Test capability categories are read from nexus response function."""
     client = MCPClientManager()
-    client._servers = {"handy-coder": {"command": "unused", "args": [], "tools": []}}
+    client._servers = {"nexus": {"command": "unused", "args": [], "tools": []}}
     observed: list[tuple[str, dict]] = []
 
     def call_tool(name: str, arguments: dict) -> dict:
@@ -639,7 +639,7 @@ def test_capability_categories_are_read_from_handy_coder_response(monkeypatch) -
         "git_management",
     ]
     assert len(observed) == 1
-    assert observed[0][0] == '["handy-coder","get_capabilities"]'
+    assert observed[0][0] == '["nexus","get_capabilities"]'
     assert "git_management" in observed[0][1]["categories"]
 
 @pytest.mark.parametrize(
@@ -681,7 +681,7 @@ def test_capability_map_preserves_git_management_envelopes(
 ) -> None:
     """Test capability map preserves git management envelopes function."""
     client = MCPClientManager()
-    client._servers = {"handy-coder": {"command": "unused", "args": [], "tools": []}}
+    client._servers = {"nexus": {"command": "unused", "args": [], "tools": []}}
     monkeypatch.setattr(client, "call_tool", lambda *_args, **_kwargs: envelope)
     assert client.capability_map() in (
         {"git_management": ["git_status"]},
@@ -695,7 +695,7 @@ def test_conversation_scoped_mcp_client_capability_category_guard() -> None:
     manager = MCPClientManager()
     manager.load(
         {
-            "handy-coder": {
+            "nexus": {
                 "command": "echo",
                 "args": [],
                 "tools": ["invoke_tool", "git_status"],
@@ -719,7 +719,7 @@ def test_restricted_mcp_client_capability_category_guard() -> None:
     manager = MCPClientManager()
     manager.load(
         {
-            "handy-coder": {
+            "nexus": {
                 "command": "echo",
                 "args": [],
                 "tools": ["invoke_tool", "get_capabilities"],
@@ -741,7 +741,7 @@ def test_mcp_clients_do_not_block_real_tools(monkeypatch) -> None:
     manager = MCPClientManager()
     manager.load(
         {
-            "handy-coder": {
+            "nexus": {
                 "command": "echo",
                 "args": [],
                 "tools": ["invoke_tool", "git_status"],
@@ -834,7 +834,7 @@ def test_conversation_start_passes_tool_call_timeout_to_session(
         discovery_timeout_seconds=3.0,
         tool_call_timeout_seconds=120.0,
     )
-    manager.load({"handy-coder": {"command": "handy", "args": []}})
+    manager.load({"nexus": {"command": "handy", "args": []}})
     client = manager.conversation_client("job1", "/root")
     client.start()
 

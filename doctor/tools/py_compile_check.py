@@ -40,7 +40,7 @@ def py_compile_check(
     handy_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Run py_compile on all application Python files in handy-coder and nexus.
+    Run py_compile on all application Python files in the nexus project.
 
     Parameters
     ----------
@@ -52,7 +52,7 @@ def py_compile_check(
       "python": sys.executable,
       "projects": {
         "nexus":        {"root": str, "errors": {file: msg}},
-        "handy_coder":  {"root": str | None, "errors": {file: msg},
+        "nexus_mcp":    {"root": str | None, "errors": {file: msg},
                          "unreachable": bool},
       },
       "total_files": int,
@@ -117,9 +117,9 @@ def tool_schema() -> dict[str, Any]:
         "function": {
             "name": "py_compile_check",
             "description": (
-                "Detect the handy-coder installation path from the MCP config, "
+                "Detect the nexus MCP installation path from the MCP config, "
                 "enumerate all application Python files (excluding tests, .venv, "
-                "__pycache__, etc.) for both handy-coder and nexus, run py_compile "
+                "__pycache__, etc.) for the nexus project, run py_compile "
                 "on each file, and return the full file lists and any syntax errors found."
             ),
             "parameters": {

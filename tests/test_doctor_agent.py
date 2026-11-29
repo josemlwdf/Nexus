@@ -40,9 +40,9 @@ def test_doctor_uses_selected_credentials_handy_path_and_only_shell_tool(tmp_pat
                 "selected_model": "chosen",
                 "mcp": [
                     {
-                        "name": "handy-coder",
-                        "command": "/opt/handy-coder/.venv/bin/python",
-                        "args": ["/opt/handy-coder/server.py", "--stdio"],
+                        "name": "nexus",
+                        "command": "/opt/nexus-mcp/.venv/bin/python",
+                        "args": ["/opt/nexus-mcp/server.py", "--stdio"],
                     }
                 ],
             }
@@ -69,7 +69,7 @@ def test_doctor_uses_selected_credentials_handy_path_and_only_shell_tool(tmp_pat
     assert [tool["function"]["name"] for tool in received["tools"]] == ["terminal_exec", "scratchpad", "py_compile_check"]
     assert [m["role"] for m in received["messages"]] == ["system", "system", "user"]
     system_prompt = received["messages"][0]["content"]
-    assert "/opt/handy-coder/server.py" in system_prompt
+    assert "/opt/nexus-mcp/server.py" in system_prompt
     assert "--stdio" in system_prompt
 
 
@@ -108,7 +108,7 @@ def test_standalone_cli_runs_outside_checkout_without_nexus_or_handy(tmp_path):
                 "selected_model": "standalone",
                 "mcp": [
                     {
-                        "name": "handy-coder",
+                        "name": "nexus",
                         "command": "/missing/handy/python",
                         "args": ["/missing/handy/server.py"],
                     }
@@ -424,7 +424,7 @@ def test_py_compile_check_no_errors(tmp_path):
 
     valid_handy = handy_dir / "lib" / "helper.py"
     valid_handy.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
-    handy_entry = handy_dir / "handy_coder_mcp.py"
+    handy_entry = handy_dir / "nexus_mcp.py"
     handy_entry.write_text("import sys\n", encoding="utf-8")
 
     result = py_compile_check(
@@ -436,9 +436,9 @@ def test_py_compile_check_no_errors(tmp_path):
     assert result["total_files"] == 3
     assert result["projects"]["nexus"]["unreachable"] is False
     assert result["projects"]["nexus"]["files"] == [str(valid_nexus.resolve())]
-    assert result["projects"]["handy_coder"]["unreachable"] is False
-    assert result["projects"]["handy_coder"]["root"] == str(handy_dir.resolve())
-    assert set(result["projects"]["handy_coder"]["files"]) == {
+    assert result["projects"]["nexus_mcp"]["unreachable"] is False
+    assert result["projects"]["nexus_mcp"]["root"] == str(handy_dir.resolve())
+    assert set(result["projects"]["nexus_mcp"]["files"]) == {
         str(handy_entry.resolve()),
         str(valid_handy.resolve()),
     }
@@ -463,22 +463,22 @@ def test_py_compile_check_handy_unreachable(tmp_path):
 
     missing_result = py_compile_check(
         nexus_root=str(nexus_dir),
-        handy_config={"args": [str(tmp_path / "does_not_exist" / "handy_coder_mcp.py")]},
+        handy_config={"args": [str(tmp_path / "does_not_exist" / "nexus_mcp.py")]},
     )
-    handy_info = missing_result["projects"]["handy_coder"]
+    handy_info = missing_result["projects"]["nexus_mcp"]
     assert handy_info["unreachable"] is True
     assert handy_info["root"] is None
     assert "does not exist" in handy_info["unreachable_reason"]
 
     empty_result = py_compile_check(nexus_root=str(nexus_dir), handy_config={})
-    assert empty_result["projects"]["handy_coder"]["unreachable"] is True
-    assert "No args configured" in empty_result["projects"]["handy_coder"]["unreachable_reason"]
+    assert empty_result["projects"]["nexus_mcp"]["unreachable"] is True
+    assert "No args configured" in empty_result["projects"]["nexus_mcp"]["unreachable_reason"]
 
 
 def test_py_compile_check_registered_in_doctor(tmp_path, monkeypatch):
     handy_dir = tmp_path / "handy"
     handy_dir.mkdir()
-    handy_entry = handy_dir / "handy_coder_mcp.py"
+    handy_entry = handy_dir / "nexus_mcp.py"
     handy_entry.write_text("x = 1\n", encoding="utf-8")
 
     config_path = tmp_path / "config.json"
@@ -487,7 +487,7 @@ def test_py_compile_check_registered_in_doctor(tmp_path, monkeypatch):
             {
                 "llm": [{"id": "m", "provider": "openai", "model": "m"}],
                 "selected_model": "m",
-                "mcp": [{"name": "handy-coder", "command": "python", "args": [str(handy_entry)]}],
+                "mcp": [{"name": "nexus", "command": "python", "args": [str(handy_entry)]}],
             }
         ),
         encoding="utf-8",
@@ -527,14 +527,14 @@ def test_py_compile_check_registered_in_doctor(tmp_path, monkeypatch):
     assert result == "syntax check complete"
     tool_msg = next(m for m in recorded_messages[-1] if m.get("role") == "tool")
     payload = json.loads(tool_msg["content"])
-    assert payload["projects"]["handy_coder"]["unreachable"] is False
-    assert payload["projects"]["handy_coder"]["root"] == str(handy_dir.resolve())
+    assert payload["projects"]["nexus_mcp"]["unreachable"] is False
+    assert payload["projects"]["nexus_mcp"]["root"] == str(handy_dir.resolve())
 
 
 def test_doctor_cli_check_syntax(tmp_path):
     handy_dir = tmp_path / "handy"
     handy_dir.mkdir()
-    handy_entry = handy_dir / "handy_coder_mcp.py"
+    handy_entry = handy_dir / "nexus_mcp.py"
     handy_entry.write_text("ok = True\n", encoding="utf-8")
 
     config_path = tmp_path / "config.json"
@@ -543,7 +543,7 @@ def test_doctor_cli_check_syntax(tmp_path):
             {
                 "llm": [{"id": "m", "provider": "openai", "model": "m"}],
                 "selected_model": "m",
-                "mcp": [{"name": "handy-coder", "command": "python", "args": [str(handy_entry)]}],
+                "mcp": [{"name": "nexus", "command": "python", "args": [str(handy_entry)]}],
             }
         ),
         encoding="utf-8",
@@ -561,6 +561,6 @@ def test_doctor_cli_check_syntax(tmp_path):
     )
     assert process.returncode == 0, process.stderr
     payload = json.loads(process.stdout)
-    assert payload["projects"]["handy_coder"]["unreachable"] is False
-    assert payload["projects"]["handy_coder"]["root"] == str(handy_dir.resolve())
+    assert payload["projects"]["nexus_mcp"]["unreachable"] is False
+    assert payload["projects"]["nexus_mcp"]["root"] == str(handy_dir.resolve())
     assert payload["total_errors"] == 0

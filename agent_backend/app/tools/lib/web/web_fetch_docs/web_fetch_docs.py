@@ -164,7 +164,7 @@ def _request(url: str) -> tuple[bytes, str, str, int, bool]:
     request = Request(
         url,
         headers={
-            "User-Agent": "HandyCoderMCP/2.0",
+            "User-Agent": "NexusMCP/2.0",
             "Accept": "text/html,application/json,text/plain",
             "Accept-Encoding": "gzip",
         },

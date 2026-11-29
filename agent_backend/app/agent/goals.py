@@ -8,7 +8,7 @@ import logging
 from typing import Any
 
 from .tool_names import DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS
-from .tool_names import normalize_handy_coder_tool_name
+from .tool_names import normalize_tool_name
 
 _GENERIC_CRITERIA_PHRASES = frozenset(
     {
@@ -209,7 +209,7 @@ def _extract_relevant_tool_results(
             wrapper_name = tool_name
             # Unwrap invoke_tool calls (including provider aliases) to their
             # actual target while retaining the wrapper provenance below.
-            if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
+            if normalize_tool_name(tool_name) == "invoke_tool":
                 tool_name = (
                     raw_args.get("tool_name") or raw_args.get("name") or tool_name
                 )
@@ -262,7 +262,7 @@ def _extract_relevant_tool_results(
             # the underlying target.
             effective_tool = (
                 str(tool_name)
-                if normalize_handy_coder_tool_name(event_tool) == "invoke_tool"
+                if normalize_tool_name(event_tool) == "invoke_tool"
                 else event_tool or str(tool_name)
             )
             # Persisted tool events can predate the assistant envelope, and
@@ -284,7 +284,7 @@ def _extract_relevant_tool_results(
                 "wrapper": (event.get("wrapper_name") if event else None)
                 or (
                     wrapper_name
-                    if normalize_handy_coder_tool_name(wrapper_name) == "invoke_tool"
+                    if normalize_tool_name(wrapper_name) == "invoke_tool"
                     else None
                 ),
                 "action": _normalized_action(effective_args),
@@ -628,7 +628,7 @@ def _extract_issue_sections(
     def effective_tool(result: dict[str, Any]) -> str:
         """Effective tool function."""
         return (
-            str(normalize_handy_coder_tool_name(result.get("tool") or ""))
+            str(normalize_tool_name(result.get("tool") or ""))
             .strip()
             .casefold()
         )
@@ -1494,20 +1494,21 @@ def _extract_latest_assistant_response(
 
 
 def _count_turn_tool_calls(history: list[dict[str, Any]]) -> int:
-    """Count tool calls/results occurring after the most recent user message."""
+    """Count tool invocations occurring after the most recent user message.
+
+    Counts tool result messages only (one per invocation) to avoid
+    double-counting parallel calls that appear in both assistant tool_calls
+    and their corresponding role:tool result messages.
+    """
     count = 0
-    after_user = False
     for message in reversed(history):
         if not isinstance(message, dict):
             continue
         role = message.get("role")
         if role == "user":
-            # We're iterating in reverse; first user we hit is the latest.
             break
-        if role in {"tool"}:
+        if role == "tool":
             count += 1
-        elif role == "assistant" and message.get("tool_calls"):
-            count += len(message["tool_calls"])
     return count
 
 
@@ -1591,17 +1592,38 @@ def evaluate_goal(
     )
     # Prefer the persisted substantive goal over the latest user message so that
     # a trailing acknowledgement ("continue", "thanks") does not become the
-    # objective the evaluator checks against.
+    # objective the evaluator checks against.  However, when the persisted goal
+    # looks like a stale social phrase (e.g. "hi") and there is a substantively
+    # different latest user message, prefer the actual user request so the
+    # evaluator judges the right objective.
     task_goal = (task_context or {}).get("goal") if task_context else None
-    evaluation_objective = (
-        (
-            task_goal.strip()
-            if isinstance(task_goal, str) and task_goal.strip()
-            else None
+    _task_goal_stripped = task_goal.strip() if isinstance(task_goal, str) else ""
+    _task_goal_is_social = bool(
+        _task_goal_stripped
+        and len(_task_goal_stripped) <= 60
+        and len(_task_goal_stripped.split()) <= 6
+        and not any(
+            verb in _task_goal_stripped.casefold()
+            for verb in (
+                "commit", "push", "pull", "run", "test", "build", "fix", "add",
+                "create", "update", "delete", "move", "rename", "refactor",
+                "implement", "deploy", "install", "configure", "check", "review",
+            )
         )
-        or latest_user_request
-        or contract.get("objective")
     )
+    if (
+        _task_goal_stripped
+        and _task_goal_is_social
+        and latest_user_request
+        and latest_user_request.strip().casefold() != _task_goal_stripped.casefold()
+    ):
+        evaluation_objective = latest_user_request or contract.get("objective")
+    else:
+        evaluation_objective = (
+            (_task_goal_stripped or None)
+            or latest_user_request
+            or contract.get("objective")
+        )
     clean_context = _clean_task_context(task_context)
     execution_records = _canonical_execution_records(relevant_tool_results)
     issue_sections = _compact_issue_sections(
@@ -1698,7 +1720,13 @@ def evaluate_goal(
                 "3. LEGITIMATE CLARIFICATION/BLOCKER PAUSE: "
                 "If latest_assistant_response asks a blocking clarification question on an ambiguous or high-impact operation "
                 "and turn_tool_call_count==0, set awaiting_user_input=true in the JSON output instead of marking criteria failed. "
-                "Do not inject pending_work in this case."
+                "Do not inject pending_work in this case.\n"
+                "4. ACTIVE DISPATCH BLOCKER TERMINAL RULE: "
+                "When active_blockers contains only dispatch errors (error_code: unknown_tool or failure_stage: dispatch) "
+                "from attempted tool calls AND turn_tool_call_count > 0 AND latest_assistant_response accurately describes "
+                "the blocker without claiming false completion, set complete=false and populate blockers with the actual "
+                "blocker description, but set pending_work=[] — do NOT inject pending_work repeating the same blocked task. "
+                "The outer loop handles tool discovery recovery; repeating the blocked task as pending_work causes endless loops."
             ),
         },
         {

@@ -169,18 +169,25 @@ def install(mcp: Any) -> None:
                 catalog = getattr(mcp, "_tool_details_catalog", {})
                 suggested = catalog.get(cause.suggested_tool)
                 if suggested:
-                    result["suggested_tool_description"] = suggested.get(
-                        "description", ""
-                    )
+                    result["suggested_tool_description"] = suggested.get("description", "")
                 return result if not convert_result else _wrap(result)
             if isinstance(cause, ValueError) and str(cause).startswith(
                 "Path escapes authorized workspace root"
             ):
+                result = _structured_error("path_escape", str(cause), tool_name=name)
+                return result if not convert_result else _wrap(result)
+            if isinstance(cause, ValueError):
+                message = str(cause)
                 result = _structured_error(
-                    "path_escape",
-                    str(cause),
+                    getattr(cause, "error_code", None) or "invalid_argument",
+                    message,
+                    parameter_schema=_get_tool_schema(mcp, name),
                     tool_name=name,
                 )
+                hint = getattr(cause, "hint", None)
+                if not hint and "word 'commit'" in message:
+                    hint = "Use an imperative summary without the word 'commit', such as 'add login validation'."
+                result["hint"] = hint or "Correct the reported argument or value before retrying."
                 return result if not convert_result else _wrap(result)
             # Generic ToolError — return as structured error
             raw = str(exc)
@@ -194,6 +201,50 @@ def install(mcp: Any) -> None:
             result = _structured_error("invalid_json", str(exc))
             return result if not convert_result else _wrap(result)
         except Exception as exc:
+            cause = exc
+            while cause is not None:
+                if isinstance(cause, ValidationError):
+                    result = _structured_error(
+                        "invalid_argument",
+                        _format_validation_error(cause),
+                        parameter_schema=_get_tool_schema(mcp, name),
+                        tool_name=name,
+                    )
+                    return result if not convert_result else _wrap(result)
+                from .command_blacklist import UnauthorizedCommandError
+                if isinstance(cause, UnauthorizedCommandError):
+                    result = {
+                        "error_code": "unauthorized_command",
+                        "message": str(cause),
+                        "suggested_tool": cause.suggested_tool,
+                    }
+                    if cause.suggested_action:
+                        result["suggested_action"] = cause.suggested_action
+                    catalog = getattr(mcp, "_tool_details_catalog", {})
+                    suggested = catalog.get(cause.suggested_tool)
+                    if suggested:
+                        result["suggested_tool_description"] = suggested.get("description", "")
+                    return result if not convert_result else _wrap(result)
+                if isinstance(cause, ValueError):
+                    message = str(cause)
+                    code = getattr(cause, "error_code", None) or (
+                        "path_escape"
+                        if message.startswith("Path escapes authorized workspace root")
+                        else "invalid_argument"
+                    )
+                    result = _structured_error(
+                        code,
+                        message,
+                        parameter_schema=_get_tool_schema(mcp, name),
+                        tool_name=name,
+                    )
+                    result["hint"] = getattr(cause, "hint", None) or (
+                        "Use an imperative summary without the word 'commit', such as 'add login validation'."
+                        if "word 'commit'" in message
+                        else "Correct the reported argument or value before retrying."
+                    )
+                    return result if not convert_result else _wrap(result)
+                cause = cause.__cause__
             result = _structured_error(
                 "internal_error", f"{type(exc).__name__}: {exc}"
             )

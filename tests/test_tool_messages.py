@@ -145,8 +145,8 @@ def test_search_and_find_tools() -> None:
     assert "[bold #7F64AF]*.py[/]" in msg_find
 
 
-def test_all_registered_handy_coder_nested_tools() -> None:
-    """Verify formatting for all remaining nested tools from Handy Coder catalog."""
+def test_all_registered_nexus_nested_tools() -> None:
+    """Verify formatting for all remaining nested tools from Nexus catalog."""
     # code_get_diagnostics
     msg = format_tool_usage_system_message("code_get_diagnostics", {"path": "main.py"})
     assert "code_get_diagnostics" in msg and "main.py" in msg

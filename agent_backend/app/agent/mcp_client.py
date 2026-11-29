@@ -14,7 +14,7 @@ from typing import Any, Literal
 from .tool_names import (
     category_tool_rejection,
     is_capability_category,
-    normalize_handy_coder_tool_name,
+    normalize_tool_name,
 )
 
 try:
@@ -105,7 +105,7 @@ class MCPClientManager:
                 )
 
             configured_tools = list(tools_metadata)
-            if name.casefold() == "handy-coder":
+            if name.casefold() == "nexus":
                 configured_tools = sorted(
                     set(configured_tools)
                     | {"get_capabilities", "get_tool_details", "invoke_tool"}
@@ -129,7 +129,7 @@ class MCPClientManager:
 
         tool_index: dict = {}
         for name, config in servers.items():
-            if name.casefold() == "handy-coder":
+            if name.casefold() == "nexus":
                 # Handy Coder is conversation-scoped. Keep proxy names visible
                 # before a conversation starts; its real schemas are learned
                 # from that conversation's persistent process.
@@ -287,7 +287,7 @@ class MCPClientManager:
     def capability_map(self) -> dict[str, list[str]]:
         """Read the live map of Handy Coder categories to operation names."""
         server = next(
-            (item for item in self.list_servers() if item.casefold() == "handy-coder"),
+            (item for item in self.list_servers() if item.casefold() == "nexus"),
             None,
         )
         if server is None:
@@ -450,7 +450,7 @@ class _PersistentStdioSession:
         self._error: BaseException | None = None
         self.tools: list[dict[str, Any]] = []
         self._thread = threading.Thread(
-            target=self._run, name="handy-coder-session", daemon=True
+            target=self._run, name="nexus-session", daemon=True
         )
         self._thread.start()
         if not self._ready.wait(timeout):
@@ -544,7 +544,7 @@ class ConversationMCPClient:
             (
                 name
                 for name in self._base.list_servers()
-                if name.casefold() == "handy-coder"
+                if name.casefold() == "nexus"
             ),
             None,
         )
@@ -651,7 +651,7 @@ class ConversationMCPClient:
         server_name = (
             parsed[0] if isinstance(parsed, list) and len(parsed) == 2 else None
         )
-        if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
+        if normalize_tool_name(tool_name) == "invoke_tool":
             target = arguments.get("tool_name") if isinstance(arguments, dict) else None
             if is_capability_category(target):
                 return category_tool_rejection(str(target).strip())
@@ -703,7 +703,7 @@ class RestrictedMCPClient:
         """Handy server function."""
         servers = self._client.list_servers()
         return next(
-            (server for server in servers if server.casefold() == "handy-coder"), None
+            (server for server in servers if server.casefold() == "nexus"), None
         )
 
     @staticmethod
@@ -802,7 +802,7 @@ class RestrictedMCPClient:
         return [
             {**item, "description": self._restricted_description(item)}
             for item in self._client.tool_schemas()
-            if item.get("server", "").casefold() == "handy-coder"
+            if item.get("server", "").casefold() == "nexus"
             and item.get("name") in self.PROXY_TOOLS
         ]
 
@@ -826,10 +826,10 @@ class RestrictedMCPClient:
             server_name, tool_name = parsed
         else:
             server_name, tool_name = self._handy_server(), name
-        if server_name and str(server_name).casefold() == "handy-coder":
+        if server_name and str(server_name).casefold() == "nexus":
             if tool_name not in self.PROXY_TOOLS:
                 raise PermissionError("Handy Coder tool is not exposed to child agents")
-            if normalize_handy_coder_tool_name(tool_name) == "invoke_tool":
+            if normalize_tool_name(tool_name) == "invoke_tool":
                 target = (
                     self._target_tool(arguments)
                     if isinstance(arguments, dict)

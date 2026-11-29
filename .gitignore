@@ -38,8 +38,8 @@ logs/
 *.sqlite
 *.sqlite3
 *.sqlitedb
-.handy-coder/
 .next/
 coverage/
 node_modules/
 target/
+.nexus/

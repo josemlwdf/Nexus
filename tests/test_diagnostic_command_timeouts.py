@@ -21,10 +21,10 @@ def test_diagnostic_command_hang_is_bounded_by_mcp_call_timeout(
     arguments: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stuck Handy Coder diagnostic call must return control at the deadline."""
+    """A stuck nexus diagnostic call must return control at the deadline."""
     manager = MCPClientManager(tool_call_timeout_seconds=0.01)
-    manager.load({"handy-coder": {
-        "command": "handy-coder",
+    manager.load({"nexus": {
+        "command": "nexus",
         "args": [],
         "tools": ["invoke_tool"],
     }})
@@ -43,7 +43,7 @@ def test_diagnostic_command_hang_is_bounded_by_mcp_call_timeout(
         })
 
     assert observed == [(
-        "handy-coder",
+        "nexus",
         [],
         "invoke_tool",
         {"tool_name": "terminal_exec", "arguments": arguments},

@@ -122,7 +122,7 @@ class AgentTUI(App):
                 res = await client.post(f"{self.api_url}/jobs", json={"prompt": prompt})
                 data = res.json()
                 self.active_job_id = data["job_id"]
-                self.query_one("#log-output", RichLog).write(f"[bold blue]Started session:[/bold blue] {self.active_job_id}")
+                self.query_one("#log-output", RichLog).write(f"[bold blue]Started session:[/bold blue] {self.active_job_id} . You'll be redirected soon...")
                 # Start polling worker
                 self.set_interval(1.5, self.poll_active_job)
         else:

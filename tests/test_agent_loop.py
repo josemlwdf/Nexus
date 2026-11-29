@@ -48,9 +48,9 @@ def test_run_agent_loop_applies_provider_prefix_to_unprefixed_model(
     """It should send provider-prefixed model names to LiteLLM when needed."""
     observed: dict[str, str] = {}
 
-    def _fake_completion(*, model, messages, tools=None) -> dict:
+    def _fake_completion(*, model, messages, tools=None, **_kwargs) -> dict:
         """Fake completion function."""
-        del messages, tools
+        del messages, tools, _kwargs
         observed["model"] = model
         return {"choices": [{"message": {"content": "ok"}}]}
 
@@ -70,9 +70,9 @@ def test_run_agent_loop_does_not_double_prefix_model(monkeypatch) -> None:
     """It should keep already-prefixed LiteLLM model names unchanged."""
     observed: dict[str, str] = {}
 
-    def _fake_completion(*, model, messages, tools=None) -> dict:
+    def _fake_completion(*, model, messages, tools=None, **_kwargs) -> dict:
         """Fake completion function."""
-        del messages, tools
+        del messages, tools, _kwargs
         observed["model"] = model
         return {"choices": [{"message": {"content": "ok"}}]}
 
@@ -552,9 +552,9 @@ def test_run_agent_loop_records_model_for_provider_generated_messages(
     calls: list = []
     provider_requests: list = []
 
-    def _fake_completion(*, model, messages, tools=None) -> dict:
+    def _fake_completion(*, model, messages, tools=None, **_kwargs) -> dict:
         """Fake completion function."""
-        del tools
+        del tools, _kwargs
         calls.append(model)
         provider_requests.append(messages)
         if model == "openai/primary":
@@ -726,10 +726,10 @@ def test_agent_preserves_discovered_native_schemas_through_filtering(
         item["function"]["name"]: item["function"] for item in observed["tools"]
     }
     assert {
-        "mcp_nexus_native_get_capabilities",
-        "mcp_nexus_native_get_tool_details",
+        "get_capabilities",
+        "get_tool_details",
     } <= functions.keys()
-    assert functions["mcp_nexus_native_get_capabilities"]["parameters"] == cap_schema
+    assert functions["get_capabilities"]["parameters"] == cap_schema
 
 def test_plan_mode_native_tool_exposure(monkeypatch) -> None:
     """Plan mode exposes native tools alongside search_repository and generate_plan."""
@@ -762,8 +762,8 @@ def test_plan_mode_native_tool_exposure(monkeypatch) -> None:
     assert result["status"] == "completed"
     names: set = {item["function"]["name"] for item in observed["tools"]}
     assert {
-        "mcp_nexus_native_get_capabilities",
-        "mcp_nexus_native_get_tool_details",
+        "get_capabilities",
+        "get_tool_details",
         "search_repository",
         "generate_plan",
     } <= names
@@ -789,7 +789,7 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     assert result["status"] == "completed"
     tools = observed["tools"]
     assert [item["function"]["name"] for item in tools] == [
-        "mcp_nexus_native_get_capabilities",
+        "get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
     ]
@@ -1677,7 +1677,7 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
     assert result["status"] == "completed"
     functions: list = [item["function"]["name"] for item in observed["tools"]]
     assert functions == [
-        "mcp_nexus_native_get_capabilities",
+        "get_capabilities",
         "manage_execution_registry",
         "spawn_subagent",
     ]
@@ -1726,10 +1726,10 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
     assert {item["function"]["name"] for item in definitions} == {
         "ask_question",
         "update_task_context",
-        "mcp_nexus_native_get_capabilities",
-        "mcp_nexus_native_get_tool_details",
+        "get_capabilities",
+        "get_tool_details",
     }
-    compact = next(d["function"] for d in definitions if d["function"]["name"] == "mcp_nexus_native_get_capabilities")
+    compact = next(d["function"] for d in definitions if d["function"]["name"] == "get_capabilities")
     assert compact["description"] == "Do the operation."
     assert compact["parameters"]["required"] == ["value"]
     assert compact["parameters"]["additionalProperties"] is False
@@ -1797,7 +1797,7 @@ def test_qualified_provider_names_keep_original_mcp_routes(monkeypatch) -> None:
     assert {item["function"]["name"] for item in definitions} >= {
         "mcp_some_server_shared",
         "mcp_other_shared",
-        "mcp_nexus_native_get_capabilities",
+        "get_capabilities",
     }
     legacy = _to_litellm_tools(["get_capabilities", "get_tool_details"])
     assert {item["function"]["name"] for item in legacy} == {
@@ -1825,7 +1825,7 @@ def test_qualified_provider_names_keep_original_mcp_routes(monkeypatch) -> None:
     for provider_name, args in (
         ("mcp_some_server_shared", {"x": 1}),
         ("mcp_other_shared", {"y": 2}),
-        ("mcp_nexus_native_get_capabilities", {}),
+        ("get_capabilities", {}),
     ):
         assert manager.call_tool(lookup[provider_name], args) == "routed"
     assert calls == [
@@ -2026,8 +2026,8 @@ def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
     )
 
     assert len(sent) == 2
-    assert "reasoning_effort" not in sent[0]
-    assert "reasoning_effort" not in sent[1]
+    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[1]["reasoning_effort"] == "medium"
 
 def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
     """Test one word lookup uses provider default effort function."""
@@ -2045,7 +2045,7 @@ def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
         history=[{"role": "user", "content": "weather"}],
         is_parent_agent=True,
     )
-    assert "reasoning_effort" not in sent[0]
+    assert sent[0]["reasoning_effort"] == "medium"
 
 @pytest.mark.parametrize("mode", ["agent", "plan"])
 def test_root_thinking_level_tool_updates_subsequent_requests(
@@ -2102,90 +2102,56 @@ def test_root_thinking_level_tool_updates_subsequent_requests(
         item["function"]["name"] == "set_thinking_level" for item in sent[0]["tools"]
     )
 
-def test_root_thinking_level_default_resets_and_invalid_level_rejected(
+def test_root_thinking_level_invalid_level_rejected(
     monkeypatch,
 ) -> None:
-    """Test root thinking level default resets and invalid level rejected function."""
+    """Test that invalid thinking levels are rejected with an error."""
     sent: list = []
     selected: list = []
-    calls = iter(
-        [
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": "set-default",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "set_thinking_level",
-                                        "arguments": '{"level":"default"}',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            {"choices": [{"message": {"content": "done"}}]},
-        ]
-    )
-    monkeypatch.setattr(
-        loop, "completion", lambda **kwargs: (sent.append(kwargs), next(calls))[1]
-    )
-    loop.run_agent_loop(
-        prompt="inspect",
-        history=[{"role": "user", "content": "inspect"}],
-        mode="agent",
-        thinking_level="high",
-        thinking_level_updater=selected.append,
-    )
-    assert "reasoning_effort" not in sent[1]
-    assert selected == [None]
 
-    sent.clear()
-    invalid_calls = iter(
-        [
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "id": "set-invalid",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "set_thinking_level",
-                                        "arguments": '{"level":"ultra"}',
-                                    },
-                                }
-                            ]
+    for bad_level in ("default", "ultra"):
+        sent.clear()
+        invalid_calls = iter(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "set-invalid",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "set_thinking_level",
+                                            "arguments": f'{{"level":"{bad_level}"}}',
+                                        },
+                                    }
+                                ]
+                            }
                         }
-                    }
-                ]
-            },
-            {"choices": [{"message": {"content": "done"}}]},
-        ]
-    )
-    monkeypatch.setattr(
-        loop,
-        "completion",
-        lambda **kwargs: (sent.append(kwargs), next(invalid_calls))[1],
-    )
-    result = loop.run_agent_loop(
-        prompt="inspect",
-        history=[{"role": "user", "content": "inspect"}],
-        mode="agent",
-        thinking_level_updater=selected.append,
-    )
-    assert result["status"] == "completed"
-    assert selected == [None]
-    assert any(
-        "level must be default" in str(message.get("content"))
-        for message in result["history"]
-        if message.get("role") == "tool"
-    )
+                    ]
+                },
+                {"choices": [{"message": {"content": "done"}}]},
+            ]
+        )
+        monkeypatch.setattr(
+            loop,
+            "completion",
+            lambda **kwargs: (sent.append(kwargs), next(invalid_calls))[1],
+        )
+        result = loop.run_agent_loop(
+            prompt="inspect",
+            history=[{"role": "user", "content": "inspect"}],
+            mode="agent",
+            thinking_level_updater=selected.append,
+        )
+        assert result["status"] == "completed"
+        assert any(
+            "level must be none, low, medium, or high" in str(message.get("content"))
+            for message in result["history"]
+            if message.get("role") == "tool"
+        ), f"Expected rejection error for level={bad_level!r}"
+    assert selected == []
 
 @pytest.mark.parametrize(
     "mode,is_parent,has_updater",
@@ -2333,7 +2299,7 @@ def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> 
         model_request_recorder=recorded.append,
     )
 
-    assert "reasoning_effort" not in sent[0]
+    assert sent[0]["reasoning_effort"] == "medium"
     assert [request["request_type"] for request in recorded] == [
         "context_compaction",
         "main_agent",
@@ -2395,8 +2361,8 @@ def test_first_main_agent_effort_is_not_reused_for_provider_fallback(
         is_parent_agent=True,
     )
 
-    assert "reasoning_effort" not in sent[0]
-    assert "reasoning_effort" not in sent[1]
+    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[1]["reasoning_effort"] == "medium"
 
 def test_initial_effort_escalates_for_complex_work_and_verification_requires_matching_evidence() -> (
     None
@@ -3112,9 +3078,9 @@ def test_run_agent_loop_adds_steering_before_next_llm_request(monkeypatch) -> No
 def test_run_agent_loop_returns_model_not_found_error(monkeypatch) -> None:
     """It should return a structured error when LiteLLM says model is missing."""
 
-    def _fake_completion(*, model, messages, tools=None) -> None:
+    def _fake_completion(*, model, messages, tools=None, **_kwargs) -> None:
         """Fake completion function."""
-        del model, messages, tools
+        del model, messages, tools, _kwargs
         raise RuntimeError("Model gpt-x was not found. Provider List: ...")
 
     monkeypatch.setattr(loop, "completion", _fake_completion)
@@ -3259,9 +3225,9 @@ def test_fallback_attempts_count_with_each_model_limit(monkeypatch) -> None:
     monkeypatch.setattr(loop, "token_counter", tc)
     monkeypatch.setattr(agent_context, "token_counter", tc)
 
-    def fake_completion(*, model, messages, tools=None) -> dict:
+    def fake_completion(*, model, messages, tools=None, **_kwargs) -> dict:
         """Fake completion function."""
-        del tools
+        del tools, _kwargs
         observed.append((model, [item["content"] for item in messages]))
         if model == "openai/first":
             raise RuntimeError("try the fallback")
@@ -4128,6 +4094,12 @@ def test_successful_terminal_commit_returns_in_one_provider_turn(
     assert result["output"] == "Committed the reviewed change as abc1234."
     assert any(
         item.get("role") == "tool" and item.get("tool_call_id") == "commit-final"
+        for item in result["history"]
+    )
+    assert any(
+        item.get("role") == "assistant"
+        and item.get("tool_calls")
+        and item.get("content") == "Committed the reviewed change as abc1234."
         for item in result["history"]
     )
 

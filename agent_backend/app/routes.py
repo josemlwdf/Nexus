@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import sqlite3
 from pathlib import Path
@@ -28,6 +29,46 @@ from .database import (
 )
 from .provider_logging import sanitize_provider_error
 from .worker import BACKEND_LOG, JobWorkerManager
+
+def _append_prompt_history(workspace_root: str, prompt: str, job_id: str) -> None:
+    """Append prompt to .nexus/prompt_history.json, keeping the last 20 entries."""
+    history_file = Path(workspace_root) / ".nexus" / "prompt_history.json"
+    history_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        entries: list = json.loads(history_file.read_text(encoding="utf-8")) if history_file.exists() else []
+    except (json.JSONDecodeError, OSError):
+        entries = []
+    entries.append({
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "job_id": job_id,
+        "prompt": prompt,
+    })
+    history_file.write_text(json.dumps(entries[-20:], ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _init_session_workspace(workspace_root: str, job_id: str, prompt: str) -> tuple[str, str]:
+    """Create .nexus session workspace. Returns (session_dir, context_file) paths."""
+    nexus_dir = Path(workspace_root) / ".nexus"
+    session_dir = nexus_dir / "sessions" / job_id
+    (session_dir / "plans").mkdir(parents=True, exist_ok=True)
+    (session_dir / "scratchpads").mkdir(parents=True, exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    (session_dir / "task-log.md").write_text(
+        f"# Session {job_id}\n\n"
+        f"**Started:** {now}  \n"
+        f"**Workspace:** {workspace_root}  \n\n"
+        f"## Initial Task\n\n{prompt}\n\n"
+        f"## Log\n\n",
+        encoding="utf-8",
+    )
+    context_file = nexus_dir / "context.md"
+    if not context_file.exists():
+        context_file.write_text(
+            f"# Project Context\n\n",
+            encoding="utf-8",
+        )
+    return str(session_dir), str(context_file)
+
 
 def _serialize_job(job: dict) -> dict:
     """Serialize job function."""
@@ -274,6 +315,12 @@ def create_blueprint(
             workspace_root=workspace_root,
             mode=mode,
         )
+        session_dir, context_file = _init_session_workspace(workspace_root, job["id"], prompt)
+        sc = dict(job.get("session_context") or {})
+        sc["session_workspace"] = session_dir
+        sc["context_file"] = context_file
+        update_session_context(db_path, job["id"], sc)
+        _append_prompt_history(workspace_root, prompt, job["id"])
         worker_manager.enqueue(job["id"])
 
         return jsonify(

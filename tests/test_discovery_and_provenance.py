@@ -30,7 +30,7 @@ def _make_history_with_tool_call(
     """Build a minimal conversation history with one assistant tool call."""
     if inner_name:
         args_str = json.dumps({"tool_name": inner_name, "arguments": {}})
-        fn_name = "mcp_handy_coder_invoke_tool"
+        fn_name = "mcp_nexus_invoke_tool"
     else:
         args_str = "{}"
         fn_name = tool_name
@@ -102,7 +102,7 @@ def test_discovery_calls_excluded_from_relevant_tool_results(discovery_tool):
 def test_discovery_call_via_invoke_tool_wrapper_excluded():
     """A get_tool_details call wrapped inside invoke_tool is also excluded."""
     history = _make_history_with_tool_call(
-        tool_name="mcp_handy_coder_invoke_tool",
+        tool_name="mcp_nexus_invoke_tool",
         inner_name="get_tool_details",
         output=json.dumps({"description": "x" * 3000}),
         call_id="call-disc-2",
@@ -120,7 +120,7 @@ def test_actionable_calls_survive_alongside_discovery():
                 {
                     "id": "call-disc",
                     "function": {
-                        "name": "mcp_handy_coder_invoke_tool",
+                        "name": "mcp_nexus_invoke_tool",
                         "arguments": json.dumps(
                             {"tool_name": "get_capabilities", "arguments": {}}
                         ),
@@ -135,7 +135,7 @@ def test_actionable_calls_survive_alongside_discovery():
                 {
                     "id": "call-commit",
                     "function": {
-                        "name": "mcp_handy_coder_invoke_tool",
+                        "name": "mcp_nexus_invoke_tool",
                         "arguments": json.dumps(
                             {
                                 "tool_name": "git_manage",

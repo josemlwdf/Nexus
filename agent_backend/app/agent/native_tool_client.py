@@ -12,6 +12,7 @@ from mcp.server.mcpserver import MCPServer
 
 from ..tools.lib.utils import support
 from ..tools.lib.utils.tool_router import install
+from ..tools.lib.utils.error_handler import install as install_error_handler
 
 _mcp: MCPServer | None = None
 _mcp_lock = threading.Lock()
@@ -26,9 +27,13 @@ def _get_mcp() -> MCPServer:
             return _mcp
         mcp = MCPServer("nexus-native")
         install(mcp)
+        install_error_handler(mcp)
 
         from ..tools.lib.workspace_context.get_capabilities.get_capabilities import (
             register as reg_get_capabilities,
+        )
+        from ..tools.lib.documentation.get_tool_details.get_tool_details import (
+            register as reg_get_tool_details,
         )
         from ..tools.lib.file_management.read_files.read_files import (
             register as reg_read_files,
@@ -86,6 +91,7 @@ def _get_mcp() -> MCPServer:
         )
 
         reg_get_capabilities(mcp)
+        reg_get_tool_details(mcp)
         reg_read_files(mcp)
         reg_create_file(mcp)
         reg_apply_edits(mcp)
@@ -109,11 +115,7 @@ def _get_mcp() -> MCPServer:
         return _mcp
 
 
-_CORE_TOOLS = frozenset({
-    "read_files", "create_file", "apply_edits", "find_files", "list_dir",
-    "git_manage", "terminal_exec",
-})
-_ALWAYS_VISIBLE = _CORE_TOOLS | {"get_capabilities"}
+_ALWAYS_VISIBLE = frozenset({"get_capabilities"})
 
 
 def _get_capabilities_called(history: list[dict]) -> bool:
@@ -132,18 +134,24 @@ def _get_capabilities_called(history: list[dict]) -> bool:
 class NativeToolClient:
     """Thin wrapper around the MCPServer for native tool execution."""
 
-    def __init__(self, workspace_root: str = "."):
+    def __init__(self, workspace_root: str = ".", session_id: str | None = None):
         self._workspace_root = workspace_root
+        self._session_id = session_id
         self._lock = threading.Lock()
 
-    def set_workspace_root(self, root: str) -> None:
+    def set_workspace_root(self, root: str, session_id: str | None = None) -> None:
         with self._lock:
             self._workspace_root = root
+            if session_id is not None:
+                self._session_id = session_id
 
     def _ensure_root(self) -> None:
         from pathlib import Path
         with self._lock:
             support.ROOT = Path(self._workspace_root).expanduser().resolve()
+            if self._session_id is not None:
+                support.SESSION_ID = self._session_id
+            support.STATE_DIR = None
 
     def list_server_configs(self) -> list[dict]:
         """Return empty server configs (native tools need no external servers)."""

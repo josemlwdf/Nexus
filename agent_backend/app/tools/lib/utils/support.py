@@ -22,6 +22,7 @@ _routed_timeout_ms: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 ROOT = os.environ.get("PWD")
 WORKING_DIRECTORY = ""
 SHELL = os.environ.get("SHELL") or ("powershell.exe" if os.name == "nt" else "/bin/sh")
+SESSION_ID: str | None = None
 MAX_READ_BYTES = 256 * 1024
 MAX_OUTPUT_BYTES = 4_000
 DEFAULT_TIMEOUT_MS = 30_000
@@ -49,7 +50,6 @@ GENERATED_DIRS = frozenset(
 # This constant documents the intended deadline for future worker-subprocess
 # isolation; see lib/core/_worker.py for the run_in_worker implementation.
 WORKER_DEADLINE_SECONDS = 30.0
-HANDY_CODER_STATE_DIRNAME = ".handy-coder"
 STATE_DIR: Path | None = None
 
 def setup_required(
@@ -71,18 +71,24 @@ def setup_required(
         "documentation_url": documentation_url,
     }
 
-def get_handy_coder_state_dir(root: Path | None = None) -> Path:
-    """Return the active handy-coder state directory."""
+def get_state_dir(root: Path | None = None) -> Path:
+    """Return the active state directory."""
     if (
         (root is None or Path(root or ROOT).resolve() == Path(ROOT).resolve())
         and STATE_DIR is not None
         and STATE_DIR.is_dir()
     ):
         return STATE_DIR
-    return ensure_handy_coder_state_dir(root)
+    return ensure_state_dir(root)
 
-def ensure_handy_coder_state_dir(root: Path | None = None) -> Path:
-    """Ensure the per-workspace orchestration state directory exists, falling back to /tmp or ~ if inaccessible."""
+def ensure_state_dir(root: Path | None = None) -> Path:
+    """Ensure the per-workspace state directory exists.
+
+    When SESSION_ID is configured the directory is .nexus/sessions/<id>/
+    inside the workspace, keeping all session state co-located with nexus
+    session data. Falls back to .nexus/state/ for non-session contexts (e.g.
+    the code-index worker).
+    """
     global STATE_DIR
     workspace_root = Path(root or ROOT)
 
@@ -99,46 +105,22 @@ def ensure_handy_coder_state_dir(root: Path | None = None) -> Path:
         except (PermissionError, OSError):
             STATE_DIR = None
 
-    primary = workspace_root / HANDY_CODER_STATE_DIRNAME
-    try:
-        primary.mkdir(parents=True, exist_ok=True)
-        probe = primary / ".probe_write"
-        probe.touch()
-        probe.unlink(missing_ok=True)
-        if root is None or workspace_root.resolve() == Path(ROOT).resolve():
-            STATE_DIR = primary
-        return primary
-    except (PermissionError, OSError) as primary_exc:
-        import sys
+    if SESSION_ID:
+        primary = workspace_root / ".nexus" / "sessions" / SESSION_ID
+    else:
+        primary = workspace_root / ".nexus" / "state"
 
-        fallbacks: list = [
-            Path("/tmp") / HANDY_CODER_STATE_DIRNAME,
-            Path(os.path.expanduser("~")) / HANDY_CODER_STATE_DIRNAME,
-        ]
-        last_exc: Exception = primary_exc
-        for fallback in fallbacks:
-            try:
-                fallback.mkdir(parents=True, exist_ok=True)
-                probe = fallback / ".probe_write"
-                probe.touch()
-                probe.unlink(missing_ok=True)
-                if root is None or workspace_root.resolve() == Path(ROOT).resolve():
-                    STATE_DIR = fallback
-                print(
-                    f"[handy-coder-mcp] Notice: cannot use {primary} ({primary_exc}). "
-                    f"Falling back to state directory: {fallback}",
-                    file=sys.stderr,
-                )
-                return fallback
-            except (PermissionError, OSError) as fb_exc:
-                last_exc = fb_exc
-                continue
+    primary.mkdir(parents=True, exist_ok=True)
+    probe = primary / ".probe_write"
+    probe.touch()
+    probe.unlink(missing_ok=True)
+    if root is None or workspace_root.resolve() == Path(ROOT).resolve():
+        STATE_DIR = primary
+    return primary
 
-        raise last_exc from primary_exc
-
-def configure(root: str, shell: str | None = None) -> None:
+def configure(root: str, shell: str | None = None, session_id: str | None = None) -> None:
     """Configure function."""
-    global ROOT, WORKING_DIRECTORY, SHELL, STATE_DIR
+    global ROOT, WORKING_DIRECTORY, SHELL, STATE_DIR, SESSION_ID
     ROOT = Path(root).expanduser().resolve(strict=True)
     if not ROOT.is_dir():
         raise ValueError(f"Workspace root is not a directory: {ROOT}")
@@ -147,8 +129,9 @@ def configure(root: str, shell: str | None = None) -> None:
         raise RuntimeError(f"'pwd' returned no working directory for {ROOT}")
     if shell:
         SHELL = shell
+    if session_id is not None:
+        SESSION_ID = session_id
     STATE_DIR = None
-    ensure_handy_coder_state_dir(ROOT)
     # Warn when the workspace root is a home directory or drive root — scanning
     # these trees often causes timeouts in large environments.
     _warn_high_risk_root(ROOT)
@@ -160,7 +143,7 @@ def _warn_high_risk_root(root: Path) -> None:
     # Check for drive/filesystem root (e.g. / or C:\)
     if root == root.parent:
         print(
-            f"[handy-coder-mcp] WARNING: workspace root is a filesystem root ({root}). "
+            f"[nexus] WARNING: workspace root is a filesystem root ({root}). "
             "Workspace-wide scans may time out. Narrow the workspace with --root.",
             file=sys.stderr,
         )
@@ -170,7 +153,7 @@ def _warn_high_risk_root(root: Path) -> None:
         home = Path.home().resolve()
         if root == home:
             print(
-                f"[handy-coder-mcp] WARNING: workspace root is the user home directory ({root}). "
+                f"[nexus] WARNING: workspace root is the user home directory ({root}). "
                 "Workspace-wide scans may time out. Narrow the workspace with --root.",
                 file=sys.stderr,
             )

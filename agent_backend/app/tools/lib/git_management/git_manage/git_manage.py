@@ -18,6 +18,7 @@ from ...utils.support import inside, run_process, describe, path_escape_message
 from ...utils.git_state import (  # noqa: F401
     derive_git_state_from_status_payload as _derive_git_state,  # noqa: F401
     _now_iso as _git_state_now_iso,  # noqa: F401
+    _parse_porcelain_v2 as _parse_git_branch_facts,  # noqa: F401
 )
 from ...utils.staging_validation import (  # noqa: F401
     FileClassifier,
@@ -95,7 +96,7 @@ def _pending_change_summaries_for_paths(
     """Read persisted summaries that cover currently untracked paths."""
     if not paths:
         return []
-    state_path = support.ensure_handy_coder_state_dir() / "state.json"
+    state_path = support.ensure_state_dir() / "state.json"
     try:
         payload = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -242,7 +243,7 @@ def _git_marker(directory: Path) -> bool:
 
 def _maintain_gitignore(repository: Path) -> None:
     """Add standard generated-directory rules without replacing user content."""
-    rules = [".handy-coder/", "tmp/"] + [
+    rules = [".nexus/", "tmp/"] + [
         f"{name}/" for name in sorted(_DEFAULT_EXCLUDE_DIRS)
     ]
     ignore_path = repository / ".gitignore"
@@ -316,8 +317,8 @@ def _tool_description() -> str:
         "Correct invalid_argument responses by fixing the supplied fields or values; do not retry unchanged arguments. For transient Git failures, retry with backoff. If a commit outcome is ambiguous, inspect git_manage status and the recent log before retrying to avoid creating a duplicate commit. "
         "For commit, provide a meaningful message that accurately summarizes staged changes; a missing or blank message skips the commit and asks for staged-diff review. The word 'commit' (case-insensitive, whole word) is forbidden in the message — use an imperative verb phrase instead (e.g. 'add login validation'). A successful commit also returns uncommitted_changes, with staged and unstaged tracked file names and change counts plus untracked file names. "
         "Successful init creates test/ and tmp/, maintains the repository .gitignore, stages these repository defaults, and creates a `chore: add repository defaults` commit when defaults changed. add updates .gitignore before staging. "
-        "These updates preserve existing content, add .handy-coder/ and tmp/, and ignore standard generated directories (node_modules, __pycache__, dist, build, virtual environments, caches, and common build outputs) whether or not they currently exist. "
-        "Status returns structured staged/working-tree and untracked summaries, including matching pending change summaries from .handy-coder/state.json; diff preserves raw text and accepts mode unstaged/staged/both plus repository-relative diff_paths. "
+        "These updates preserve existing content, add .nexus/ and tmp/, and ignore standard generated directories (node_modules, __pycache__, dist, build, virtual environments, caches, and common build outputs) whether or not they currently exist. "
+        "Status returns structured staged/working-tree and untracked summaries, including matching pending change summaries from the session state directory; diff preserves raw text and accepts mode unstaged/staged/both plus repository-relative diff_paths. "
         "Log includes recent commit history. pull accepts an optional remote and branch; merge/rebase require one or more refs. These three actions require a clean worktree (including untracked files). "
         f"{state} init may target the workspace root or a subdirectory alongside other repositories, but cannot target a directory inside an existing repository. Use workspace-relative repo_path when selecting a repository. "
         "When repo_path is given and has a .git marker, workspace scan is bypassed for faster execution. "
@@ -1543,30 +1544,35 @@ def git_manage(
             )
             if status_v1.get("exit_code") != 0 or status_v2.get("exit_code") != 0:
                 raise RuntimeError("post-commit git status failed")
-            working_tree: list[dict] = []
-            staged: list[dict] = []
+            modified: list[str] = []
+            deleted: list[str] = []
+            staged: list[str] = []
             untracked_files: list[str] = []
             for line in status_v1.get("stdout", "").splitlines():
                 if len(line) < 4:
                     continue
-                item = {
-                    "index": line[0],
-                    "worktree": line[1],
-                    "path": line[3:],
-                    "untracked": line[:2] == "??",
-                }
-                if item["worktree"] != " " or item["untracked"]:
-                    working_tree.append(item)
-                if item["index"] not in (" ", "?"):
-                    staged.append(item)
-                if item["untracked"]:
-                    untracked_files.append(item["path"])
+                index_status, worktree_status, path = line[0], line[1], line[3:]
+                if index_status not in (" ", "?"):
+                    staged.append(path)
+                if "D" in (index_status, worktree_status):
+                    deleted.append(path)
+                elif worktree_status not in (" ", "?"):
+                    modified.append(path)
+                if index_status == "?":
+                    untracked_files.append(path)
+            branch, head, ahead, behind = _parse_git_branch_facts(
+                status_v2.get("stdout", ""), None, None, None, None
+            )
             result["git_state"] = _derive_git_state(
                 {
-                    "working_tree": working_tree,
+                    "modified": modified,
+                    "deleted": deleted,
                     "staged": staged,
                     "untracked_files": untracked_files,
-                    "_porcelain_v2": status_v2.get("stdout", ""),
+                    "branch": branch,
+                    "head": head,
+                    "ahead": ahead,
+                    "behind": behind,
                 },
                 _git_state_now_iso(),
                 None,
@@ -1602,37 +1608,44 @@ def git_manage(
             [git, "status", "--porcelain=v1", "--untracked-files=all"],
             cwd=selected_path,
         )
-        entries: list = []
+        staged: list[str] = []
+        modified: list[str] = []
+        deleted: list[str] = []
+        untracked_files: list[str] = []
         for line in porcelain.get("stdout", "").splitlines():
             if len(line) >= 4:
-                entries.append(
-                    {
-                        "index": line[0],
-                        "worktree": line[1],
-                        "path": line[3:],
-                        "untracked": line[:2] == "??",
-                    }
-                )
-        result["working_tree"] = [
-            item for item in entries if item["worktree"] != " " or item["untracked"]
-        ]
-        result["staged"] = [item for item in entries if item["index"] not in (" ", "?")]
-        result["untracked_files"] = [
-            item["path"] for item in entries if item["untracked"]
-        ]
-        result["untracked_summary"] = {
-            "count": len(result["untracked_files"]),
-            "summaries": _pending_change_summaries_for_paths(
-                result["untracked_files"], selected_path
-            ),
-        }
+                index_status, worktree_status, path = line[0], line[1], line[3:]
+                if index_status not in (" ", "?"):
+                    staged.append(path)
+                if "D" in (index_status, worktree_status):
+                    deleted.append(path)
+                elif worktree_status not in (" ", "?"):
+                    modified.append(path)
+                if index_status == "?":
+                    untracked_files.append(path)
         # Fetch porcelain v2 for branch / head / ahead / behind
         pv2 = run_process(
             [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
             cwd=selected_path,
         )
         if pv2.get("exit_code") == 0:
-            result["_porcelain_v2"] = pv2.get("stdout", "")
+            branch, head, ahead, behind = _parse_git_branch_facts(
+                pv2.get("stdout", ""), None, None, None, None
+            )
+        else:
+            branch = head = ahead = behind = None
+        result.pop("stdout", None)
+        result.pop("stderr", None)
+        result.update({
+            "staged": staged,
+            "modified": modified,
+            "deleted": deleted,
+            "untracked_files": untracked_files,
+            "branch": branch,
+            "head": head,
+            "ahead": ahead,
+            "behind": behind,
+        })
         # Derive and embed git_state
         result["git_state"] = _derive_git_state(result, _git_state_now_iso(), None)
     elif action == "log" and result.get("exit_code") == 0:

@@ -13,14 +13,14 @@ from .native_tool_registry import NATIVE_TOOL_REGISTRY
 
 MAX_PARAM_LENGTH = 150
 
-HANDY_CODER_ROOT_TOOLS = {
+NEXUS_ROOT_TOOLS = {
     "discover_tools",
     "get_capabilities",
     "get_tool_details",
     "invoke_tool",
 }
 
-HANDY_CODER_CORE_TOOLS = {
+NEXUS_CORE_TOOLS = {
     "read_files",
     "create_file",
     "apply_edits",
@@ -90,8 +90,8 @@ def format_tool_usage_system_message(
     except (TypeError, ValueError):
         pass
 
-    # Normalize tool names (e.g. MCP prefixes if any, such as handy_coder_invoke_tool)
-    for known in HANDY_CODER_ROOT_TOOLS | HANDY_CODER_CORE_TOOLS:
+    # Normalize tool names (e.g. MCP prefixes if any, such as mcp_nexus_invoke_tool)
+    for known in NEXUS_ROOT_TOOLS | NEXUS_CORE_TOOLS:
         if tool_name == known or tool_name.endswith(f"_{known}"):
             tool_name = known
             break
@@ -115,11 +115,11 @@ def format_tool_usage_system_message(
     if mcp_server == "nexus-native":
         mcp_server = None
     if is_nested_invoke:
-        if tool_name in NATIVE_TOOL_REGISTRY or tool_name in HANDY_CODER_CORE_TOOLS:
+        if tool_name in NATIVE_TOOL_REGISTRY or tool_name in NEXUS_CORE_TOOLS:
             mcp_server = None
         else:
             mcp_server = mcp_server or "nativetool"
-    native_tool_names = set(NATIVE_TOOL_REGISTRY) | HANDY_CODER_CORE_TOOLS
+    native_tool_names = set(NATIVE_TOOL_REGISTRY) | NEXUS_CORE_TOOLS
     source = (
         "native-tool"
         if tool_name in native_tool_names or tool_name == "update_scratchpad"

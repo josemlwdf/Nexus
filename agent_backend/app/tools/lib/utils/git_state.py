@@ -4,7 +4,7 @@ This module implements the behavioral contract for git_state:
 - Derives working_tree_clean, modified_files, branch, head, ahead, behind
   from status payloads with strict dirty detection.
 - Provides reduce_git_state() as the single deterministic reducer.
-- Persists git_state to .handy-coder/state.json.
+- Persists git_state to the session state directory (state.json).
 - Never silently marks state as clean on parse failure (uses null + stale=true).
 - Emits structured debug logs and counters per update.
 """
@@ -204,11 +204,14 @@ def _derive_unchecked(payload: dict[str, Any], now_iso: str) -> dict[str, Any]:
     """Inner deriver — may raise; caller wraps in try/except."""
     # --- Collect file lists (prefer pre-parsed keys; fallback to porcelain v1 stdout)
     # Use key presence to distinguish "explicitly empty" from "not provided"
-    _has_parsed_keys = (
-        "working_tree" in payload or "staged" in payload or "untracked_files" in payload
+    _has_parsed_keys = any(
+        key in payload
+        for key in ("working_tree", "staged", "modified", "deleted", "untracked_files")
     )
     wt: list = list(payload.get("working_tree") or [])
     staged: list = list(payload.get("staged") or [])
+    modified: list = list(payload.get("modified") or [])
+    deleted: list = list(payload.get("deleted") or [])
     untracked: list = list(payload.get("untracked_files") or [])
 
     # Porcelain v1 stdout fallback only when pre-parsed keys are entirely absent
@@ -218,11 +221,13 @@ def _derive_unchecked(payload: dict[str, Any], now_iso: str) -> dict[str, Any]:
             wt, staged, untracked = _parse_porcelain_v1_entries(stdout)
 
     # --- Dirty detection: use all three buckets, never rely on just one
-    dirty = bool(wt) or bool(staged) or bool(untracked)
+    dirty = bool(wt) or bool(staged) or bool(modified) or bool(deleted) or bool(untracked)
 
     # --- Build deduped, stable-sorted modified_files list
     paths: set[str] = set()
-    for item in wt:
+    for item in [*wt, *staged, *modified, *deleted]:
+        if isinstance(item, str) and item:
+            paths.add(item)
         if isinstance(item, dict):
             p = item.get("path")
             if isinstance(p, str) and p:
@@ -494,9 +499,9 @@ def validate_git_state(state: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _persist_git_state(state: dict[str, Any]) -> None:
-    """Write git_state into .handy-coder/state.json under state['git_state']."""
+    """Write git_state into the session state directory (state.json) under state['git_state']."""
     try:
-        state_path = support.ensure_handy_coder_state_dir() / "state.json"
+        state_path = support.ensure_state_dir() / "state.json"
         try:
             payload = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -511,9 +516,9 @@ def _persist_git_state(state: dict[str, Any]) -> None:
         logger.debug("git_state: could not persist state: %s", exc)
 
 def load_git_state() -> dict[str, Any] | None:
-    """Load git_state from .handy-coder/state.json, returning None if absent/invalid."""
+    """Load git_state from the session state directory (state.json), returning None if absent/invalid."""
     try:
-        state_path = support.get_handy_coder_state_dir() / "state.json"
+        state_path = support.get_state_dir() / "state.json"
         payload = json.loads(state_path.read_text(encoding="utf-8"))
         raw = payload.get("git_state") if isinstance(payload, dict) else None
         if raw is None:

@@ -951,10 +951,10 @@ def test_endpoint_validation_and_not_found(app_client) -> None:
         == 404
     )
 
-def test_create_job_accepts_thinking_levels_and_defaults_to_provider(
+def test_create_job_accepts_thinking_levels(
     app_client,
 ) -> None:
-    """Test create job accepts thinking levels and defaults to provider function."""
+    """Test create job accepts thinking levels function."""
     app, client = app_client
     from agent_backend.app.database import get_job
 
@@ -1040,7 +1040,7 @@ def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(
     app, client = app_client
     manager = app.extensions["agent_backend"]["worker_manager"]
     configured = app.extensions["agent_backend"]["mcp_client"]
-    configured.load({"handy-coder": {"command": "handy", "args": []}})
+    configured.load({"nexus": {"command": "nexus", "args": []}})
     before = client.get("/mcp").get_json()
     assert before["tools"] == ["get_capabilities", "get_tool_details", "invoke_tool"]
 
@@ -1050,7 +1050,7 @@ def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(
         def list_server_configs(self) -> list:
             """List server configs function."""
             return [
-                {"name": "handy-coder", "tools": ["invoke_tool"], "discovery": "live"}
+                {"name": "nexus", "tools": ["invoke_tool"], "discovery": "live"}
             ]
 
         def list_tools(self) -> list:
@@ -1061,7 +1061,7 @@ def test_mcp_endpoint_lists_handy_proxies_before_and_tools_after_session(
             """Tool schemas function."""
             return [
                 {
-                    "server": "handy-coder",
+                    "server": "nexus",
                     "name": "invoke_tool",
                     "inputSchema": {"type": "object"},
                 }

@@ -488,7 +488,7 @@ def _canonical_tool_name(tool_name: str) -> str:
     normalized = (tool_name or "").strip()
     if normalized.startswith("functions."):
         normalized = normalized[len("functions.") :]
-    for prefix in ("mcp__handy-coder__", "mcp__handy_coder__"):
+    for prefix in ("mcp__nexus__",):
         if normalized.startswith(prefix):
             normalized = normalized[len(prefix) :]
             break

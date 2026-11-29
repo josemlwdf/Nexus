@@ -24,7 +24,7 @@ THINKING_LEVEL_TOOL_SCHEMA: dict[str, Any] = {
     "properties": {
         "level": {
             "type": "string",
-            "enum": ["default", "none", "low", "medium", "high"],
+            "enum": ["none", "low", "medium", "high"],
         }
     },
     "required": ["level"],
@@ -135,7 +135,7 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         "registration": "builtin",
     },
     THINKING_LEVEL_TOOL_NAME: {
-        "description": "Set reasoning effort for subsequent main-agent model requests. Use default to reset to the provider default.",
+        "description": "Set reasoning effort for subsequent main-agent model requests. Defaults to medium.",
         "schema": THINKING_LEVEL_TOOL_SCHEMA,
         "registration": "thinking",
     },
