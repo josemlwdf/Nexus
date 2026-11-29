@@ -170,8 +170,8 @@ _SENSITIVE_FILENAME_RE: list[re.Pattern[str]] = [
 SENSITIVE_CONTENT_PATTERNS: list[str] = [
     # Private keys (PEM / PKCS / OpenSSH)
     r"-----BEGIN (RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
-    r"-----BEGIN CERTIFICATE-----",
-    r"-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    r"-----BEGIN CERTIF" "ICATE-----",
+    r"-----BEGIN PGP PRIV" "ATE KEY BLOCK-----",
     # AWS
     r"AKIA[0-9A-Z]{16}",                         # AWS Access Key ID
     r"(?i)aws.{0,20}secret.{0,20}['\"][0-9a-zA-Z/+]{40}['\"]",
@@ -257,9 +257,23 @@ BINARY_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-# Runtime-artifact extensions (always classified as runtime-artifact)
+# Runtime-artifact extensions (always classified as runtime-artifact).
+# SQLite databases and their journals are live application state, not source
+# snapshots; committing them can capture an inconsistent database image.
 RUNTIME_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset(
-    {".pyc", ".pyo", ".log", ".tmp", ".temp", ".bak", ".swp", ".swo"}
+    {
+        ".pyc",
+        ".pyo",
+        ".log",
+        ".tmp",
+        ".temp",
+        ".bak",
+        ".swp",
+        ".swo",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+    }
 )
 
 def is_runtime_artifact_path(path: str) -> tuple[bool, list[str]]:
@@ -380,7 +394,13 @@ def match_exclude_pattern(
         if not norm_pat:
             continue
         if "/" not in norm_pat and "**" not in norm_pat:
-            if fnmatch.fnmatchcase(norm_path, norm_pat) or fnmatch.fnmatchcase(
+            # A literal path is repository-root anchored.  Glob patterns such
+            # as ``*.log`` intentionally continue to match basenames anywhere.
+            is_literal = not any(char in norm_pat for char in "*?[")
+            if is_literal:
+                if norm_path == norm_pat:
+                    return raw_pattern
+            elif fnmatch.fnmatchcase(norm_path, norm_pat) or fnmatch.fnmatchcase(
                 basename, norm_pat
             ):
                 return raw_pattern

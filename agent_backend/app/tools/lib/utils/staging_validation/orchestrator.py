@@ -207,9 +207,12 @@ class StagingOrchestrator:
                 # (should not normally occur with the current category set)
                 excluded.append(fc.path)
 
-        # Already-staged files are included in safe set by default
+        # Already-staged files are included in safe set by default unless the
+        # classifier explicitly excluded them; the latter must not be undone by
+        # comparing a path string with structured excluded-file records.
+        excluded_paths = {item.get("path") for item in excluded}
         for path in already_staged:
-            if path not in safe and path not in excluded:
+            if path not in safe and path not in excluded_paths:
                 safe.append(path)
 
         # Determine outcome

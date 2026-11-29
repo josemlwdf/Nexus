@@ -46,8 +46,8 @@ def _append_prompt_history(workspace_root: str, prompt: str, job_id: str) -> Non
     history_file.write_text(json.dumps(entries[-20:], ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _init_session_workspace(workspace_root: str, job_id: str, prompt: str) -> tuple[str, str]:
-    """Create .nexus session workspace. Returns (session_dir, context_file) paths."""
+def _init_session_workspace(workspace_root: str, job_id: str, prompt: str) -> tuple[str, str, str]:
+    """Create .nexus session workspace. Returns (session_dir, context_file, context_text)."""
     nexus_dir = Path(workspace_root) / ".nexus"
     session_dir = nexus_dir / "sessions" / job_id
     (session_dir / "plans").mkdir(parents=True, exist_ok=True)
@@ -67,7 +67,8 @@ def _init_session_workspace(workspace_root: str, job_id: str, prompt: str) -> tu
             f"# Project Context\n\n",
             encoding="utf-8",
         )
-    return str(session_dir), str(context_file)
+    context_text = context_file.read_text(encoding="utf-8").strip()
+    return str(session_dir), str(context_file), context_text
 
 
 def _serialize_job(job: dict) -> dict:
@@ -315,10 +316,14 @@ def create_blueprint(
             workspace_root=workspace_root,
             mode=mode,
         )
-        session_dir, context_file = _init_session_workspace(workspace_root, job["id"], prompt)
+        session_dir, context_file, context_text = _init_session_workspace(workspace_root, job["id"], prompt)
         sc = dict(job.get("session_context") or {})
         sc["session_workspace"] = session_dir
         sc["context_file"] = context_file
+        # Inline project context so the agent reads it from the system prompt
+        # rather than issuing a redundant read_files call each turn.
+        _default_context = "# Project Context"
+        sc["project_context"] = context_text if context_text and context_text != _default_context else ""
         update_session_context(db_path, job["id"], sc)
         _append_prompt_history(workspace_root, prompt, job["id"])
         worker_manager.enqueue(job["id"])

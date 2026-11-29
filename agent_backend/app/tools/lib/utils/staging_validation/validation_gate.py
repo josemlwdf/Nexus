@@ -186,8 +186,7 @@ class ValidationGate:
                 blocked_files=[],
                 suggested_actions=[
                     "Re-run staging validation to include the new files.",
-                    f"Or unstage the unexpected files: git restore --staged "
-                    f"{' '.join(unexpected_list)}",
+                    f"Or unstage the unexpected files: git_manage(action='unstage', add_paths={unexpected_list!r})",
                 ],
             )
 
@@ -306,9 +305,9 @@ class ValidationGate:
             categories: set = {v.category for v in violations}
             suggested: list[str] = []
             if "sensitive" in categories:
+                sensitive_paths = [v.path for v in violations if v.category == "sensitive"]
                 suggested.append(
-                    "Remove sensitive files from staging: "
-                    f"git restore --staged {' '.join(p for v in violations if v.category == 'sensitive' for p in [v.path])}"
+                    f"Unstage sensitive files: git_manage(action='unstage', add_paths={sensitive_paths!r})"
                 )
                 suggested.append(
                     "Add sensitive files to .gitignore to prevent future staging."

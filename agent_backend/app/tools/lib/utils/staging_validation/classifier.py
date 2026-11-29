@@ -236,16 +236,6 @@ class FileClassifier:
         return None
 
     @staticmethod
-    def _is_tracked_test_or_docs(file_path: str, is_tracked: bool) -> bool:
-        """Return True for tracked files located under 'test/' or 'docs/'."""
-        if not is_tracked:
-            return False
-        norm = file_path.replace("\\", "/")
-        while norm.startswith("./"):
-            norm = norm[2:]
-        return norm.startswith("test/") or norm.startswith("docs/")
-
-    @staticmethod
     def _extract_added_lines_from_diff(diff_output: str) -> list[str]:
         """Extract newly added lines ('+' lines excluding '+++ ' headers) from a unified diff."""
         added: list[str] = []
@@ -435,9 +425,12 @@ class FileClassifier:
                 reason = f"Sensitive filename pattern matched: {patterns[0]!r}"
 
         # --- 4. Sensitive content ---
+        # For tracked files scan only newly added diff lines so that pre-existing
+        # regex literals in source (e.g. patterns.py) or test fixtures do not
+        # permanently block staging.  Untracked/new files receive a full scan.
         if category is None:
             content_override: str | None = None
-            if self._is_tracked_test_or_docs(file_path, is_tracked):
+            if is_tracked:
                 content_override = self._read_added_diff_lines(file_path)
             found, patterns = self._scan_content_for_secrets(
                 file_path, content_override=content_override

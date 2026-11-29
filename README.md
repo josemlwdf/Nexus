@@ -33,12 +33,12 @@ The doctor runs outside Nexus's job system and uses the configured selected mode
 .venv/bin/python doctor/doctor.py "Diagnose why the API service will not start"
 ```
 
-On Windows, use `.venv\Scripts\python.exe doctor\doctor.py "Diagnose the issue"`. The configured Handy Coder command and arguments are included in the model context to help locate that installation. The API provides the same agent while Nexus is running:
+On Windows, use `.venv\Scripts\python.exe doctor\doctor.py "Diagnose the issue"`. The configured MCP server command and arguments are included in the model context to help locate that installation. The API provides the same agent while Nexus is running:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/doctor \\
   -H 'Content-Type: application/json' \\
-  -d '{"prompt":"Diagnose why Handy Coder is unavailable"}'
+  -d '{"prompt":"Diagnose why the MCP server is unavailable"}'
 ```
 
 The endpoint returns `{"response":"..."}`. The standalone CLI is the recovery path when the Nexus API is unavailable.

@@ -2173,7 +2173,7 @@ def test_category_lookup_rejections_excluded_from_active_blockers() -> None:
     ]
     task_context: dict = {
         "blockers": [
-            "mcp_handy_coder_invoke_tool: 'git_management' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
+            "mcp_nexus_invoke_tool: 'git_management' is a capability category, not a runtime tool; inspect get_capabilities output for the actual tool name",
         ],
     }
     sections = _extract_issue_sections({}, task_context, tool_results)
@@ -2189,7 +2189,7 @@ def _make_history_with_tool_call(
     """Build a minimal history list with one assistant tool call and its result."""
     if inner_name:
         args_str = json.dumps({"tool_name": inner_name, "arguments": {}})
-        fn_name: str = "mcp_handy_coder_invoke_tool"
+        fn_name: str = "mcp_nexus_invoke_tool"
     else:
         args_str: str = "{}"
         fn_name = tool_name
@@ -2227,7 +2227,7 @@ def test_discovery_calls_excluded_from_relevant_tool_results(discovery_tool) -> 
 def test_discovery_calls_via_invoke_tool_wrapper_excluded() -> None:
     """Discovery calls wrapped in invoke_tool are also excluded."""
     history = _make_history_with_tool_call(
-        tool_name="mcp_handy_coder_invoke_tool",
+        tool_name="mcp_nexus_invoke_tool",
         inner_name="get_tool_details",
         output=json.dumps({"description": "x" * 3000}),
         call_id="call-disc-2",
@@ -2245,7 +2245,7 @@ def test_actionable_calls_not_filtered_alongside_discovery() -> None:
                 {
                     "id": "call-disc",
                     "function": {
-                        "name": "mcp_handy_coder_invoke_tool",
+                        "name": "mcp_nexus_invoke_tool",
                         "arguments": json.dumps(
                             {"tool_name": "get_capabilities", "arguments": {}}
                         ),
@@ -2260,7 +2260,7 @@ def test_actionable_calls_not_filtered_alongside_discovery() -> None:
                 {
                     "id": "call-commit",
                     "function": {
-                        "name": "mcp_handy_coder_invoke_tool",
+                        "name": "mcp_nexus_invoke_tool",
                         "arguments": json.dumps(
                             {
                                 "tool_name": "git_manage",

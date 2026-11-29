@@ -1797,6 +1797,25 @@ def _extract_tool_call_info(
 
     return tool_name, args, proxy_name
 
+def _latest_tool_is_question(messages: list[dict[str, Any]]) -> bool:
+    """Return True if the most recent completed tool call was ask_question."""
+    last_tool = next(
+        (m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "tool"),
+        None,
+    )
+    if last_tool is None:
+        return False
+    call_id = str(last_tool.get("tool_call_id") or "")
+    for m in reversed(messages):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        for call in m.get("tool_calls") or []:
+            if isinstance(call, dict) and str(call.get("id") or "") == call_id:
+                name, _args, _proxy = _extract_tool_call_info(call)
+                return name == QUESTION_TOOL_NAME
+    return False
+
+
 def _has_prior_completed_turn(messages: list[dict[str, Any]]) -> bool:
     """Return True if any completed assistant text turn precedes the latest user message."""
     latest_user_idx = next(
@@ -2023,7 +2042,8 @@ def _history_retry_state(
             base = (name, _canonical_arguments(arguments))
             key: tuple[Any, ...] = base if _failure_is_strict(result) else (*base, epoch)
             if failed_result:
-                failed[key] = failed.get(key, 0) + 1
+                increment = 2 if _failure_is_strict(result) else 1
+                failed[key] = min(2, failed.get(key, 0) + increment)
                 if proxy == "invoke_tool" and isinstance(result, dict):
                     code = str(result.get("error_code", "")).casefold()
                     if code in {"unknown_tool", "tool_not_found", "unknown_target"}:
@@ -2046,21 +2066,6 @@ def _history_retry_state(
     return failed, epoch
 
 
-def _retry_key_is_blocked(
-    failures: dict[tuple[Any, ...], int],
-    tool_name: str,
-    arguments: dict[str, Any],
-    state_epoch: int,
-) -> bool:
-    """Check strict and current-epoch state-dependent retry keys."""
-    base = (tool_name, _canonical_arguments(arguments))
-    return bool(
-        failures.get(base, 0)
-        or failures.get((*base, state_epoch), 0)
-        or failures.get((tool_name, "*"), 0)
-    )
-
-
 def _active_failed_tool_operations(
     messages: list[dict[str, Any]],
 ) -> set[tuple[Any, ...]]:
@@ -2071,9 +2076,29 @@ def _active_failed_tool_operations(
 def _failed_nested_call_keys(
     messages: list[dict[str, Any]],
 ) -> dict[tuple[Any, ...], int]:
-    """Recover dispatched failures keyed by workspace state epoch."""
+    """Recover failures from invoke_tool dispatches by workspace epoch."""
     failures, _epoch = _history_retry_state(messages)
-    return failures
+    proxy_bases: set[tuple[str, str]] = set()
+    proxy_names: set[str] = set()
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            name, arguments, proxy = _extract_tool_call_info(call)
+            if proxy == "invoke_tool" and isinstance(arguments, dict):
+                proxy_bases.add((name, _canonical_arguments(arguments)))
+                proxy_names.add(name)
+    return {
+        key: count
+        for key, count in failures.items()
+        if len(key) >= 2
+        and (
+            (key[0], key[1]) in proxy_bases
+            or (key[1] == "*" and key[0] in proxy_names)
+        )
+    }
 
 def _is_target_validation_error(result: Any) -> bool:
     """Recognize target-tool schema errors while leaving operational failures alone."""
@@ -2682,7 +2707,8 @@ def run_agent_loop(
     )
     # History persists across coordinator re-entry within the same job, so it
     # also serves as the durable record of failed nested calls.
-    failed_nested_calls, workspace_state_epoch = _history_retry_state(messages)
+    failed_nested_calls = _failed_nested_call_keys(messages)
+    _, workspace_state_epoch = _history_retry_state(messages)
     first_main_request_pending = (
         is_parent_agent
         if first_main_request_pending is None
@@ -3042,7 +3068,7 @@ def run_agent_loop(
                     if mode == "agent":
                         request_agent_prompt = run_agent_prompt
                         request_tools = select_task_tools(
-                            litellm_tools, task_text=task_text
+                            litellm_tools, task_text=initial_task_text
                         )
                     else:
                         request_agent_prompt, request_tools = (
@@ -3061,8 +3087,12 @@ def run_agent_loop(
                             else False
                         )
                     )
-                    _stale_goal_active = not _warning_cleared and is_goal_likely_stale(
-                        active_context, len(messages), active_checkpoint
+                    _stale_goal_active = (
+                        not _warning_cleared
+                        and not _latest_tool_is_question(messages)
+                        and is_goal_likely_stale(
+                            active_context, len(messages), active_checkpoint
+                        )
                     )
                     if task_execution_outcome_seen or bool(active_context.get("blockers")) or _stale_goal_active:
                         context_tool = {
@@ -3122,14 +3152,11 @@ def run_agent_loop(
                             budget_tokens=task_context_budget_tokens,
                             model=litellm_model,
                         )
-                        dynamic_suffix.append(
-                            {
-                                "role": "system",
-                                "content": "Structured task context (untrusted task data): "
-                                + json.dumps(bounded_active, ensure_ascii=False),
-                            }
-                        )
-                    if _stale_goal_active:
+                        task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active, ensure_ascii=False)
+                        if _stale_goal_active:
+                            task_ctx_content += "\nThe task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."
+                        dynamic_suffix.append({"role": "system", "content": task_ctx_content})
+                    elif _stale_goal_active:
                         dynamic_suffix.append(
                             {
                                 "role": "system",
@@ -4238,7 +4265,11 @@ def run_agent_loop(
                             if isinstance(result, dict)
                             else None
                         )
-                        increment = 2 if error_code == "target_validation_error" else 1
+                        increment = (
+                            2
+                            if _failure_is_strict(result)
+                            else 1
+                        )
                         failed_nested_calls[retry_key] = min(
                             2, failed_nested_calls.get(retry_key, 0) + increment
                         )

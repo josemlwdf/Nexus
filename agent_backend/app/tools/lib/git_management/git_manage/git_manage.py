@@ -318,7 +318,7 @@ def _tool_description() -> str:
         f"{action_map} "
         "For add, all=true stages all repository changes; alternatively provide add_paths to stage only selected paths. For compatibility, omitting add_paths also stages all. Do not pass CLI flags such as --all as path values; use all=true. "
         "Correct invalid_argument responses by fixing the supplied fields or values; do not retry unchanged arguments. For transient Git failures, retry with backoff. If a commit outcome is ambiguous, inspect git_manage status and the recent log before retrying to avoid creating a duplicate commit. "
-        "For commit, provide a meaningful message that accurately summarizes staged changes; a missing or blank message skips the commit and asks for staged-diff review. The word 'commit' (case-insensitive, whole word) is forbidden in the message — use an imperative verb phrase instead (e.g. 'add login validation'). A successful commit also returns uncommitted_changes, with staged and unstaged tracked file names and change counts plus untracked file names. "
+        "For commit, first run git_manage(action='diff', mode='staged') to review the staged diff, then provide a meaningful message that accurately summarizes staged changes; a missing or blank message skips the commit and returns a staged-diff summary for review. The word 'commit' (case-insensitive, whole word) is forbidden in the message — use an imperative verb phrase instead (e.g. 'add login validation'). A successful commit also returns uncommitted_changes, with staged and unstaged tracked file names and change counts plus untracked file names. To remove files from the index without touching worktree files, use action='unstage' with add_paths. "
         "Successful init creates test/ and tmp/, maintains the repository .gitignore, stages these repository defaults, and creates a `chore: add repository defaults` commit when defaults changed. add updates .gitignore before staging. "
         "These updates preserve existing content, add .nexus/ and tmp/, and ignore standard generated directories (node_modules, __pycache__, dist, build, virtual environments, caches, and common build outputs) whether or not they currently exist. "
         "Status returns structured staged/working-tree and untracked summaries, including matching pending change summaries from the session state directory; diff preserves raw text and accepts mode unstaged/staged/both plus repository-relative diff_paths. "
@@ -723,7 +723,7 @@ def git_manage(
         ),
     ] = None,
     risk_policy: Annotated[
-        str | None,
+        Literal["balanced", "strict"] | None,
         Field(
             description="Risk policy for staging validation on action='add' and action='commit'. Values: 'balanced' (default) or 'strict'. Balanced allows normal, large-binary, unknown files; strict allows only normal source files. (Required: False)"
         ),
@@ -1446,9 +1446,14 @@ def git_manage(
                             f.to_dict() for f in _staging_result.blocked_files
                         ],
                         "excluded_files": _staging_result.excluded_files,
+                        "note": (
+                            "Files in the 'sensitive' category are always blocked and cannot "
+                            "be overridden via exclude_paths, allow_risky, or any git_manage "
+                            "parameter. Do not offer options that would stage sensitive files."
+                        ),
                         "suggested_actions": [
-                            "Remove sensitive or policy-violating files from the working tree.",
-                            "Use exclude_paths to skip specific files.",
+                            "Remove sensitive content from the blocked files before staging.",
+                            "Use exclude_paths to skip non-sensitive files you don't need to stage now.",
                             "Add files to .gitignore to prevent future detection.",
                             "Re-run git_manage(action='add') after resolving blocked files.",
                         ],
@@ -1475,10 +1480,14 @@ def git_manage(
         except ValidationError as exc:
             return exc.to_dict() | {"exit_code": 1, "supported": True}
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Staging validation error (falling back to raw add): %s", exc
-            )
-            # Fall through to raw git add on unexpected errors
+            logger.exception("Staging validation error (failing closed): %s", exc)
+            return {
+                "supported": True,
+                "error_code": "validation_error",
+                "message": f"Staging blocked due to validation error: {exc}",
+                "hint": "Resolve the validation error before retrying git_manage(action='add').",
+                "exit_code": 1,
+            }
 
     elif action == "commit":
         # --- Validation gate integration (Task 4.6) ---
@@ -1542,7 +1551,9 @@ def git_manage(
     if (
         action == "unstage"
         and result.get("exit_code") != 0
-        and "could not resolve HEAD" in result.get("stderr", "").casefold()
+        and "head" in str(
+            result.get("stderr", "") or result.get("stdout", "")
+        ).casefold()
     ):
         # ``git restore --staged`` needs HEAD in an unborn repository.  Reset
         # only the index entries as a compatible fallback; worktree files stay.
