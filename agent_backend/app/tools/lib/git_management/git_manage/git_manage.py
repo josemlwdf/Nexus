@@ -1728,6 +1728,52 @@ def git_manage(
             )
             for line in history.get("stdout", "").splitlines()
         ]
+    elif action in {"push", "pull"} and result.get("exit_code") == 0:
+        try:
+            status_v1 = run_process(
+                [git, "status", "--porcelain=v1", "--untracked-files=all"],
+                cwd=selected_path,
+            )
+            status_v2 = run_process(
+                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+                cwd=selected_path,
+            )
+            if status_v1.get("exit_code") == 0 and status_v2.get("exit_code") == 0:
+                modified: list[str] = []
+                deleted: list[str] = []
+                staged: list[str] = []
+                untracked_files: list[str] = []
+                for line in status_v1.get("stdout", "").splitlines():
+                    if len(line) < 4:
+                        continue
+                    index_status, worktree_status, path = line[0], line[1], line[3:]
+                    if index_status not in (" ", "?"):
+                        staged.append(path)
+                    if "D" in (index_status, worktree_status):
+                        deleted.append(path)
+                    elif worktree_status not in (" ", "?"):
+                        modified.append(path)
+                    if index_status == "?":
+                        untracked_files.append(path)
+                branch, head, ahead, behind = _parse_git_branch_facts(
+                    status_v2.get("stdout", ""), None, None, None, None
+                )
+                result["git_state"] = _derive_git_state(
+                    {
+                        "modified": modified,
+                        "deleted": deleted,
+                        "staged": staged,
+                        "untracked_files": untracked_files,
+                        "branch": branch,
+                        "head": head,
+                        "ahead": ahead,
+                        "behind": behind,
+                    },
+                    _git_state_now_iso(),
+                    None,
+                )
+        except Exception as _state_error:
+            logger.warning("post-%s Git state refresh failed: %s", action, _state_error)
     return result
 
 def register(mcp):

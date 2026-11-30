@@ -192,7 +192,7 @@ JobItem.--highlight {
 
 #main-pane {
     width: 1fr;
-    padding: 1 2 0 2;
+    padding: 1 1 0 1;
     overflow: hidden hidden;
 }
 
@@ -256,7 +256,7 @@ JobItem.--highlight {
     height: 9;
     min-height: 8;
     max-height: 9;
-    padding: 0 1;
+    padding: 0;
     border: round $color-prompt-border;
     background: $color-prompt-bg;
     margin-top: 0;

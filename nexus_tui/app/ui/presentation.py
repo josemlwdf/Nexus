@@ -276,8 +276,10 @@ class NexusPresentation(App):
         )
         if has_new_visible_message:
             self._transient_command_output = None
+        _log_max_scroll = max(0, log.virtual_size.height - log.size.height)
+        _user_at_bottom = _log_max_scroll <= 2 or previous_scroll_y >= _log_max_scroll - 2
         should_scroll_to_bottom = (
-            has_new_message
+            (has_new_message and _user_at_bottom)
             or self._pending_prompt_scroll
             or self._transient_command_output is not None
         )

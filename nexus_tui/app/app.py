@@ -72,6 +72,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     TITLE = "Nexus Agent Control"
     SUB_TITLE = ""
     ENABLE_COMMAND_PALETTE = True
+    CTRL_C_QUIT = False
 
     BINDINGS: ClassVar[list] = [
         ("ctrl+c", "quit", "Quit"),
