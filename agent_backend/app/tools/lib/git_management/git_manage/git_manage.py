@@ -64,8 +64,9 @@ _COMMIT_MESSAGE_HINT: str = (
     "'fix(parser): handle empty tokens')."
 )
 _ADD_FOLLOWUP_HINT: str = (
-    "Before committing, run git_manage(action='diff', mode='staged') to review staged changes, "
-    "then provide a meaningful commit message."
+    "Before committing, run git_manage(action='diff', mode='staged') to review staged changes "
+    "(do not use diff_stat=true or name_only=true — read the actual diff hunks), "
+    "then derive a meaningful commit message from the reviewed behavior."
 )
 _GENERIC_COMMIT_SUBJECTS: set = {
     "wip",

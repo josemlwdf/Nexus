@@ -418,6 +418,10 @@ def compact_if_needed(
 
     current_checkpoint = checkpoint
 
+    _MIN_COMPACTION_TOKENS = 8_000
+    if _count_transcript(model, history[current_checkpoint:]) < _MIN_COMPACTION_TOKENS:
+        return current_context, current_checkpoint
+
     while _count_transcript(model, history[current_checkpoint:]) > trigger:
         valid_cuts = get_valid_cuts(current_checkpoint)
         if not valid_cuts:

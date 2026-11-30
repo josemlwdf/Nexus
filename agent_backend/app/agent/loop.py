@@ -2700,7 +2700,9 @@ def run_agent_loop(
         active_context = {
             **active_context,
             "goal": "",
+            "plan": [],
             "acceptance_criteria": [],
+            "completed_work": [],
             "blockers": [],
         }
     active_checkpoint = context_checkpoint
@@ -3016,6 +3018,15 @@ def run_agent_loop(
                     from .context import normalize_context
 
                     active_context = normalize_context(task_context)
+                    if active_context.get("goal") and _has_prior_completed_turn(messages):
+                        active_context = {
+                            **active_context,
+                            "goal": "",
+                            "plan": [],
+                            "acceptance_criteria": [],
+                            "completed_work": [],
+                            "blockers": [],
+                        }
                     active_checkpoint = context_checkpoint
                     if incoming_steering and active_context.get("goal") != prior_goal:
                         stale_goal_warning_cleared: bool = True

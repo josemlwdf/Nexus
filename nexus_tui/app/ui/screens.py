@@ -257,18 +257,19 @@ class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
             current = list_view.children[list_view.index]
             if isinstance(current, ConversationItem):
                 highlighted_job_id = current.job_id
-        list_view.clear()
-        highlighted_index: int = 0
-        for index, entry in enumerate(entries):
-            if entry.job_id == highlighted_job_id:
-                highlighted_index = index
-            list_view.append(
-                ConversationItem(entry, entry.job_id in self.selected_job_ids)
-            )
-        if entries:
-            list_view.index = min(highlighted_index, len(entries) - 1)
-        else:
-            list_view.index = None
+        with self.app.batch_update():
+            list_view.clear()
+            highlighted_index: int = 0
+            for index, entry in enumerate(entries):
+                if entry.job_id == highlighted_job_id:
+                    highlighted_index = index
+                list_view.append(
+                    ConversationItem(entry, entry.job_id in self.selected_job_ids)
+                )
+            if entries:
+                list_view.index = min(highlighted_index, len(entries) - 1)
+            else:
+                list_view.index = None
         hint = self.query_one("#conversation-delete-hint", Label)
         if self.pending_delete_ids is None:
             hint.update("")

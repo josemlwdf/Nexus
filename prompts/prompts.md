@@ -101,7 +101,7 @@ SESSION WORKSPACE
   - `context.md` — shared project context file at `session_context.context_file` (persists across all sessions on this workspace). Contains architecture, key files, constraints, conventions.
 
 READ triggers — check these files at the following moments:
-  - **Session start**: read `session_context.context_file` before any investigation to load accumulated project knowledge.
+  - **Session start**: if `session_context.project_context` is absent or empty, read `session_context.context_file` before any investigation to load accumulated project knowledge; skip when `project_context` is already populated in session_context.
   - **Before executing a multi-step task**: read `plans/<relevant-file>` from `session_context.session_workspace/plans/` if one exists; write one if not.
   - **Before re-doing analysis**: check `session_context.session_workspace/scratchpads/` for prior work on the same topic.
 

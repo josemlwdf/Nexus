@@ -13,10 +13,8 @@ TASK_CONTEXT_TOOL_DESCRIPTION = (
     "Raw tool output belongs in audit history, not structured context. Standard fields: goal (str), plan (list or str), "
     "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
     "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
-    "git_state is an application-managed point-in-time snapshot from structured Git tool results. "
-    "Snapshots require branch, head, ahead, behind, working_tree_clean, modified_files, and last_verified_at with valid types; invalid state retains the prior snapshot with stale=true. "
-    "do NOT write ephemeral Git status facts (ahead/behind counts, clean/dirty state, modified files) into project_facts. "
-    "project_facts is for durable knowledge about the codebase; model patches cannot write git_state. "
+    "git_state is application-managed from structured Git tool results; model patches to git_state are ignored. "
+    "do NOT write ephemeral Git status facts (ahead/behind counts, clean/dirty state, modified files) into project_facts; project_facts is for durable knowledge about the codebase. "
     "Arbitrary custom keys and flexible JSON objects are also supported. "
     "Verification entries must be supported by successful tool results in conversation history; unsupported entries are omitted with an explanation. "
     "Set writable fields to null to clear them; lists replace that field. Do not copy raw tool output or repeat the transcript."
@@ -241,9 +239,7 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
             "type": "object",
             "description": (
                 "Partial field patch for task context containing standard fields or arbitrary custom keys. "
-                "git_state is application-managed and cannot be patched here. Its structured snapshot "
-                "requires branch, head, ahead, behind, working_tree_clean, modified_files, and "
-                "last_verified_at; an outdated retained snapshot is marked stale=true."
+                "git_state is application-managed and cannot be patched here."
             ),
             "additionalProperties": True,
             "properties": {
