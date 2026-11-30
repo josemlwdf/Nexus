@@ -2026,7 +2026,7 @@ def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
     )
 
     assert len(sent) == 2
-    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[0]["reasoning_effort"] == "low"
     assert sent[1]["reasoning_effort"] == "medium"
 
 def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
@@ -2045,7 +2045,7 @@ def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
         history=[{"role": "user", "content": "weather"}],
         is_parent_agent=True,
     )
-    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[0]["reasoning_effort"] == "low"
 
 @pytest.mark.parametrize("mode", ["agent", "plan"])
 def test_root_thinking_level_tool_updates_subsequent_requests(
@@ -2299,7 +2299,7 @@ def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> 
         model_request_recorder=recorded.append,
     )
 
-    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[0]["reasoning_effort"] == "low"
     assert [request["request_type"] for request in recorded] == [
         "context_compaction",
         "main_agent",
@@ -2361,8 +2361,8 @@ def test_first_main_agent_effort_is_not_reused_for_provider_fallback(
         is_parent_agent=True,
     )
 
-    assert sent[0]["reasoning_effort"] == "medium"
-    assert sent[1]["reasoning_effort"] == "medium"
+    assert sent[0]["reasoning_effort"] == "low"
+    assert sent[1]["reasoning_effort"] == "low"
 
 def test_initial_effort_escalates_for_complex_work_and_verification_requires_matching_evidence() -> (
     None

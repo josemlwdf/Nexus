@@ -181,7 +181,15 @@ def select_task_tools(
     """Select tools relevant to the current work while retaining discovery."""
     task_tokens = _tokens(task_text)
     if not task_tokens:
-        return tools
+        # No actionable tokens (e.g. greeting "hi") → return only core tools so
+        # the tool list stays stable across all requests in the session rather
+        # than advertising every registered tool on the first turn.
+        core = [
+            item for item in tools
+            if isinstance(item, dict)
+            and str((item.get("function") or {}).get("name") or "") in _CORE_TOOLS
+        ]
+        return core if core else tools
     selected: list[dict[str, Any]] = []
     for item in tools:
         function = item.get("function") if isinstance(item, dict) else None

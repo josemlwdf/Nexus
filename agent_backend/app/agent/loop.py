@@ -467,7 +467,7 @@ def _to_litellm_tool_schemas(
         schema = item.get("inputSchema", item.get("input_schema"))
         description = item.get("description") or f"MCP tool {server_name}.{raw_name}"
         if description.startswith(_ROUTER_ONLY_GUIDANCE):
-            description = description[len(_ROUTER_ONLY_GUIDANCE):].lstrip()
+            continue
         definitions.append(
             {
                 "type": "function",
@@ -3228,24 +3228,25 @@ def run_agent_loop(
                     # in the dynamic task context (the model already saw it in the
                     # immediately preceding role:tool message).
                     _last_msg_is_git_tool = False
-                    if request_messages:
-                        _last_rm = request_messages[-1]
-                        if _last_rm.get("role") == "tool":
-                            _last_tcid = str(_last_rm.get("tool_call_id") or "")
-                            for _rm in reversed(request_messages):
-                                if _rm.get("role") == "assistant":
-                                    for _call in (_rm.get("tool_calls") or []):
-                                        if (
-                                            isinstance(_call, dict)
-                                            and str(_call.get("id") or "") == _last_tcid
-                                        ):
-                                            _fn = (
-                                                (_call.get("function") or {}).get("name") or ""
-                                            )
-                                            if _fn.casefold() == "git_manage":
-                                                _last_msg_is_git_tool = True
-                                            break
-                                    break
+                    _trailing_tcids: set[str] = set()
+                    for _rm in reversed(request_messages):
+                        if not isinstance(_rm, dict) or _rm.get("role") != "tool":
+                            break
+                        _trailing_tcids.add(str(_rm.get("tool_call_id") or ""))
+                    if _trailing_tcids:
+                        for _rm in reversed(request_messages):
+                            if not isinstance(_rm, dict):
+                                continue
+                            if _rm.get("role") != "assistant":
+                                continue
+                            for _call in (_rm.get("tool_calls") or []):
+                                if not isinstance(_call, dict):
+                                    continue
+                                if str(_call.get("id") or "") in _trailing_tcids:
+                                    _fn = ((_call.get("function") or {}).get("name") or "")
+                                    if _fn.casefold() == "git_manage":
+                                        _last_msg_is_git_tool = True
+                            break
 
                     if active_checkpoint or any(
                         active_context.get(key) for key in active_context
@@ -3255,19 +3256,38 @@ def run_agent_loop(
                             budget_tokens=task_context_budget_tokens,
                             model=litellm_model,
                         )
+                        # Detect whether the trailing tool batch included a
+                        # successful commit so we can avoid re-injecting
+                        # completed_work that already appears in the tool result.
+                        _has_recent_commit = False
+                        if _last_msg_is_git_tool and _trailing_tcids:
+                            for _crm in reversed(request_messages):
+                                if not isinstance(_crm, dict) or _crm.get("role") != "assistant":
+                                    continue
+                                for _ccall in (_crm.get("tool_calls") or []):
+                                    if not isinstance(_ccall, dict):
+                                        continue
+                                    if str(_ccall.get("id") or "") in _trailing_tcids:
+                                        _cname, _cargs, _cproxy = _extract_tool_call_info(_ccall)
+                                        if (_cname.casefold() == "git_manage"
+                                                and str(_cargs.get("action") or "").casefold() == "commit"):
+                                            _has_recent_commit = True
+                                break
                         # Omit empty string/list fields to save tokens per turn.
-                        # Also omit git_state when the last message is already a
-                        # git_manage tool result — the model just received that data
-                        # and re-sending it in the task context is pure duplication.
+                        # Omit git_state when the last batch is a git_manage result.
+                        # Omit completed_work when the trailing batch already has a commit result.
                         bounded_active_sparse = {
                             k: v for k, v in bounded_active.items()
                             if v != "" and v != []
                             and not (_last_msg_is_git_tool and k == "git_state")
+                            and not (_has_recent_commit and k == "completed_work")
                         }
-                        task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active_sparse, ensure_ascii=False)
-                        if _stale_goal_active:
-                            task_ctx_content += "\nThe task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."
-                        dynamic_suffix.append({"role": "system", "content": task_ctx_content})
+                        # Only inject context message when there is actual content.
+                        if bounded_active_sparse or _stale_goal_active:
+                            task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active_sparse, ensure_ascii=False)
+                            if _stale_goal_active:
+                                task_ctx_content += "\nThe task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."
+                            dynamic_suffix.append({"role": "system", "content": task_ctx_content})
                     elif _stale_goal_active:
                         dynamic_suffix.append(
                             {
@@ -3299,7 +3319,28 @@ def run_agent_loop(
                     )
                     completion_kwargs["messages"] = request_messages
                     def _auto_effort() -> str:
-                        return "medium"
+                        _latest_user_content = next(
+                            (m.get("content", "") for m in reversed(messages)
+                             if isinstance(m, dict) and m.get("role") == "user"),
+                            "",
+                        )
+                        _user_text = str(_latest_user_content).strip() if isinstance(_latest_user_content, str) else ""
+                        _action_tokens = {
+                            "commit", "run", "fix", "create", "write", "build", "test",
+                            "deploy", "add", "edit", "delete", "refactor", "implement",
+                            "update", "install", "push", "pull", "merge", "rebase",
+                            "diff", "checkout", "debug", "generate", "setup",
+                        }
+                        _words = _user_text.lower().split()
+                        _has_prior_tools = any(
+                            isinstance(m, dict) and m.get("role") == "tool" for m in messages
+                        )
+                        _is_trivial = (
+                            len(_words) <= 6
+                            and not any(w in _action_tokens for w in _words)
+                            and not _has_prior_tools
+                        )
+                        return "low" if _is_trivial else "medium"
 
                     if thinking_level == "none":
                         completion_kwargs["think"] = False

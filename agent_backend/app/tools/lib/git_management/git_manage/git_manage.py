@@ -1629,7 +1629,47 @@ def git_manage(
 
         # Capture the exact staged snapshot before the commit empties the index.
         staged_diff_summary = _staged_diff_summary(git, selected_path)
+
+        # Safety gate: when staging all changes, detect CRLF-only staged files
+        # that have never been shown in a diff and would be committed silently.
+        # Strategy: compare --name-only (all staged) against files that appear in
+        # the --ignore-cr-at-eol full diff (files with real non-CRLF changes).
+        if stage_all:
+            _chk_all = run_process(
+                [git, "diff", "--cached", "--name-only"],
+                cwd=selected_path,
+            )
+            _chk_no_cr = run_process(
+                [git, "diff", "--cached", "--ignore-cr-at-eol"],
+                cwd=selected_path,
+            )
+            if _chk_all.get("exit_code") == 0 and _chk_no_cr.get("exit_code") == 0:
+                _all_staged = {
+                    l.strip() for l in (_chk_all.get("stdout") or "").splitlines() if l.strip()
+                }
+                # Files that appear in the ignore-CR diff have real non-CRLF changes.
+                _in_eol_diff: set[str] = set()
+                for _eol_line in (_chk_no_cr.get("stdout") or "").splitlines():
+                    if _eol_line.startswith("diff --git "):
+                        _eol_parts = _eol_line.split(" b/", 1)
+                        if len(_eol_parts) == 2:
+                            _in_eol_diff.add(_eol_parts[1].strip())
+                _crlf_staged = sorted(_all_staged - _in_eol_diff)
+                if _crlf_staged:
+                    return {
+                        "supported": True,
+                        "error_code": "unreviewed_truncated_files",
+                        "truncated_files": _crlf_staged,
+                        "hint": (
+                            "These staged files contain only line-ending/whitespace changes and were not "
+                            "shown in the diff. Inspect them with git_manage(action='diff', diff_paths=[...]) "
+                            "or confirm they are intentional before committing all changes."
+                        ),
+                        "exit_code": 0,
+                    }
+
     if action == "diff":
+        _diff_max_bytes = 256 * 1024
         if mode == "both":
             staged = run_process(
                 [
@@ -1639,10 +1679,12 @@ def git_manage(
                     *[arg for arg in git_args if arg != "--cached"],
                 ],
                 cwd=selected_path,
+                max_output_bytes=_diff_max_bytes,
             )
             unstaged = run_process(
                 [git, "diff", *[arg for arg in git_args if arg != "--cached"]],
                 cwd=selected_path,
+                max_output_bytes=_diff_max_bytes,
             )
             result: dict = {
                 "stdout": staged.get("stdout", "") + unstaged.get("stdout", ""),
@@ -1650,7 +1692,7 @@ def git_manage(
                 "exit_code": staged.get("exit_code", 1) or unstaged.get("exit_code", 1),
             }
         else:
-            result = run_process([git, action, *git_args], cwd=selected_path)
+            result = run_process([git, action, *git_args], cwd=selected_path, max_output_bytes=_diff_max_bytes)
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
 
@@ -1689,6 +1731,79 @@ def git_manage(
                 stat_lines.append(_stat_r.get("stdout", "").strip())
 
         unified_diff = result.get("stdout") or ""
+
+        # --- CRLF-only detection: replace pure line-ending churn with compact notices ---
+        def _split_diff_into_file_sections(raw: str) -> list[tuple[str, str]]:
+            sections: list[tuple[str, str]] = []
+            current_path: str | None = None
+            current_lines: list[str] = []
+            for _dl in raw.splitlines(keepends=True):
+                if _dl.startswith("diff --git "):
+                    if current_path is not None:
+                        sections.append((current_path, "".join(current_lines)))
+                    _dparts = _dl.split(" b/", 1)
+                    current_path = _dparts[1].rstrip() if len(_dparts) == 2 else _dl.strip()
+                    current_lines = [_dl]
+                elif current_path is not None:
+                    current_lines.append(_dl)
+            if current_path is not None:
+                sections.append((current_path, "".join(current_lines)))
+            return sections
+
+        def _is_crlf_only(section_text: str) -> bool:
+            # Collect raw added/removed lines (keepends=True preserves \r before \n).
+            adds: list[str] = []
+            dels: list[str] = []
+            for _sl in section_text.splitlines(keepends=True):
+                _stripped = _sl.rstrip("\r\n")
+                if _stripped.startswith(("+++ ", "--- ", "@@", "diff ", "index ", "new file", "old mode", "new mode", "Binary")):
+                    continue
+                # Strip the diff's own trailing LF to get raw file content.
+                _body = _sl[1:]
+                if _body.endswith("\n"):
+                    _body = _body[:-1]
+                if _stripped.startswith("+") and not _stripped.startswith("+++"):
+                    adds.append(_body)
+                elif _stripped.startswith("-") and not _stripped.startswith("---"):
+                    dels.append(_body)
+            if not adds and not dels:
+                return False
+            # CRLF-only: every addition ends in \r, no deletion ends in \r,
+            # and stripping \r from additions yields the identical deletion list.
+            # Note: avoid calling all() — it is shadowed by the git_manage `all` param.
+            for _a in adds:
+                if not _a.endswith("\r"):
+                    return False
+            for _d in dels:
+                if _d.endswith("\r"):
+                    return False
+            return [_a.rstrip("\r") for _a in adds] == dels
+
+        # Build a stat info lookup: file path → "+N -N" string from --stat output
+        _stat_info_map: dict[str, str] = {}
+        for _st in stat_lines:
+            for _stl in _st.splitlines():
+                if "|" in _stl:
+                    _sp, _si = _stl.split("|", 1)
+                    _skey = _sp.strip()
+                    if _skey:
+                        _stat_info_map[_skey] = _si.strip()
+
+        _file_sections = _split_diff_into_file_sections(unified_diff)
+        _crlf_only_files: list[str] = []
+        _rebuilt: list[str] = []
+        for _fpath, _fsection in _file_sections:
+            if _is_crlf_only(_fsection):
+                _crlf_only_files.append(_fpath)
+                _sinfo = _stat_info_map.get(_fpath, "")
+                _rebuilt.append(f"{_fpath}: line-ending/whitespace-only diff omitted ({_sinfo})\n")
+            else:
+                _rebuilt.append(_fsection)
+
+        if _crlf_only_files:
+            unified_diff = "".join(_rebuilt)
+            result["crlf_only_files"] = _crlf_only_files
+
         if stat_lines:
             result["stdout"] = (
                 "=== diff --stat ===\n"
@@ -1696,17 +1811,27 @@ def git_manage(
                 + "\n=== diff ===\n"
                 + unified_diff
             )
+        else:
+            result["stdout"] = unified_diff
+
+        # Identify files absent from the diff body that appear in --stat (truly truncated).
+        _stat_file_list: list[str] = []
+        for _st in stat_lines:
+            for _stl in _st.splitlines():
+                if "|" in _stl and not _stl.strip().endswith("|"):
+                    _sp = _stl.split("|", 1)[0].strip()
+                    if _sp:
+                        _stat_file_list.append(_sp)
+        _diff_body_paths = {p for p, _ in _file_sections}
+        _absent = [f for f in _stat_file_list if f not in _diff_body_paths and f not in _crlf_only_files]
+        _truncated_files = _crlf_only_files + _absent
+        if _truncated_files:
+            result["truncated_files"] = _truncated_files
 
         stdout_len = len(result.get("stdout") or "")
-        if stdout_len > 12000:
-            # Pre-warn before _trim_routed_result silently truncates the output.
-            # List which files had diffs so callers can re-run with diff_paths.
-            diff_files: list[str] = []
-            for line in unified_diff.splitlines():
-                if line.startswith("diff --git "):
-                    parts = line.split(" b/", 1)
-                    if len(parts) == 2:
-                        diff_files.append(parts[1])
+        if stdout_len > 12000 or result.get("stdout_truncated"):
+            # Pre-warn: list files with actual (non-CRLF) diffs so callers can re-run with diff_paths.
+            diff_files: list[str] = [p for p, _ in _file_sections if p not in _crlf_only_files]
             result["stdout_truncated"] = True
             if diff_files:
                 result["omitted_files"] = diff_files
