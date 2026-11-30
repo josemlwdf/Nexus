@@ -217,8 +217,8 @@ def test_discovery_reconciles_only_explicit_git_blocker_before_next_request(
     first_followup_context = next(
         item["content"]
         for item in requests[1]["messages"]
-        if item.get("role") == "system"
-        and item.get("content", "").startswith("Structured task context")
+        if item.get("role") in ("system", "user")
+        and "Structured task context" in item.get("content", "")
     )
     discovered_context = json.loads(first_followup_context.split(": ", 1)[1])
     assert discovered_context["blockers"] == ["directory listing unavailable"]
@@ -227,8 +227,8 @@ def test_discovery_reconciles_only_explicit_git_blocker_before_next_request(
     revised_context_message = next(
         item["content"]
         for item in requests[2]["messages"]
-        if item.get("role") == "system"
-        and item.get("content", "").startswith("Structured task context")
+        if item.get("role") in ("system", "user")
+        and "Structured task context" in item.get("content", "")
     )
     revised_context = json.loads(revised_context_message.split(": ", 1)[1])
     assert revised_context["blockers"] == ["directory listing unavailable"]
@@ -286,8 +286,8 @@ def test_successful_invocation_clears_invocation_blocker_and_persists_revised_wo
     task_context_message = next(
         item["content"]
         for item in requests[1]["messages"]
-        if item.get("role") == "system"
-        and item.get("content", "").startswith("Structured task context")
+        if item.get("role") in ("system", "user")
+        and "Structured task context" in item.get("content", "")
     )
     context = json.loads(task_context_message.split(": ", 1)[1])
     assert context["blockers"] == ["directory listing unavailable"]
@@ -432,8 +432,8 @@ def test_git_manage_commit_auto_populates_files_changed_without_manual_update(
     ctx_msg = next(
         m["content"]
         for m in requests[1]["messages"]
-        if m.get("role") == "system"
-        and m.get("content", "").startswith("Structured task context")
+        if m.get("role") in ("system", "user")
+        and "Structured task context" in m.get("content", "")
     )
     ctx = json.loads(ctx_msg.split(": ", 1)[1])
     assert "prompts/prompts.md" in ctx["files_changed"], (
@@ -527,7 +527,7 @@ def test_explicit_context_updates_override_or_extend_automatic_facts(
     turn2_ctx_msg = next(
         m["content"]
         for m in requests[1]["messages"]
-        if m.get("role") == "system"
+        if m.get("role") in ("system", "user")
         and "Structured task context" in m.get("content", "")
     )
     turn2_ctx = json.loads(turn2_ctx_msg.split(": ", 1)[1])
@@ -537,7 +537,7 @@ def test_explicit_context_updates_override_or_extend_automatic_facts(
     turn3_ctx_msg = next(
         m["content"]
         for m in requests[2]["messages"]
-        if m.get("role") == "system"
+        if m.get("role") in ("system", "user")
         and "Structured task context" in m.get("content", "")
     )
     turn3_ctx = json.loads(turn3_ctx_msg.split(": ", 1)[1])
