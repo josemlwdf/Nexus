@@ -384,6 +384,14 @@ def _to_litellm_tool_schemas(
             return [compact_schema(item) for item in value]
         if not isinstance(value, dict):
             return value
+        # Collapse anyOf: [{type: X}, {type: null}] → {type: X} so LLMs
+        # send native booleans/arrays instead of serializing them as strings.
+        if "anyOf" in value and isinstance(value["anyOf"], list):
+            non_null = [s for s in value["anyOf"] if s != {"type": "null"}]
+            if len(non_null) == 1 and len(value["anyOf"]) == 2:
+                merged = {k: v for k, v in value.items() if k != "anyOf"}
+                merged.update(non_null[0])
+                return compact_schema(merged)
         compact: dict = {}
         for key, child in value.items():
             if key in {"title", "$schema"}:
@@ -4457,6 +4465,8 @@ def run_agent_loop(
                         and not _is_category_rejection
                         and (
                             bool(result.get("error"))
+                            or bool(result.get("error_code"))
+                            or (isinstance(result.get("exit_code"), int) and result["exit_code"] != 0)
                             or str(result.get("status", "")).lower()
                             in {"error", "failed"}
                         )

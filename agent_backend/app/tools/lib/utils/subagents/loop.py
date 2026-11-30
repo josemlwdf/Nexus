@@ -578,6 +578,7 @@ def run_loop(
 
     for turn in range(1, role.max_turns + 1):
         _check_cancel(cancel_event)
+        _history_for_log = history[-10:] if len(history) > 10 else history
         project_logs.log_subagent_loop_event(
             "request",
             {
@@ -587,7 +588,8 @@ def run_loop(
                 "task": task,
                 "context": context,
                 "deliverable": deliverable,
-                "history": history,
+                "history": _history_for_log,
+                "history_total_turns": len(history),
             },
         )
         assistant_text = complete_once(

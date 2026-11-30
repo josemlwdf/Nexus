@@ -756,7 +756,10 @@ def git_manage(
     diff_reviewed: Annotated[
         bool | None,
         Field(
-            description="For action='add': set True when the caller has already reviewed staged changes via diff mode='both' or mode='staged', suppressing the followup diff hint. (Required: False)"
+            description="Set True when the caller has already reviewed staged changes via diff and "
+                        "confirms CRLF-only files are intentional. For action='add': suppresses the "
+                        "followup diff hint. For action='commit': bypasses the CRLF staging gate "
+                        "when stage_all=True. (Required: False)"
         ),
     ] = None,
     stage_all: Annotated[
@@ -1697,7 +1700,7 @@ def git_manage(
                         if _ns_add == "-" or _ns_del == "-" or _ns_add != "0" or _ns_del != "0":
                             _real_changed.add(_ns_path.strip())
                 _crlf_staged = sorted(_all_staged - _real_changed)
-                if _crlf_staged:
+                if _crlf_staged and not diff_reviewed:
                     # Atomic: undo staging before returning so the index is unchanged.
                     _restore = run_process([git, "restore", "--staged", "."], cwd=selected_path)
                     if _restore.get("exit_code", 0) != 0:
@@ -1710,27 +1713,83 @@ def git_manage(
                         "all_changes_crlf_or_whitespace_only": _all_crlf,
                         "hint": (
                             "These staged files contain only line-ending/whitespace changes and were not "
-                            "shown in the diff. Inspect them with git_manage(action='diff', diff_paths=[...]) "
-                            "or confirm they are intentional before committing all changes."
+                            "shown in the diff. Review them with git_manage(action='diff', diff_paths=[...]) "
+                            "then reissue git_manage(action='commit', ..., diff_reviewed=True), "
+                            "or exclude them with exclude_paths=[...]."
                         ),
                         "exit_code": 1,
                     }
 
     if action == "diff":
         _diff_max_bytes = 256 * 1024
+        _name_args_base = [arg for arg in git_args if arg != "--cached"]
+
+        # Step A: Determine CRLF-only files via name-only comparison BEFORE the full diff.
+        if mode == "both":
+            _names_all_staged_r = run_process(
+                [git, "diff", "--cached", "--name-only", *_name_args_base], cwd=selected_path
+            )
+            _names_cr_staged_r = run_process(
+                [git, "diff", "--cached", "--name-only", "--ignore-cr-at-eol", *_name_args_base], cwd=selected_path
+            )
+            _names_all_unstaged_r = run_process(
+                [git, "diff", "--name-only", *_name_args_base], cwd=selected_path
+            )
+            _names_cr_unstaged_r = run_process(
+                [git, "diff", "--name-only", "--ignore-cr-at-eol", *_name_args_base], cwd=selected_path
+            )
+            _names_all_r_combined = set(
+                filter(None, (_names_all_staged_r.get("stdout") or "").splitlines())
+            ) | set(
+                filter(None, (_names_all_unstaged_r.get("stdout") or "").splitlines())
+            )
+            _names_cr_r = {
+                "stdout": "\n".join(
+                    set(filter(None, (_names_cr_staged_r.get("stdout") or "").splitlines()))
+                    | set(filter(None, (_names_cr_unstaged_r.get("stdout") or "").splitlines()))
+                )
+            }
+            _crlf_only_files = sorted(
+                _names_all_r_combined
+                - set(filter(None, (_names_cr_r.get("stdout") or "").splitlines()))
+            )
+        else:
+            if mode == "staged":
+                _names_all_staged_r = run_process(
+                    [git, "diff", "--cached", "--name-only", *_name_args_base], cwd=selected_path
+                )
+                _names_cr_r = run_process(
+                    [git, "diff", "--cached", "--name-only", "--ignore-cr-at-eol", *_name_args_base], cwd=selected_path
+                )
+                _names_all_r_combined = set(filter(None, (_names_all_staged_r.get("stdout") or "").splitlines()))
+            else:
+                _names_all_unstaged_r = run_process(
+                    [git, "diff", "--name-only", *_name_args_base], cwd=selected_path
+                )
+                _names_cr_r = run_process(
+                    [git, "diff", "--name-only", "--ignore-cr-at-eol", *_name_args_base], cwd=selected_path
+                )
+                _names_all_r_combined = set(filter(None, (_names_all_unstaged_r.get("stdout") or "").splitlines()))
+            _crlf_only_files = sorted(
+                _names_all_r_combined
+                - set(filter(None, (_names_cr_r.get("stdout") or "").splitlines()))
+            )
+
+        # Step B: Run the semantic diff WITH --ignore-cr-at-eol.
         if mode == "both":
             staged = run_process(
                 [
                     git,
                     "diff",
                     "--cached",
-                    *[arg for arg in git_args if arg != "--cached"],
+                    "--ignore-cr-at-eol",
+                    *_name_args_base,
                 ],
                 cwd=selected_path,
                 max_output_bytes=_diff_max_bytes,
             )
             unstaged = run_process(
-                [git, "diff", *[arg for arg in git_args if arg != "--cached"]],
+                [git, "diff", "--ignore-cr-at-eol", *_name_args_base],
                 cwd=selected_path,
                 max_output_bytes=_diff_max_bytes,
             )
@@ -1740,7 +1799,7 @@ def git_manage(
                 "exit_code": staged.get("exit_code", 1) or unstaged.get("exit_code", 1),
             }
         else:
-            result = run_process([git, action, *git_args], cwd=selected_path, max_output_bytes=_diff_max_bytes)
+            result = run_process([git, action, "--ignore-cr-at-eol", *git_args], cwd=selected_path, max_output_bytes=_diff_max_bytes)
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
 
@@ -1748,21 +1807,21 @@ def git_manage(
         stat_lines: list[str] = []
         if mode == "staged":
             _stat_r = run_process(
-                [git, "diff", "--cached", "--stat",
-                 *[arg for arg in git_args if arg != "--cached"]],
+                [git, "diff", "--cached", "--stat", "--ignore-cr-at-eol",
+                 *_name_args_base],
                 cwd=selected_path,
             )
             if _stat_r.get("exit_code") == 0:
                 stat_lines.append(_stat_r.get("stdout", "").strip())
         elif mode == "both":
             _stat_staged = run_process(
-                [git, "diff", "--cached", "--stat",
-                 *[arg for arg in git_args if arg != "--cached"]],
+                [git, "diff", "--cached", "--stat", "--ignore-cr-at-eol",
+                 *_name_args_base],
                 cwd=selected_path,
             )
             _stat_unstaged = run_process(
-                [git, "diff", "--stat",
-                 *[arg for arg in git_args if arg != "--cached"]],
+                [git, "diff", "--stat", "--ignore-cr-at-eol",
+                 *_name_args_base],
                 cwd=selected_path,
             )
             if _stat_staged.get("exit_code") == 0 and _stat_staged.get("stdout", "").strip():
@@ -1771,8 +1830,8 @@ def git_manage(
                 stat_lines.append("unstaged:\n" + _stat_unstaged.get("stdout", "").strip())
         else:  # unstaged
             _stat_r = run_process(
-                [git, "diff", "--stat",
-                 *[arg for arg in git_args if arg != "--cached"]],
+                [git, "diff", "--stat", "--ignore-cr-at-eol",
+                 *_name_args_base],
                 cwd=selected_path,
             )
             if _stat_r.get("exit_code") == 0:
@@ -1837,19 +1896,15 @@ def git_manage(
                     if _skey:
                         _stat_info_map[_skey] = _si.strip()
 
+        # Build section map from the filtered (non-CRLF) unified diff
         _file_sections = _split_diff_into_file_sections(unified_diff)
-        _crlf_only_files: list[str] = []
-        _rebuilt: list[str] = []
-        for _fpath, _fsection in _file_sections:
-            if _is_crlf_only(_fsection):
-                _crlf_only_files.append(_fpath)
-                _sinfo = _stat_info_map.get(_fpath, "")
-                _rebuilt.append(f"{_fpath}: line-ending/whitespace-only diff omitted ({_sinfo})\n")
-            else:
-                _rebuilt.append(_fsection)
-
-        if _crlf_only_files:
-            unified_diff = "".join(_rebuilt)
+        # Prepend CRLF notices so agent sees those file names
+        _crlf_notices = ""
+        for _fpath in _crlf_only_files:
+            _sinfo = _stat_info_map.get(_fpath, "")
+            _crlf_notices += f"{_fpath}: line-ending/whitespace-only diff omitted ({_sinfo})\n"
+        if _crlf_notices:
+            unified_diff = _crlf_notices + unified_diff
             result["crlf_only_files"] = _crlf_only_files
 
         if stat_lines:
@@ -1862,22 +1917,22 @@ def git_manage(
         else:
             result["stdout"] = unified_diff
 
-        # Identify files absent from the diff body that appear in --stat (truly truncated).
-        _stat_file_list: list[str] = []
-        for _st in stat_lines:
-            for _stl in _st.splitlines():
-                if "|" in _stl and not _stl.strip().endswith("|"):
-                    _sp = _stl.split("|", 1)[0].strip()
-                    if _sp:
-                        _stat_file_list.append(_sp)
+        # Identify files absent from the diff body (truly truncated).
+        # Use name-only output (CRLF-filtered) as the authoritative file list.
+        _all_diff_files = set(filter(None, (_names_cr_r.get("stdout") or "").splitlines()))
         _diff_body_paths = {p for p, _ in _file_sections}
         _requested = set(diff_paths) if diff_paths else set()
         _absent = [
-            f for f in _stat_file_list
+            f for f in _all_diff_files
             if f not in _diff_body_paths
-            and f not in _crlf_only_files
+            and f not in set(_crlf_only_files)
             and f not in _requested
         ]
+        # If stdout was truncated, the last-seen file section may be cut off
+        if result.get("stdout_truncated") and _file_sections:
+            _last_path = _file_sections[-1][0]
+            if _last_path not in set(_crlf_only_files) and _last_path not in _absent:
+                _absent.append(_last_path)
         _truncated_files = _crlf_only_files + _absent
         if _truncated_files:
             result["truncated_files"] = _truncated_files

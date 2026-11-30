@@ -418,11 +418,23 @@ def compact_if_needed(
 
     current_checkpoint = checkpoint
 
+    def _bounded_for_count(msgs: list[dict]) -> list[dict]:
+        result = []
+        for m in msgs:
+            if m.get("role") == "tool":
+                bounded = bounded_tool_result_preview(m.get("content"), tool_result_preview_chars)
+                result.append({**m, "content": bounded})
+            else:
+                result.append(m)
+        return result
+
     _MIN_COMPACTION_TOKENS = 8_000
-    if _count_transcript(model, history[current_checkpoint:]) < _MIN_COMPACTION_TOKENS:
+    if _count_transcript(model, _bounded_for_count(history[current_checkpoint:])) < _MIN_COMPACTION_TOKENS:
         return current_context, current_checkpoint
 
-    while _count_transcript(model, history[current_checkpoint:]) > trigger:
+    _original_goal = current_context.get("goal", "")
+
+    while _count_transcript(model, _bounded_for_count(history[current_checkpoint:])) > trigger:
         valid_cuts = get_valid_cuts(current_checkpoint)
         if not valid_cuts:
             break
@@ -453,6 +465,8 @@ def compact_if_needed(
         for cut in valid_cuts:
             chunk: list = []
             for msg in history[current_checkpoint:cut]:
+                if msg.get("role") == "assistant" and "reasoning_content" in msg:
+                    msg = {k: v for k, v in msg.items() if k != "reasoning_content"}
                 if msg.get("role") == "tool":
                     bounded_content = bounded_tool_result_preview(
                         msg.get("content"),
@@ -479,6 +493,8 @@ def compact_if_needed(
 
         chunk: list = []
         for msg in history[current_checkpoint:chosen_cut]:
+            if msg.get("role") == "assistant" and "reasoning_content" in msg:
+                msg = {k: v for k, v in msg.items() if k != "reasoning_content"}
             if msg.get("role") == "tool":
                 bounded_content = bounded_tool_result_preview(
                     msg.get("content"),
@@ -544,6 +560,9 @@ def compact_if_needed(
                     if k not in FIELDS and k != "summaries"
                 }
                 current_context: dict = {**preserved, **updated}
+                # Preserve non-empty prior goal if LLM returned empty
+                if not current_context.get("goal") and _original_goal:
+                    current_context["goal"] = _original_goal
                 current_checkpoint = chosen_cut
                 chunk_success: bool = True
                 break
