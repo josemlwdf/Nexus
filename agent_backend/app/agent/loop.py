@@ -1493,6 +1493,22 @@ def _verification_item_supported(
             # Use semantic equivalence for broader clean worktree matching
             if _are_semantically_equivalent(claim, result):
                 return True
+            # Accept claims that name specific files that appear in the status result.
+            # e.g. "git status after commit: only agent.db remain modified/unstaged"
+            if isinstance(parsed, dict) and any(
+                kw in claim for kw in ("modified", "unstaged", "untracked", "staged", "remain")
+            ):
+                result_files: set[str] = set()
+                for key in ("modified", "untracked_files", "staged", "deleted"):
+                    for f in (parsed.get(key) or []):
+                        if isinstance(f, str):
+                            result_files.add(f.casefold())
+                        elif isinstance(f, dict):
+                            p = f.get("path") or f.get("file") or ""
+                            if p:
+                                result_files.add(str(p).casefold())
+                if result_files and any(rf in claim for rf in result_files):
+                    return True
         # Match commit action claims: requires explicit commit-creation language,
         # not just the word "commit" (which also appears as a noun in branch tracking claims)
         if tool.endswith("git_manage") and action in {"commit", "create_commit"}:
@@ -1950,6 +1966,18 @@ def _is_tool_result_failure(message: dict[str, Any]) -> bool:
 
     return False
 
+def _git_commit_policy_failure_key(arguments: dict[str, Any], result: dict[str, Any]) -> str:
+    """Stable retry key for git_manage commit validation_failed — keyed on blocked files, not message."""
+    blocked = sorted(
+        str(f.get("path", f) if isinstance(f, dict) else f)
+        for f in (result.get("blocked_files") or [])
+    )
+    return json.dumps(
+        {"action": "commit", "repo_path": arguments.get("repo_path"), "blocked_files": blocked},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    )
+
+
 def _canonical_arguments(arguments: dict[str, Any]) -> str:
     """Serialize arguments deterministically for failed-call retry checks."""
     return json.dumps(
@@ -1967,7 +1995,7 @@ _STATE_CHANGING_TOOLS = frozenset(
     {"apply_edits", "create_file", "write_file", "edit_file", "terminal_exec", "run_command"}
 )
 _STRICT_RETRY_ERROR_CODES = frozenset(
-    {"invalid_argument", "invalid_arguments", "target_validation_error", "unknown_tool", "tool_not_found", "unknown_target"}
+    {"invalid_argument", "invalid_arguments", "target_validation_error", "unknown_tool", "tool_not_found", "unknown_target", "validation_failed"}
 )
 
 
@@ -2039,7 +2067,17 @@ def _history_retry_state(
                 in {"invalid_invoke_tool_envelope", "capability_category_not_a_tool"}
             ):
                 continue
-            base = (name, _canonical_arguments(arguments))
+            if (
+                isinstance(result, dict)
+                and result.get("error_code") == "validation_failed"
+                and name == "git_manage"
+                and isinstance(arguments, dict)
+                and arguments.get("action") == "commit"
+            ):
+                _canon = _git_commit_policy_failure_key(arguments, result)
+            else:
+                _canon = _canonical_arguments(arguments)
+            base = (name, _canon)
             key: tuple[Any, ...] = base if _failure_is_strict(result) else (*base, epoch)
             if failed_result:
                 increment = 2 if _failure_is_strict(result) else 1
@@ -2431,7 +2469,8 @@ def _maybe_auto_record_context(
             git_snapshot.pop("stale", None)
             patch["git_state"] = git_snapshot
         elif active_context.get("git_state") is not None:
-            patch["git_state"] = stale_git_state(active_context["git_state"])
+            if failed or _action in GIT_MUTATING_ACTIONS:
+                patch["git_state"] = stale_git_state(active_context["git_state"])
     if failed:
         if isinstance(result, dict) and (
             result.get("error_code") == "capability_category_not_a_tool"

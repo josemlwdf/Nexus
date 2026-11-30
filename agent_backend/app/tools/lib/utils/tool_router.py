@@ -166,7 +166,7 @@ def _brief(description: str) -> str:
     if end >= 0:
         text = text[: end + 1]
     text = text.replace("e<dot>g<dot>", "e.g.").replace("i<dot>e<dot>", "i.e.")
-    return text[:160].rstrip()
+    return text[:800].rstrip()
 
 
 def _published_description(name: str, description: str) -> str:
@@ -187,7 +187,7 @@ def _published_description(name: str, description: str) -> str:
             return f"{_ROUTER_ONLY_GUIDANCE} {published}" if route_only else published
     published = _brief(content)
     if route_only:
-        available = 159 - len(_ROUTER_ONLY_GUIDANCE)
+        available = 800 - len(_ROUTER_ONLY_GUIDANCE)
         return f"{_ROUTER_ONLY_GUIDANCE} {published[:available]}".rstrip()
     return published
 

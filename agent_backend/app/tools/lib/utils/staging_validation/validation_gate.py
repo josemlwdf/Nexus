@@ -219,12 +219,13 @@ class ValidationGate:
         return self.classifier.classify_batch([(f, "M") for f in staged])
 
     def _check_policy_violations(
-        self, classifications: list[FileClassification]
+        self, classifications: list[FileClassification], allow_risky: list[str] | None = None
     ) -> list[FileClassification]:
         """Return classifications that violate the active policy.
 
         Args:
             classifications: Classified staged files.
+            allow_risky: Categories to exempt from blocking (never includes "sensitive").
 
         Returns:
             List of ``FileClassification`` objects that are blocked.
@@ -233,6 +234,10 @@ class ValidationGate:
         blocked_cats = set(rules.block_categories)
         # Also block excluded categories — they should not be in the index
         blocked_cats.update(rules.exclude_categories)
+        # Remove explicitly allowed risky categories, but sensitive is always blocked
+        if allow_risky:
+            allowed = {c for c in allow_risky if c != "sensitive"}
+            blocked_cats -= allowed
 
         violations: list[FileClassification] = []
         for fc in classifications:
@@ -254,6 +259,7 @@ class ValidationGate:
         self,
         validation_token: StagingToken | None = None,
         exclude_paths: list[str] | None = None,
+        allow_risky: list[str] | None = None,
     ) -> None:
         """Validate the current git index before committing.
 
@@ -290,7 +296,7 @@ class ValidationGate:
             return
 
         # Step 3: Check for policy violations
-        violations = self._check_policy_violations(classifications)
+        violations = self._check_policy_violations(classifications, allow_risky=allow_risky)
 
         elapsed = _time.monotonic() - start
         logger.info(

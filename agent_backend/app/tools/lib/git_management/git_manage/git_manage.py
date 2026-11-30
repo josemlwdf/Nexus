@@ -64,7 +64,8 @@ _COMMIT_MESSAGE_HINT: str = (
     "'fix(parser): handle empty tokens')."
 )
 _ADD_FOLLOWUP_HINT: str = (
-    "Provide a meaningful commit message."
+    "Before committing, run git_manage(action='diff', mode='staged') to review staged changes, "
+    "then provide a meaningful commit message."
 )
 _GENERIC_COMMIT_SUBJECTS: set = {
     "wip",
@@ -794,7 +795,7 @@ def git_manage(
             "allow_risky",
         },
         "unstage": {"add_paths"},
-        "commit": {"message", "risk_policy"},
+        "commit": {"message", "risk_policy", "allow_risky"},
         "checkout": {"ref"},
         "push": {
             "remote",
@@ -1502,7 +1503,7 @@ def git_manage(
                 classifier=_classifier,
                 policy=_policy,
             )
-            _gate.validate_commit()
+            _gate.validate_commit(allow_risky=list(allow_risky) if allow_risky else None)
         except ValidationError as exc:
             return exc.to_dict() | {"exit_code": 1, "supported": True}
         except Exception as exc:  # noqa: BLE001
@@ -1540,6 +1541,23 @@ def git_manage(
             result = run_process([git, action, *git_args], cwd=selected_path)
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
+        stdout_len = len(result.get("stdout") or "")
+        if stdout_len > 8000:
+            # Pre-warn before _trim_routed_result silently truncates the output.
+            # List which files had diffs so callers can re-run with diff_paths.
+            diff_files: list[str] = []
+            for line in (result.get("stdout") or "").splitlines():
+                if line.startswith("diff --git "):
+                    parts = line.split(" b/", 1)
+                    if len(parts) == 2:
+                        diff_files.append(parts[1])
+            result["stdout_truncated"] = True
+            if diff_files:
+                result["omitted_files"] = diff_files
+            result["omitted_files_hint"] = (
+                "Diff output is large and may be truncated. "
+                "Re-run with diff_paths=['specific/file'] to view individual file diffs."
+            )
         return result
     if action == "unstage":
         command = [git, "restore", "--staged", "--", *git_args]

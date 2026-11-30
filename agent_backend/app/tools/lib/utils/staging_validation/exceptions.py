@@ -52,6 +52,7 @@ class ValidationError(Exception):
                 blocked.append({"path": str(f)})
         return {
             "error": "validation_failed",
+            "error_code": "validation_failed",
             "reason": self.reason,
             "blocked_files": blocked,
             "suggested_actions": self.suggested_actions,
