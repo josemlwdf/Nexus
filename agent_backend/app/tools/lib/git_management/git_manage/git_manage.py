@@ -1555,8 +1555,25 @@ def git_manage(
             result["stdout_truncated"] = True
             if diff_files:
                 result["omitted_files"] = diff_files
+            # Build a compact --stat for the files that were not shown in full.
+            shown_files = set()
+            for line in (result.get("stdout") or "").splitlines():
+                if line.startswith("diff --git "):
+                    parts = line.split(" b/", 1)
+                    if len(parts) == 2 and parts[1] not in diff_files:
+                        shown_files.add(parts[1])
+            hidden_files = [f for f in diff_files if f not in shown_files]
+            if hidden_files:
+                stat_args = [git, "diff"]
+                if mode == "staged":
+                    stat_args.append("--cached")
+                stat_args += ["--stat", "--", *hidden_files]
+                stat_result = run_process(stat_args, cwd=selected_path)
+                if stat_result.get("exit_code") == 0:
+                    result["truncated_files_stat"] = stat_result.get("stdout", "").strip()
             result["omitted_files_hint"] = (
-                "Diff output is large and may be truncated. "
+                "Diff output is large and was truncated. "
+                "truncated_files_stat shows change counts for hidden files. "
                 "Re-run with diff_paths=['specific/file'] to view individual file diffs."
             )
         return result
@@ -1585,6 +1602,45 @@ def git_manage(
     if action == "add" and result.get("exit_code") == 0:
         result["staged_diff_summary"] = _staged_diff_summary(git, selected_path)
         result["hint"] = _ADD_FOLLOWUP_HINT
+        # Provide a git_state snapshot so task_context does not mark state stale.
+        try:
+            _sv1 = run_process(
+                [git, "status", "--porcelain=v1", "--untracked-files=all"],
+                cwd=selected_path,
+            )
+            _sv2 = run_process(
+                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+                cwd=selected_path,
+            )
+            if _sv1.get("exit_code") == 0 and _sv2.get("exit_code") == 0:
+                _mod, _del, _stg, _unt = [], [], [], []
+                for _ln in _sv1.get("stdout", "").splitlines():
+                    if len(_ln) < 4:
+                        continue
+                    _ix, _wt, _p = _ln[0], _ln[1], _ln[3:]
+                    if _ix not in (" ", "?"):
+                        _stg.append(_p)
+                    if "D" in (_ix, _wt):
+                        _del.append(_p)
+                    elif _wt not in (" ", "?"):
+                        _mod.append(_p)
+                    if _ix == "?":
+                        _unt.append(_p)
+                _br, _hd, _ah, _bh = _parse_git_branch_facts(
+                    _sv2.get("stdout", ""), None, None, None, None
+                )
+                result["git_state"] = _derive_git_state(
+                    {
+                        "modified": _mod, "deleted": _del,
+                        "staged": _stg, "untracked_files": _unt,
+                        "branch": _br, "head": _hd,
+                        "ahead": _ah, "behind": _bh,
+                    },
+                    _git_state_now_iso(),
+                    None,
+                )
+        except Exception as _add_state_err:  # noqa: BLE001
+            logger.warning("post-add Git state refresh failed: %s", _add_state_err)
     if action == "commit" and staged_diff_summary is not None:
         result["staged_diff_summary"] = staged_diff_summary
     if action == "commit" and result.get("exit_code") != 0:

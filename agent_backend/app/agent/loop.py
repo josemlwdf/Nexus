@@ -2948,6 +2948,37 @@ def run_agent_loop(
         item for item in litellm_tools
         if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
     ]
+
+    # Pre-populate workspace tools from the MCP provider so req_1 already carries
+    # the full native tool set — no get_capabilities round-trip needed to unlock them.
+    if mcp_tool_schemas_provider is not None:
+        try:
+            _initial_schemas = mcp_tool_schemas_provider(messages)
+            if mode == "plan":
+                _plan_allowed_eager = frozenset(
+                    {"get_capabilities", "get_tool_details", "read_files", "find_files", "list_dir", "search_text"}
+                )
+                _initial_schemas = [s for s in _initial_schemas if s.get("name") in _plan_allowed_eager]
+            _initial_tools, _initial_lookup = _to_litellm_tool_schemas(_initial_schemas)
+            _existing_fn_names: set[str] = {
+                t.get("function", {}).get("name")
+                for t in litellm_tools
+                if isinstance(t, dict) and t.get("function", {}).get("name")
+            }
+            _eager_skip: set[str] = {TASK_CONTEXT_TOOL_NAME}
+            if mode in {"agent", "multiagent"}:
+                _eager_skip.add(QUESTION_TOOL_NAME)
+            for _t in _initial_tools:
+                _fn = _t.get("function", {}).get("name")
+                if _fn and _fn not in _existing_fn_names and _fn not in _eager_skip:
+                    litellm_tools.append(_t)
+                    _existing_fn_names.add(_fn)
+            for _k, _v in _initial_lookup.items():
+                if _k not in tool_lookup and _v not in _eager_skip:
+                    tool_lookup[_k] = _v
+        except Exception:
+            pass
+
     task_execution_outcome_seen = False
 
     def resolve_provider_tool_name(function_name: Any) -> Any:
@@ -3127,7 +3158,7 @@ def run_agent_loop(
                         )
                     # Compute stale-goal state once so both tool-gating and
                     # the system-prefix injection use the same value.
-                    from .context import bound_structured_context, is_goal_likely_stale
+                    from .context import bound_structured_context, estimate_tokens, is_goal_likely_stale
 
                     _warning_cleared = (
                         stale_goal_warning_cleared
@@ -3159,10 +3190,14 @@ def run_agent_loop(
                             request_tools = list(request_tools or []) + [context_tool]
                     # Durable older state is represented by task_context; keep
                     # only the active checkpoint tail and a small recent window.
+                    # Below the compaction floor the full prefix is cheap to keep;
+                    # slicing early turns would bust the KV cache for no benefit.
+                    _msg_tokens = estimate_tokens(messages, model=litellm_model)
+                    _target_recent = 8 if _msg_tokens >= 8_000 else len(messages)
                     request_messages = _interaction_aware_window(
                         messages,
                         checkpoint=active_checkpoint,
-                        target_recent=8,
+                        target_recent=_target_recent,
                         task_context=active_context,
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
@@ -3202,7 +3237,12 @@ def run_agent_loop(
                             budget_tokens=task_context_budget_tokens,
                             model=litellm_model,
                         )
-                        task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active, ensure_ascii=False)
+                        # Omit empty string/list fields to save tokens per turn.
+                        bounded_active_sparse = {
+                            k: v for k, v in bounded_active.items()
+                            if v != "" and v != []
+                        }
+                        task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active_sparse, ensure_ascii=False)
                         if _stale_goal_active:
                             task_ctx_content += "\nThe task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."
                         dynamic_suffix.append({"role": "system", "content": task_ctx_content})
@@ -3348,10 +3388,12 @@ def run_agent_loop(
                                             active_context, active_checkpoint
                                         )
                                     # Rebuild request messages after forced compaction.
+                                    _msg_tokens_post = estimate_tokens(messages, model=litellm_model)
+                                    _target_recent_post = 8 if _msg_tokens_post >= 8_000 else len(messages)
                                     request_messages = _interaction_aware_window(
                                         messages,
                                         checkpoint=active_checkpoint,
-                                        target_recent=8,
+                                        target_recent=_target_recent_post,
                                         task_context=active_context,
                                     )
                                     request_messages = _prune_superseded_tool_attempts(
@@ -4346,11 +4388,22 @@ def run_agent_loop(
                             + 1
                         )
                     model_result = normalize_tool_result_for_model(result)
+                    # git_state is already injected into task_context each turn;
+                    # strip it from the provider message to avoid 3× duplication.
+                    _provider_model_result = model_result
+                    if (
+                        (effective_tool_name or "").casefold() == "git_manage"
+                        and isinstance(model_result, dict)
+                        and "git_state" in model_result
+                    ):
+                        _provider_model_result = {
+                            k: v for k, v in model_result.items() if k != "git_state"
+                        }
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.get("id"),
-                            "content": _message_content_to_text(model_result),
+                            "content": _message_content_to_text(_provider_model_result),
                         }
                     )
                     _append_tool_usage_event(messages, call, model_result)

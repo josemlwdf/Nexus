@@ -147,10 +147,12 @@ class NexusPresentation(App):
     def _render_job_list(self) -> None:
         """Render sidebar list of known jobs."""
         list_view = self.query_one("#job-list", ListView)
-        list_view.clear()
         self.query_one("#jobs-heading", Label).update(
             f"SESSIONS {len(self.job_order):02d}"
         )
+
+        # Build the desired state: ordered list of (job_id, label) for jobs that exist.
+        desired: list[tuple[str, str]] = []
         for job_id in self.job_order:
             job = self.jobs.get(job_id)
             if not job:
@@ -176,7 +178,36 @@ class NexusPresentation(App):
                 f"[{color}]● {escape(status)}[/]\n"
                 f"[dim]{summary}[/dim]"
             )
-            list_view.append(JobItem(job.id, label))
+            desired.append((job_id, label))
+
+        # Diff against existing DOM children to avoid a full clear+rebuild flicker.
+        existing: list[JobItem] = [
+            child for child in list_view.children if isinstance(child, JobItem)
+        ]
+        desired_ids = [jid for jid, _ in desired]
+        desired_map = dict(desired)
+
+        # Remove items no longer in the desired list.
+        for item in existing:
+            if item.job_id not in desired_map:
+                item.remove()
+
+        # Rebuild the existing-items index after removals.
+        existing_map: dict[str, JobItem] = {
+            item.job_id: item
+            for item in list_view.children
+            if isinstance(item, JobItem)
+        }
+
+        # Update changed labels and append new items in order.
+        for position, (job_id, label) in enumerate(desired):
+            if job_id in existing_map:
+                item = existing_map[job_id]
+                inner = item.query_one(Label)
+                inner.update(label)
+            else:
+                list_view.append(JobItem(job_id, label))
+
         if self.active_job_id in self.job_order:
             list_view.index = self.job_order.index(self.active_job_id)
 

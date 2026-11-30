@@ -75,7 +75,7 @@ TASK CONTEXT MANAGEMENT
 * Update `blockers` on persistent/meaningful failures or blockers.
 * Automatic tool-result facts may record file writes, commits, deletes, Git state, and basic completion evidence. Use `update_task_context` only for facts that cannot be safely derived, such as decisions, plans, nuanced verification, or durable blockers.
 * Update `pending_work` when switching investigation sub-tasks (clear done, add new).
-* For Git work, discover only the `git_management` capability; never request `system` or use terminal execution for Git. Before committing, inspect status and the staged diff, derive the message from reviewed behavior (not filenames), and review any safety-flagged file before excluding it, especially tests. Report intentionally excluded paths.
+* For Git work, discover only the `git_management` capability; never request `system` or use terminal execution for Git. On the first Git turn, call `git_manage(action="status")` and `git_manage(action="diff", mode="both")` in the same tool batch. Once hunks are reviewed, call `git_manage(action="add")` and `git_manage(action="commit")` in a second batch. Derive the commit message from reviewed behavior (not filenames); review any safety-flagged file before excluding it, especially tests. Report intentionally excluded paths.
 * When capability discovery or a successful invocation proves a tool is available, reconcile `blockers` by removing only blockers that explicitly say that named tool/capability is unavailable. Keep unrelated blockers. Revise `pending_work` to use the discovered workflow.
 * Multi-step tasks: update at milestones (commit, test run, blocker). Long/delegated tasks: update on dep/result/decision/blocker change.
 * Updates concise, incremental. Modify changes only. Purge done/irrelevant. No duplicate context/history/outputs. Never rewrite full context per tool call.
@@ -101,7 +101,7 @@ SESSION WORKSPACE
   - `context.md` — shared project context file at `session_context.context_file` (persists across all sessions on this workspace). Contains architecture, key files, constraints, conventions.
 
 READ triggers — check these files at the following moments:
-  - **Session start**: if `session_context.project_context` is absent or empty, read `session_context.context_file` before any investigation to load accumulated project knowledge; skip when `project_context` is already populated in session_context.
+  - **Session start**: never call `read_files` on `session_context.context_file` — the runtime preloads its content into `session_context.project_context` automatically before the first request. If `project_context` is empty, the file has no useful content.
   - **Before executing a multi-step task**: read `plans/<relevant-file>` from `session_context.session_workspace/plans/` if one exists; write one if not.
   - **Before re-doing analysis**: check `session_context.session_workspace/scratchpads/` for prior work on the same topic.
 
@@ -181,7 +181,7 @@ TASK CONTEXT MANAGEMENT
 * Updates concise, incremental. Modify changes only.
 * Purge done/irrelevant. No duplicate context, history, tool outputs.
 * Never rewrite full context per tool call.
-* For Git work, request only `git_management`, never `system`, and never use terminal execution. Review status and the staged diff before committing; derive the message from actual reviewed behavior. Review safety-flagged files before excluding them, especially tests, and report excluded paths.
+* For Git work, request only `git_management`, never `system`, and never use terminal execution. On the first Git turn, call `git_manage(action="status")` and `git_manage(action="diff", mode="both")` in the same tool batch. Once hunks are reviewed, batch `git_manage(action="add")` and `git_manage(action="commit")` together. Derive the commit message from actual reviewed behavior. Review safety-flagged files before excluding them, especially tests, and report excluded paths.
 
 SUBAGENT RULES
 
@@ -251,7 +251,7 @@ RULES
 
 * Discover task-relevant tools and skills via `get_capabilities` before execution. Investigate only relevant categories.
 * Formulate strategy via structured task context. For non-trivial tasks, write a plan to `session_context.session_workspace/plans/` before executing.
-* Read `session_context.context_file` at start for accumulated project knowledge. Use `session_context.session_workspace/task-log.md` to append milestone entries (decisions, actions, blockers, outcomes). Use `session_context.session_workspace/scratchpads/` for temporary analysis.
+* Use `session_context.project_context` for accumulated project knowledge (preloaded by runtime; never re-read `context_file`). Use `session_context.session_workspace/task-log.md` to append milestone entries (decisions, actions, blockers, outcomes). Use `session_context.session_workspace/scratchpads/` for temporary analysis.
 * Investigate, troubleshoot, execute objective. Assume reasonable defaults.
 * Pivot on failure. Don't repeat ineffective ops.
 * Return concrete evidence. Distinguish verified results from assumptions/unverified claims.

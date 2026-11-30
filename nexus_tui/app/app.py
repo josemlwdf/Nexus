@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import json
 import platform
 import shutil
 import subprocess
@@ -253,8 +254,21 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _load_prompt_history_from_file(self) -> None:
+        """Populate _prompt_history from .nexus/prompt_history.json if it exists."""
+        history_file = Path(self.startup_directory) / ".nexus" / "prompt_history.json"
+        if not history_file.exists():
+            return
+        try:
+            entries: list = json.loads(history_file.read_text(encoding="utf-8"))
+            prompts = [e["prompt"] for e in entries if isinstance(e, dict) and "prompt" in e]
+            self._prompt_history = prompts[-10:]
+        except (json.JSONDecodeError, OSError, KeyError):
+            pass
+
     async def on_mount(self) -> None:
         """Initialize HTTP client and periodic workers."""
+        self._load_prompt_history_from_file()
         self.client = httpx.AsyncClient(base_url=self.api_base_url, timeout=10.0)
         self.set_interval(self.settings.poll_seconds, self._poll_active_job)
         self.set_interval(0.45, self._animate_generating)
