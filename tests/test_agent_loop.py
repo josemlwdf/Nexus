@@ -4380,3 +4380,100 @@ def test_long_history_unchanged_goal_still_warns(monkeypatch) -> None:
         if message.get("role") == "system"
     )
     assert "goal may be stale" in system_content
+
+
+# ---------------------------------------------------------------------------
+# _consecutive_tool_failures — action-scoped failure counting (Fix 3)
+# ---------------------------------------------------------------------------
+
+
+def _make_tool_message(call_id: str, content: object) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+def _make_assistant_tool_call(call_id: str, tool_name: str, args: dict) -> dict:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": tool_name, "arguments": json.dumps(args)},
+            }
+        ],
+    }
+
+
+def _failure_result(error_code: str = "commit_failed") -> dict:
+    return {"error_code": error_code, "exit_code": 1, "supported": True}
+
+
+def _success_result() -> dict:
+    return {"stdout": "ok", "exit_code": 0}
+
+
+def test_consecutive_tool_failures_action_scoped_not_reset_by_diff() -> None:
+    """diff success must not reset the commit failure counter when action is scoped.
+
+    Without scoping: commit(fail)=1 → diff(ok)=0 → commit(fail)=1 → result 1.
+    With scoping:    commit(fail)=1 → diff(skip) → commit(fail)=2 → result 2.
+    """
+    messages = [
+        _make_assistant_tool_call("c1", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c1", _failure_result()),
+        _make_assistant_tool_call("d1", "git_manage", {"action": "diff"}),
+        _make_tool_message("d1", _success_result()),
+        _make_assistant_tool_call("c2", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c2", _failure_result()),
+    ]
+    count = loop._consecutive_tool_failures(messages, "git_manage", action="commit")
+    assert count == 2
+
+
+def test_consecutive_tool_failures_unscoped_reset_by_diff() -> None:
+    """Without action scoping, diff success resets the counter (backward compat)."""
+    messages = [
+        _make_assistant_tool_call("c1", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c1", _failure_result()),
+        _make_assistant_tool_call("d1", "git_manage", {"action": "diff"}),
+        _make_tool_message("d1", _success_result()),
+        _make_assistant_tool_call("c2", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c2", _failure_result()),
+    ]
+    count = loop._consecutive_tool_failures(messages, "git_manage")
+    assert count == 1
+
+
+def test_consecutive_tool_failures_consecutive_commits_accumulate() -> None:
+    """Two commit failures in a row count as 2 with action scoping."""
+    messages = [
+        _make_assistant_tool_call("c1", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c1", _failure_result()),
+        _make_assistant_tool_call("c2", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c2", _failure_result()),
+    ]
+    count = loop._consecutive_tool_failures(messages, "git_manage", action="commit")
+    assert count == 2
+
+
+def test_consecutive_tool_failures_error_code_only_is_failure() -> None:
+    """A result with error_code but exit_code=0 is still a failure."""
+    result_with_zero_exit = {"error_code": "unreviewed_truncated_files", "exit_code": 0, "supported": True}
+    messages = [
+        _make_assistant_tool_call("c1", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c1", result_with_zero_exit),
+    ]
+    count = loop._consecutive_tool_failures(messages, "git_manage", action="commit")
+    assert count == 1
+
+
+def test_consecutive_tool_failures_exit_code_1_is_failure() -> None:
+    """A result with exit_code=1 (and no error_code) is a failure."""
+    result_no_error_code = {"exit_code": 1, "supported": True}
+    messages = [
+        _make_assistant_tool_call("c1", "git_manage", {"action": "commit", "message": "x"}),
+        _make_tool_message("c1", result_no_error_code),
+    ]
+    count = loop._consecutive_tool_failures(messages, "git_manage", action="commit")
+    assert count == 1

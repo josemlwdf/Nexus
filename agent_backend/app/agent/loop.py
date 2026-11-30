@@ -2382,22 +2382,39 @@ def _strip_internal_meta_tool_turns(
             stripped.append(message)
     return stripped
 
-def _consecutive_tool_failures(messages: list[dict[str, Any]], name: str) -> int:
-    """Count trailing failed results for a tool name in conversation history."""
-    calls: dict[str, str] = {}
+def _consecutive_tool_failures(
+    messages: list[dict[str, Any]],
+    name: str,
+    action: str | None = None,
+) -> int:
+    """Count trailing failed results for a tool name in conversation history.
+
+    When action is supplied, only results for that specific action on
+    multiplexed tools (like git_manage) contribute to the count.
+    A different action's result neither increments nor resets the counter.
+    """
+    calls: dict[str, tuple[str, str | None]] = {}
     count: int = 0
     for message in messages:
         if message.get("role") == "assistant":
             for call in message.get("tool_calls") or []:
                 if isinstance(call, dict) and call.get("id"):
                     tool_name, _args, _proxy = _extract_tool_call_info(call)
-                    calls[str(call["id"])] = tool_name or "tool"
+                    _action = (
+                        str(_args.get("action", "")) if isinstance(_args, dict) else None
+                    ) or None
+                    calls[str(call["id"])] = (tool_name or "tool", _action)
         elif message.get("role") == "tool":
             call_id = str(message.get("tool_call_id") or "")
-            if calls.get(call_id) != name:
+            _stored = calls.get(call_id)
+            if _stored is None:
                 continue
-            failed = _is_tool_result_failure(message)
-            count = count + 1 if failed else 0
+            _stored_name, _stored_action = _stored
+            if _stored_name != name:
+                continue
+            if action is not None and _stored_action != action:
+                continue
+            count = count + 1 if _is_tool_result_failure(message) else 0
     return count
 
 def _extract_paths_from_staged_diff_summary(result: Any) -> list[str]:
@@ -4445,9 +4462,18 @@ def run_agent_loop(
                         )
                     ):
                         result = dict(result)
+                        _ctf_action = (
+                            str(nested_arguments.get("action", ""))
+                            if isinstance(nested_arguments, dict)
+                            and (effective_tool_name or "").casefold()
+                            in {"git_manage", "mcp_nexus_native_git_manage"}
+                            else None
+                        ) or None
                         result["error_count"] = (
                             _consecutive_tool_failures(
-                                messages, effective_tool_name or raw_name or "tool"
+                                messages,
+                                effective_tool_name or raw_name or "tool",
+                                action=_ctf_action,
                             )
                             + 1
                         )

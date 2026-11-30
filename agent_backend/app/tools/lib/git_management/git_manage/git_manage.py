@@ -768,6 +768,46 @@ def git_manage(
 ) -> dict:
     """Git manage function."""
     target_mcp = _MCP
+
+    # --- Coerce stringified booleans and JSON-encoded arrays sent by LLMs ---
+    def _coerce_bool(val: Any) -> Any:
+        if isinstance(val, str):
+            if val.strip().lower() in ("true", "1", "yes"):
+                return True
+            if val.strip().lower() in ("false", "0", "no"):
+                return False
+        return val
+
+    def _coerce_list(val: Any) -> Any:
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
+        return val
+
+    include_status = _coerce_bool(include_status)
+    stage_all = _coerce_bool(stage_all)
+    diff_stat = _coerce_bool(diff_stat)
+    name_only = _coerce_bool(name_only)
+    set_upstream = _coerce_bool(set_upstream)
+    force_with_lease = _coerce_bool(force_with_lease)
+    tags = _coerce_bool(tags)
+    dry_run = _coerce_bool(dry_run)
+    all = _coerce_bool(all)
+    preview_only = _coerce_bool(preview_only)
+    diff_reviewed = _coerce_bool(diff_reviewed)
+
+    diff_paths = _coerce_list(diff_paths)
+    add_paths = _coerce_list(add_paths)
+    exclude_paths = _coerce_list(exclude_paths)
+    allow_risky = _coerce_list(allow_risky)
+    refs = _coerce_list(refs)
+
     # Normalize new staging-validation params
     if _is_empty(preview_only):
         preview_only: None = None
@@ -1632,40 +1672,48 @@ def git_manage(
 
         # Safety gate: when staging all changes, detect CRLF-only staged files
         # that have never been shown in a diff and would be committed silently.
-        # Strategy: compare --name-only (all staged) against files that appear in
-        # the --ignore-cr-at-eol full diff (files with real non-CRLF changes).
+        # Uses --numstat --ignore-cr-at-eol to avoid materialising a full unified
+        # diff (which can exceed the 256 KB cap for large files).
         if stage_all:
             _chk_all = run_process(
                 [git, "diff", "--cached", "--name-only"],
                 cwd=selected_path,
             )
-            _chk_no_cr = run_process(
-                [git, "diff", "--cached", "--ignore-cr-at-eol"],
+            _chk_numstat_cr = run_process(
+                [git, "diff", "--cached", "--numstat", "--ignore-cr-at-eol"],
                 cwd=selected_path,
             )
-            if _chk_all.get("exit_code") == 0 and _chk_no_cr.get("exit_code") == 0:
+            if _chk_all.get("exit_code") == 0 and _chk_numstat_cr.get("exit_code") == 0:
                 _all_staged = {
                     l.strip() for l in (_chk_all.get("stdout") or "").splitlines() if l.strip()
                 }
-                # Files that appear in the ignore-CR diff have real non-CRLF changes.
-                _in_eol_diff: set[str] = set()
-                for _eol_line in (_chk_no_cr.get("stdout") or "").splitlines():
-                    if _eol_line.startswith("diff --git "):
-                        _eol_parts = _eol_line.split(" b/", 1)
-                        if len(_eol_parts) == 2:
-                            _in_eol_diff.add(_eol_parts[1].strip())
-                _crlf_staged = sorted(_all_staged - _in_eol_diff)
+                # Files with real non-CRLF content changes appear with non-zero counts;
+                # binary files show "-" (always a real change, never CRLF-only).
+                _real_changed: set[str] = set()
+                for _ns_line in (_chk_numstat_cr.get("stdout") or "").splitlines():
+                    _ns_parts = _ns_line.split("\t", 2)
+                    if len(_ns_parts) == 3:
+                        _ns_add, _ns_del, _ns_path = _ns_parts
+                        if _ns_add == "-" or _ns_del == "-" or _ns_add != "0" or _ns_del != "0":
+                            _real_changed.add(_ns_path.strip())
+                _crlf_staged = sorted(_all_staged - _real_changed)
                 if _crlf_staged:
+                    # Atomic: undo staging before returning so the index is unchanged.
+                    _restore = run_process([git, "restore", "--staged", "."], cwd=selected_path)
+                    if _restore.get("exit_code", 0) != 0:
+                        run_process([git, "reset", "HEAD"], cwd=selected_path)
+                    _all_crlf = len(_crlf_staged) == len(_all_staged) and bool(_all_staged)
                     return {
                         "supported": True,
                         "error_code": "unreviewed_truncated_files",
                         "truncated_files": _crlf_staged,
+                        "all_changes_crlf_or_whitespace_only": _all_crlf,
                         "hint": (
                             "These staged files contain only line-ending/whitespace changes and were not "
                             "shown in the diff. Inspect them with git_manage(action='diff', diff_paths=[...]) "
                             "or confirm they are intentional before committing all changes."
                         ),
-                        "exit_code": 0,
+                        "exit_code": 1,
                     }
 
     if action == "diff":
@@ -1823,7 +1871,13 @@ def git_manage(
                     if _sp:
                         _stat_file_list.append(_sp)
         _diff_body_paths = {p for p, _ in _file_sections}
-        _absent = [f for f in _stat_file_list if f not in _diff_body_paths and f not in _crlf_only_files]
+        _requested = set(diff_paths) if diff_paths else set()
+        _absent = [
+            f for f in _stat_file_list
+            if f not in _diff_body_paths
+            and f not in _crlf_only_files
+            and f not in _requested
+        ]
         _truncated_files = _crlf_only_files + _absent
         if _truncated_files:
             result["truncated_files"] = _truncated_files
