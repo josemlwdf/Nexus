@@ -31,28 +31,44 @@ from .provider_logging import sanitize_provider_error
 from .worker import BACKEND_LOG, JobWorkerManager
 
 def _append_prompt_history(workspace_root: str, prompt: str, job_id: str) -> None:
-    """Append prompt to .nexus/prompt_history.json, keeping the last 20 entries."""
+    """Append prompt to .nexus/prompt_history.json, keeping the last 20 entries.
+
+    Only unique prompts are stored; repeated prompts are skipped.
+    """
     history_file = Path(workspace_root) / ".nexus" / "prompt_history.json"
     history_file.parent.mkdir(parents=True, exist_ok=True)
     try:
-        entries: list = json.loads(history_file.read_text(encoding="utf-8")) if history_file.exists() else []
+        entries: list = (
+            json.loads(history_file.read_text(encoding="utf-8"))
+            if history_file.exists()
+            else []
+        )
     except (json.JSONDecodeError, OSError):
-        entries = []
-    entries.append({
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "job_id": job_id,
-        "prompt": prompt,
-    })
-    history_file.write_text(json.dumps(entries[-20:], ensure_ascii=False, indent=2), encoding="utf-8")
+        entries: list = []
+    if any(e.get("prompt") == prompt for e in entries if isinstance(e, dict)):
+        return
+    entries.append(
+        {
+            "timestamp": datetime.datetime.now(datetime.UTC).strftime(
+                "%Y-%m-%d %H:%M:%S UTC"
+            ),
+            "job_id": job_id,
+            "prompt": prompt,
+        }
+    )
+    history_file.write_text(
+        json.dumps(entries[-20:], ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
-
-def _init_session_workspace(workspace_root: str, job_id: str, prompt: str) -> tuple[str, str, str]:
+def _init_session_workspace(
+    workspace_root: str, job_id: str, prompt: str
+) -> tuple[str, str, str]:
     """Create .nexus session workspace. Returns (session_dir, context_file, context_text)."""
     nexus_dir = Path(workspace_root) / ".nexus"
     session_dir = nexus_dir / "sessions" / job_id
     (session_dir / "plans").mkdir(parents=True, exist_ok=True)
     (session_dir / "scratchpads").mkdir(parents=True, exist_ok=True)
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     (session_dir / "task-log.md").write_text(
         f"# Session {job_id}\n\n"
         f"**Started:** {now}  \n"
@@ -64,12 +80,11 @@ def _init_session_workspace(workspace_root: str, job_id: str, prompt: str) -> tu
     context_file = nexus_dir / "context.md"
     if not context_file.exists():
         context_file.write_text(
-            f"# Project Context\n\n",
+            "# Project Context\n\n",
             encoding="utf-8",
         )
     context_text = context_file.read_text(encoding="utf-8").strip()
     return str(session_dir), str(context_file), context_text
-
 
 def _serialize_job(job: dict) -> dict:
     """Serialize job function."""
@@ -316,14 +331,18 @@ def create_blueprint(
             workspace_root=workspace_root,
             mode=mode,
         )
-        session_dir, context_file, context_text = _init_session_workspace(workspace_root, job["id"], prompt)
+        session_dir, context_file, context_text = _init_session_workspace(
+            workspace_root, job["id"], prompt
+        )
         sc = dict(job.get("session_context") or {})
         sc["session_workspace"] = session_dir
         sc["context_file"] = context_file
         # Inline project context so the agent reads it from the system prompt
         # rather than issuing a redundant read_files call each turn.
-        _default_context = "# Project Context"
-        sc["project_context"] = context_text if context_text and context_text != _default_context else ""
+        _default_context: str = "# Project Context"
+        sc["project_context"] = (
+            context_text if context_text and context_text != _default_context else ""
+        )
         update_session_context(db_path, job["id"], sc)
         _append_prompt_history(workspace_root, prompt, job["id"])
         worker_manager.enqueue(job["id"])
@@ -363,7 +382,7 @@ def create_blueprint(
     @retry_on_lock
     def cancel_job_endpoint(job_id: str) -> tuple:
         """Request cooperative cancellation of a queued or running job.
-        
+
         Cancel operations use PRIORITY_STOP (highest priority) in the database queue
         to ensure near-instantaneous response to user stop requests.
         """
@@ -588,46 +607,52 @@ def create_blueprint(
     @bp.get("/admin/database/queue-stats")
     def database_queue_stats() -> tuple:
         """Get detailed database queue statistics for monitoring and debugging.
-        
+
         Returns metrics about queue performance, pending operations, and worker health.
         Only available when database queue is enabled.
         """
-        from .database import get_database_queue_metrics, _db_queue_worker
-        
+        from .database import _db_queue_worker, get_database_queue_metrics
+
         metrics = get_database_queue_metrics()
-        
+
         if metrics is None:
-            return jsonify({
-                "error": "Database queue is not enabled",
-                "hint": "Set USE_DATABASE_QUEUE=true to enable"
-            }), 404
-        
+            return jsonify(
+                {
+                    "error": "Database queue is not enabled",
+                    "hint": "Set USE_DATABASE_QUEUE=true to enable",
+                }
+            ), 404
+
         # Add queue snapshot if requested
-        include_snapshot = request.args.get("include_snapshot", "false").lower() == "true"
+        include_snapshot = (
+            request.args.get("include_snapshot", "false").lower() == "true"
+        )
         if include_snapshot and _db_queue_worker is not None:
             try:
                 metrics["pending_operations"] = _db_queue_worker.get_queue_snapshot()
             except Exception as exc:
                 BACKEND_LOG.warning("Failed to get queue snapshot: %s", exc)
                 metrics["pending_operations"] = []
-        
-        return jsonify({
-            "enabled": True,
-            "metrics": metrics,
-            "recommendations": _get_queue_recommendations(metrics)
-        }), 200
+
+        return jsonify(
+            {
+                "enabled": True,
+                "metrics": metrics,
+                "recommendations": _get_queue_recommendations(metrics),
+            }
+        ), 200
 
     def _get_queue_recommendations(metrics: dict) -> list[str]:
         """Generate actionable recommendations based on queue metrics."""
-        recommendations = []
-        
+        recommendations: list = []
+
         queue_depth = metrics.get("queue_depth", 0)
         if queue_depth > 100:
             recommendations.append(
                 f"High queue depth ({queue_depth} operations pending). "
                 "Consider scaling up worker resources or optimizing slow operations."
             )
-        
+
         latency = metrics.get("latency_seconds", {})
         p95 = latency.get("p95", 0)
         if p95 > 1.0:
@@ -635,26 +660,26 @@ def create_blueprint(
                 f"High operation latency (p95={p95:.2f}s). "
                 "Review slow operations and consider breaking them into smaller chunks."
             )
-        
+
         failed = metrics.get("operations_failed", 0)
         completed = metrics.get("operations_completed", 1)
         failure_rate = failed / max(completed, 1)
         if failure_rate > 0.01:  # > 1% failure rate
             recommendations.append(
-                f"High failure rate ({failure_rate*100:.1f}%). "
+                f"High failure rate ({failure_rate * 100:.1f}%). "
                 "Check logs for recurring errors."
             )
-        
+
         timed_out = metrics.get("operations_timed_out", 0)
         if timed_out > 0:
             recommendations.append(
                 f"{timed_out} operations timed out. "
                 "Consider increasing operation timeouts or optimizing slow queries."
             )
-        
+
         if not recommendations:
             recommendations.append("Queue is healthy. No issues detected.")
-        
+
         return recommendations
 
     return bp

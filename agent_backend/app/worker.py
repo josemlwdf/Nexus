@@ -589,21 +589,24 @@ class JobWorkerManager:
         conversation_mcp = self._conversation_client(job)
 
         history = job["history"]
-        task_context = job.get("task_context") or {}
+        raw_task_context = job.get("task_context") or {}
         context_checkpoint = job.get("context_checkpoint", 0)
         active_task_id = (job.get("active_task") or {}).get("id")
         from .agent.context import normalize_context
 
-        task_context = normalize_context(task_context)
-        if not task_context["goal"]:
+        task_context = normalize_context(raw_task_context)
+        if not task_context["goal"] and not raw_task_context:
+            # Only seed goal from prompt on brand-new tasks with no prior context.
+            # If raw_task_context was non-empty, the model previously set (or cleared)
+            # the goal and we must not overwrite it.
             task_context["goal"] = job.get("prompt", "")
-        update_task_context(
-            self.db_path,
-            job_id,
-            task_context,
-            context_checkpoint,
-            expected_task_id=active_task_id,
-        )
+            update_task_context(
+                self.db_path,
+                job_id,
+                task_context,
+                context_checkpoint,
+                expected_task_id=active_task_id,
+            )
 
         def persist_context(value: dict[str, Any], checkpoint: int) -> None:
             """Persist context function."""

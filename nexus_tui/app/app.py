@@ -33,8 +33,6 @@ from .shared import (
     ConversationEntry,
     JobState,
     # Backward-compat re-exports consumed by existing tests
-    filter_conversation_entries,
-    filter_slash_commands,
     format_model_display_name,
     highlight,
     is_slash_command,
@@ -261,8 +259,17 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             return
         try:
             entries: list = json.loads(history_file.read_text(encoding="utf-8"))
-            prompts = [e["prompt"] for e in entries if isinstance(e, dict) and "prompt" in e]
-            self._prompt_history = prompts[-10:]
+            prompts: list = [
+                e["prompt"] for e in entries if isinstance(e, dict) and "prompt" in e
+            ]
+            # Deduplicate while preserving first-seen order.
+            seen: set[str] = set()
+            unique_prompts: list[str] = []
+            for p in prompts:
+                if p not in seen:
+                    seen.add(p)
+                    unique_prompts.append(p)
+            self._prompt_history = unique_prompts[-10:]
         except (json.JSONDecodeError, OSError, KeyError):
             pass
 
@@ -358,8 +365,9 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
 
         text = value.strip()
         if text and not self._busy and not is_slash_command(text):
-            self._prompt_history.append(text)
-            del self._prompt_history[:-10]
+            if text not in self._prompt_history:
+                self._prompt_history.append(text)
+                del self._prompt_history[:-10]
         self._reset_prompt_history_navigation()
         prompt.clear()
         self._hide_slash_overlay()
@@ -673,7 +681,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 return
             if text == "/doctor" or text.startswith("/doctor "):
                 self._doctor_mode = True
-                prompt = text[len("/doctor"):].strip()
+                prompt = text[len("/doctor") :].strip()
                 if not prompt:
                     self._doctor_prompt_pending = True
                     command_input = self._safe_query_one("#command-input", TextArea)

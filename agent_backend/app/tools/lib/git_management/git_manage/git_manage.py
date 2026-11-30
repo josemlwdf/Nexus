@@ -742,6 +742,18 @@ def git_manage(
             description="Risk categories to promote from excluded to safe during action='add'. Allowed values: ['large-binary', 'unknown']. 'sensitive' can never be allowed. (Required: False)"
         ),
     ] = None,
+    diff_reviewed: Annotated[
+        bool | None,
+        Field(
+            description="For action='add': set True when the caller has already reviewed staged changes via diff mode='both' or mode='staged', suppressing the followup diff hint. (Required: False)"
+        ),
+    ] = None,
+    stage_all: Annotated[
+        bool | None,
+        Field(
+            description="For action='commit': when True, stages all eligible changes before committing using the same risk-policy checks as action='add'. Requires message to be provided. (Required: False)"
+        ),
+    ] = None,
 ) -> dict:
     """Git manage function."""
     target_mcp = _MCP
@@ -754,6 +766,10 @@ def git_manage(
         exclude_paths: None = None
     if _is_empty(allow_risky):
         allow_risky: None = None
+    if _is_empty(diff_reviewed):
+        diff_reviewed: None = None
+    if _is_empty(stage_all):
+        stage_all: None = None
 
     supplied: dict = {
         "add_paths": add_paths,
@@ -785,6 +801,8 @@ def git_manage(
         "risk_policy": risk_policy,
         "exclude_paths": exclude_paths,
         "allow_risky": allow_risky,
+        "diff_reviewed": diff_reviewed,
+        "stage_all": stage_all,
     }
     applicable: dict = {
         "add": {
@@ -794,9 +812,10 @@ def git_manage(
             "risk_policy",
             "exclude_paths",
             "allow_risky",
+            "diff_reviewed",
         },
         "unstage": {"add_paths"},
-        "commit": {"message", "risk_policy", "allow_risky"},
+        "commit": {"message", "risk_policy", "allow_risky", "stage_all"},
         "checkout": {"ref"},
         "push": {
             "remote",
@@ -1463,8 +1482,7 @@ def git_manage(
                     }
 
                 # Staging was already executed by orchestrator — skip raw git add below
-                _diff_summary = _staged_diff_summary(git, selected_path)
-                return {
+                _path_a_result: dict = {
                     "supported": True,
                     "exit_code": 0,
                     "stdout": "",
@@ -1475,9 +1493,54 @@ def git_manage(
                     "files_requiring_review": [
                         f.to_dict() for f in _staging_result.files_requiring_review
                     ],
-                    "staged_diff_summary": _diff_summary,
-                    "hint": _ADD_FOLLOWUP_HINT,
                 }
+                if not diff_reviewed:
+                    _path_a_result["hint"] = _ADD_FOLLOWUP_HINT
+                # Only include staged_diff_summary when there is actionable information
+                # (exclusions or files flagged for review).
+                if _staging_result.excluded_files or _staging_result.files_requiring_review:
+                    _path_a_result["staged_diff_summary"] = _staged_diff_summary(git, selected_path)
+                # Provide a git_state snapshot so task_context does not mark state stale.
+                try:
+                    _sv1 = run_process(
+                        [git, "status", "--porcelain=v1", "--untracked-files=all"],
+                        cwd=selected_path,
+                    )
+                    _sv2 = run_process(
+                        [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+                        cwd=selected_path,
+                    )
+                    if _sv1.get("exit_code") == 0 and _sv2.get("exit_code") == 0:
+                        _mod, _del, _stg, _unt = [], [], [], []
+                        for _ln in _sv1.get("stdout", "").splitlines():
+                            if len(_ln) < 4:
+                                continue
+                            _ix, _wt, _p = _ln[0], _ln[1], _ln[3:]
+                            if _ix not in (" ", "?"):
+                                _stg.append(_p)
+                            if "D" in (_ix, _wt):
+                                _del.append(_p)
+                            elif _wt not in (" ", "?"):
+                                _mod.append(_p)
+                            if _ix == "?":
+                                _unt.append(_p)
+                        _br, _hd, _ah, _bh = _parse_git_branch_facts(
+                            _sv2.get("stdout", ""), None, None, None, None
+                        )
+                        _path_a_result["git_state"] = _derive_git_state(
+                            {
+                                "modified": _mod, "deleted": _del,
+                                "staged": _stg, "untracked_files": _unt,
+                                "branch": _br, "head": _hd,
+                                "ahead": _ah, "behind": _bh,
+                            },
+                            _git_state_now_iso(),
+                            None,
+                        )
+                        _path_a_result["git_state"]["source_action"] = "add"
+                except Exception as _add_state_err:  # noqa: BLE001
+                    logger.warning("post-add Git state refresh failed: %s", _add_state_err)
+                return _path_a_result
 
         except ValidationError as exc:
             return exc.to_dict() | {"exit_code": 1, "supported": True}
@@ -1516,6 +1579,42 @@ def git_manage(
                 "exit_code": 1,
             }
 
+        # --- stage_all: run staging orchestrator before committing ---
+        if bool(stage_all):
+            _sa_orchestrator = StagingOrchestrator(
+                repo_root=selected_path,
+                classifier=_classifier,
+                policy=_policy,
+            )
+            _sa_result = _sa_orchestrator.prepare_staging(
+                preview_only=False,
+                exclude_paths=None,
+                allow_risky=list(allow_risky) if allow_risky else None,
+                include_paths=None,
+            )
+            if _sa_result is None:
+                # Orchestrator declined — fall through to raw git add
+                _add_proc = run_process([git, "add", "-A"], cwd=selected_path)
+                if _add_proc.get("exit_code", 0) != 0:
+                    return {
+                        "error": "staging failed",
+                        "detail": _add_proc.get("stderr", ""),
+                        "exit_code": 1,
+                        "supported": True,
+                    }
+            elif not _sa_result.is_safe_to_stage():
+                # Orchestrator blocked staging
+                return {
+                    "supported": True,
+                    "error": "validation_failed",
+                    "error_code": "staging_blocked",
+                    "outcome": _sa_result.outcome,
+                    "blocked_files": [f.to_dict() for f in _sa_result.blocked_files],
+                    "excluded_files": _sa_result.excluded_files,
+                    "exit_code": 1,
+                }
+            # else: orchestrator staged successfully, proceed to commit
+
         # Capture the exact staged snapshot before the commit empties the index.
         staged_diff_summary = _staged_diff_summary(git, selected_path)
     if action == "diff":
@@ -1542,12 +1641,56 @@ def git_manage(
             result = run_process([git, action, *git_args], cwd=selected_path)
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
+
+        # Always prepend a --stat summary before the unified diff.
+        stat_lines: list[str] = []
+        if mode == "staged":
+            _stat_r = run_process(
+                [git, "diff", "--cached", "--stat",
+                 *[arg for arg in git_args if arg != "--cached"]],
+                cwd=selected_path,
+            )
+            if _stat_r.get("exit_code") == 0:
+                stat_lines.append(_stat_r.get("stdout", "").strip())
+        elif mode == "both":
+            _stat_staged = run_process(
+                [git, "diff", "--cached", "--stat",
+                 *[arg for arg in git_args if arg != "--cached"]],
+                cwd=selected_path,
+            )
+            _stat_unstaged = run_process(
+                [git, "diff", "--stat",
+                 *[arg for arg in git_args if arg != "--cached"]],
+                cwd=selected_path,
+            )
+            if _stat_staged.get("exit_code") == 0 and _stat_staged.get("stdout", "").strip():
+                stat_lines.append("staged:\n" + _stat_staged.get("stdout", "").strip())
+            if _stat_unstaged.get("exit_code") == 0 and _stat_unstaged.get("stdout", "").strip():
+                stat_lines.append("unstaged:\n" + _stat_unstaged.get("stdout", "").strip())
+        else:  # unstaged
+            _stat_r = run_process(
+                [git, "diff", "--stat",
+                 *[arg for arg in git_args if arg != "--cached"]],
+                cwd=selected_path,
+            )
+            if _stat_r.get("exit_code") == 0:
+                stat_lines.append(_stat_r.get("stdout", "").strip())
+
+        unified_diff = result.get("stdout") or ""
+        if stat_lines:
+            result["stdout"] = (
+                "=== diff --stat ===\n"
+                + "\n".join(stat_lines)
+                + "\n=== diff ===\n"
+                + unified_diff
+            )
+
         stdout_len = len(result.get("stdout") or "")
-        if stdout_len > 8000:
+        if stdout_len > 12000:
             # Pre-warn before _trim_routed_result silently truncates the output.
             # List which files had diffs so callers can re-run with diff_paths.
             diff_files: list[str] = []
-            for line in (result.get("stdout") or "").splitlines():
+            for line in unified_diff.splitlines():
                 if line.startswith("diff --git "):
                     parts = line.split(" b/", 1)
                     if len(parts) == 2:
@@ -1555,26 +1698,10 @@ def git_manage(
             result["stdout_truncated"] = True
             if diff_files:
                 result["omitted_files"] = diff_files
-            # Build a compact --stat for the files that were not shown in full.
-            shown_files = set()
-            for line in (result.get("stdout") or "").splitlines():
-                if line.startswith("diff --git "):
-                    parts = line.split(" b/", 1)
-                    if len(parts) == 2 and parts[1] not in diff_files:
-                        shown_files.add(parts[1])
-            hidden_files = [f for f in diff_files if f not in shown_files]
-            if hidden_files:
-                stat_args = [git, "diff"]
-                if mode == "staged":
-                    stat_args.append("--cached")
-                stat_args += ["--stat", "--", *hidden_files]
-                stat_result = run_process(stat_args, cwd=selected_path)
-                if stat_result.get("exit_code") == 0:
-                    result["truncated_files_stat"] = stat_result.get("stdout", "").strip()
             result["omitted_files_hint"] = (
-                "Diff output is large and was truncated. "
-                "truncated_files_stat shows change counts for hidden files. "
-                "Re-run with diff_paths=['specific/file'] to view individual file diffs."
+                "Diff output was truncated. "
+                "The stat summary above shows all changed files. "
+                "Use diff_paths=['file'] to view a specific file."
             )
         return result
     if action == "unstage":
@@ -1600,8 +1727,10 @@ def git_manage(
             )
         )
     if action == "add" and result.get("exit_code") == 0:
-        result["staged_diff_summary"] = _staged_diff_summary(git, selected_path)
-        result["hint"] = _ADD_FOLLOWUP_HINT
+        # staged_diff_summary omitted on the raw-add path: no exclusions or review
+        # flags are present, so the summary carries no actionable information.
+        if not diff_reviewed:
+            result["hint"] = _ADD_FOLLOWUP_HINT
         # Provide a git_state snapshot so task_context does not mark state stale.
         try:
             _sv1 = run_process(
@@ -1641,7 +1770,9 @@ def git_manage(
                 )
         except Exception as _add_state_err:  # noqa: BLE001
             logger.warning("post-add Git state refresh failed: %s", _add_state_err)
-    if action == "commit" and staged_diff_summary is not None:
+    if action == "commit" and staged_diff_summary is not None and result.get("exit_code") != 0:
+        # Only attach staged_diff_summary to failed commits for diagnosis;
+        # on success, verification.committed_files already conveys what was committed.
         result["staged_diff_summary"] = staged_diff_summary
     if action == "commit" and result.get("exit_code") != 0:
         result["hint"] = (

@@ -72,6 +72,7 @@ from .tool_names import (
 )
 from .tools.question import validate_question_arguments
 from .tools.task_context import validate_task_context_arguments
+from ..tools.lib.utils.tool_router import _ROUTER_ONLY_GUIDANCE
 
 PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
@@ -465,6 +466,8 @@ def _to_litellm_tool_schemas(
         lookup[name] = tool_id
         schema = item.get("inputSchema", item.get("input_schema"))
         description = item.get("description") or f"MCP tool {server_name}.{raw_name}"
+        if description.startswith(_ROUTER_ONLY_GUIDANCE):
+            description = description[len(_ROUTER_ONLY_GUIDANCE):].lstrip()
         definitions.append(
             {
                 "type": "function",
@@ -2941,16 +2944,9 @@ def run_agent_loop(
         ]
         tool_lookup.pop(EXECUTION_REGISTRY_TOOL_NAME, None)
 
-    # Context writes are useful after work begins, but should not compete with
-    # the first action. They are added to individual requests once execution
-    # has produced an outcome (or existing blockers need final persistence).
-    litellm_tools = [
-        item for item in litellm_tools
-        if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
-    ]
-
     # Pre-populate workspace tools from the MCP provider so req_1 already carries
     # the full native tool set — no get_capabilities round-trip needed to unlock them.
+    _workspace_tools_loaded = False
     if mcp_tool_schemas_provider is not None:
         try:
             _initial_schemas = mcp_tool_schemas_provider(messages)
@@ -2976,8 +2972,13 @@ def run_agent_loop(
             for _k, _v in _initial_lookup.items():
                 if _k not in tool_lookup and _v not in _eager_skip:
                     tool_lookup[_k] = _v
+            _workspace_tools_loaded = True
         except Exception:
             pass
+
+    # Keep the core tool list stable and identically ordered across every request
+    # so the KV cache key never changes between turns.
+    litellm_tools.sort(key=lambda t: t.get("function", {}).get("name", ""))
 
     task_execution_outcome_seen = False
 
@@ -3015,6 +3016,11 @@ def run_agent_loop(
             history_updater(messages)
         if event is not None and progress_publisher is not None:
             progress_publisher(event)
+
+    # Frozen after this point: request_agent_prompt is computed once to preserve
+    # the Layer-1 KV-cache prefix across all iterations of the outer loop.
+    # select_instruction_modules() must not be called again inside the loop.
+    request_agent_prompt = run_agent_prompt if mode == "agent" else agent_prompt
 
     while True:
         try:
@@ -3147,15 +3153,11 @@ def run_agent_loop(
                         )
                     )
                     if mode == "agent":
-                        request_agent_prompt = run_agent_prompt
                         request_tools = select_task_tools(
                             litellm_tools, task_text=initial_task_text
                         )
                     else:
-                        request_agent_prompt, request_tools = (
-                            agent_prompt,
-                            litellm_tools,
-                        )
+                        request_tools = litellm_tools
                     # Compute stale-goal state once so both tool-gating and
                     # the system-prefix injection use the same value.
                     from .context import bound_structured_context, estimate_tokens, is_goal_likely_stale
@@ -3175,29 +3177,21 @@ def run_agent_loop(
                             active_context, len(messages), active_checkpoint
                         )
                     )
-                    if task_execution_outcome_seen or bool(active_context.get("blockers")) or _stale_goal_active:
-                        context_tool = {
-                            "type": "function",
-                            "function": {
-                                "name": TASK_CONTEXT_TOOL_NAME,
-                                "description": NATIVE_TOOL_REGISTRY[TASK_CONTEXT_TOOL_NAME]["description"],
-                                "parameters": deepcopy(NATIVE_TOOL_REGISTRY[TASK_CONTEXT_TOOL_NAME]["schema"]),
-                            },
-                        }
-                        # Only append if not already present (builtins include it).
-                        _existing_tool_names = {item.get("function", {}).get("name") for item in request_tools or []}
-                        if TASK_CONTEXT_TOOL_NAME not in _existing_tool_names:
-                            request_tools = list(request_tools or []) + [context_tool]
-                    # Durable older state is represented by task_context; keep
-                    # only the active checkpoint tail and a small recent window.
-                    # Below the compaction floor the full prefix is cheap to keep;
-                    # slicing early turns would bust the KV cache for no benefit.
-                    _msg_tokens = estimate_tokens(messages, model=litellm_model)
-                    _target_recent = 8 if _msg_tokens >= 8_000 else len(messages)
+                    # update_task_context is always present in litellm_tools (stable
+                    # core list); filter it OUT per-request when conditions are not met,
+                    # so the core list never mutates between requests (KV cache stable).
+                    if not (task_execution_outcome_seen or bool(active_context.get("blockers")) or _stale_goal_active):
+                        request_tools = [
+                            item for item in (request_tools or [])
+                            if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
+                        ]
+                    # Message history is append-only between compaction checkpoints;
+                    # compact_if_needed() handles context reduction at a configurable
+                    # watermark. No sliding-window head-slice is applied here.
                     request_messages = _interaction_aware_window(
                         messages,
                         checkpoint=active_checkpoint,
-                        target_recent=_target_recent,
+                        target_recent=len(messages),
                         task_context=active_context,
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
@@ -3276,10 +3270,21 @@ def run_agent_loop(
                         request_messages, task_context=active_context
                     )
                     completion_kwargs["messages"] = request_messages
+                    def _auto_effort() -> str:
+                        last_user = next(
+                            (m for m in reversed(messages) if m.get("role") == "user"),
+                            None,
+                        )
+                        if last_user:
+                            content = last_user.get("content", "")
+                            if isinstance(content, str) and len(content.split()) <= 10 and not active_context.get("goal"):
+                                return "low"
+                        return "medium"
+
                     if thinking_level == "none":
                         completion_kwargs["think"] = False
                     else:
-                        completion_kwargs["reasoning_effort"] = thinking_level or "medium"
+                        completion_kwargs["reasoning_effort"] = thinking_level or _auto_effort()
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -3388,12 +3393,10 @@ def run_agent_loop(
                                             active_context, active_checkpoint
                                         )
                                     # Rebuild request messages after forced compaction.
-                                    _msg_tokens_post = estimate_tokens(messages, model=litellm_model)
-                                    _target_recent_post = 8 if _msg_tokens_post >= 8_000 else len(messages)
                                     request_messages = _interaction_aware_window(
                                         messages,
                                         checkpoint=active_checkpoint,
-                                        target_recent=_target_recent_post,
+                                        target_recent=len(messages),
                                         task_context=active_context,
                                     )
                                     request_messages = _prune_superseded_tool_attempts(
@@ -4459,6 +4462,7 @@ def run_agent_loop(
                         _cap_name == "get_capabilities"
                         and not failed
                         and mcp_tool_schemas_provider is not None
+                        and not _workspace_tools_loaded
                     ):
                         try:
                             _fresh_schemas = mcp_tool_schemas_provider(messages)
