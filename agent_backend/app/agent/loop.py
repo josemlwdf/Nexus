@@ -2469,7 +2469,7 @@ def _maybe_auto_record_context(
             git_snapshot.pop("stale", None)
             patch["git_state"] = git_snapshot
         elif active_context.get("git_state") is not None:
-            if failed or _action in GIT_MUTATING_ACTIONS:
+            if failed or _action == "status" or _action in GIT_MUTATING_ACTIONS:
                 patch["git_state"] = stale_git_state(active_context["git_state"])
     if failed:
         if isinstance(result, dict) and (

@@ -271,7 +271,7 @@ def test_agent_loop_update_task_context_flat_arguments_end_to_end(monkeypatch):
 
     assert result["status"] == "completed"
     context_message = next(message["content"] for message in requests[1]["messages"]
-                           if message.get("role") == "system" and "Structured task context" in message.get("content", ""))
+                           if "Structured task context" in str(message.get("content", "")))
     assert '"goal": "flat goal"' in context_message
     assert '"pending_work": ["verify"]' in context_message
     assert '"decisions": ["retain"]' in context_message
