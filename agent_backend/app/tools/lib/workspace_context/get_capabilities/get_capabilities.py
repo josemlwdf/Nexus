@@ -167,6 +167,8 @@ VALID_CATEGORIES = (
     "git_management",
     "skills",
     "planning",
+    "documentation",
+    "communication",
 )
 
 SKILL_TAG_CATEGORIES = {
@@ -216,80 +218,26 @@ def get_capabilities(
         list[str] | None,
         Field(
             default=None,
-            description="Categories: workspace_context (root only), file_management, code_analysis, build_test, web, system, image, git_management, skills (skills management tool), planning. Skills are included with matching categories. Omit or pass an empty list to receive core tools. (Required: False)",
+            description=(
+                "Categories to include: workspace_context, file_management, "
+                "code_analysis, build_test, web, system, image, git_management, "
+                "skills, planning, documentation, communication. "
+                "Pass ['all'] or omit to receive all categories. "
+                "Skills are included automatically with matching categories. "
+                "(Required: False)"
+            ),
         ),
     ] = None,
-    file_management: Annotated[
-        bool,
-        Field(description="Include file-management tool summaries. (Required: False)"),
-    ] = False,
-    code_analysis: Annotated[
-        bool,
-        Field(description="Include code-analysis tool summaries. (Required: False)"),
-    ] = False,
-    build_test: Annotated[
-        bool,
-        Field(description="Include build and test tool summaries. (Required: False)"),
-    ] = False,
-    web: Annotated[
-        bool, Field(description="Include web tool summaries. (Required: False)")
-    ] = False,
-    system: Annotated[
-        bool, Field(description="Include system tool summaries. (Required: False)")
-    ] = False,
-    image: Annotated[
-        bool,
-        Field(description="Include image-inspection tool summaries. (Required: False)"),
-    ] = False,
-    git_management: Annotated[
-        bool,
-        Field(description="Include git-management tool summaries. (Required: False)"),
-    ] = False,
-    skills: Annotated[
-        bool,
-        Field(description="Include the skill-management tool only. (Required: False)"),
-    ] = False,
-    planning: Annotated[
-        bool, Field(description="Include planning skills. (Required: False)")
-    ] = False,
-    documentation: Annotated[
-        bool, Field(description="Include documentation skills. (Required: False)")
-    ] = False,
-    communication: Annotated[
-        bool, Field(description="Include communication skills. (Required: False)")
-    ] = False,
-    workspace_context: Annotated[
-        bool,
-        Field(
-            description="Include the configured workspace root path. (Required: False)"
-        ),
-    ] = False,
 ) -> dict:
-    """Return only the requested capability sections."""
-    requested: dict = {
-        "file_management": file_management,
-        "code_analysis": code_analysis,
-        "build_test": build_test,
-        "web": web,
-        "system": system,
-        "image": image,
-        "git_management": git_management,
-        "skills": skills,
-        "planning": planning,
-        "documentation": documentation,
-        "communication": communication,
-        "workspace_context": workspace_context,
-    }
-    if categories:
+    """Return the requested capability sections, or all sections when no categories are specified."""
+    all_cats = set(VALID_CATEGORIES)
+    if not categories or "all" in categories:
+        requested: dict = {cat: True for cat in all_cats}
+    else:
+        requested = {cat: False for cat in all_cats}
         for cat in categories:
-            if cat in VALID_CATEGORIES:
+            if cat in all_cats:
                 requested[cat] = True
-    if not any(requested.values()):
-        requested.update({
-            "file_management": True,
-            "git_management": True,
-            "system": True,
-        })
 
     summaries = _load_summaries()
     tool_summaries = summaries["tools"]

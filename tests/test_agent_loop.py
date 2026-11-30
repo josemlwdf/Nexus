@@ -2026,11 +2026,11 @@ def test_simple_root_request_uses_provider_default_effort(monkeypatch) -> None:
     )
 
     assert len(sent) == 2
-    assert sent[0]["reasoning_effort"] == "low"
-    assert sent[1]["reasoning_effort"] == "low"
+    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[1]["reasoning_effort"] == "medium"
 
 def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
-    """Test one word lookup uses low effort via auto-classifier."""
+    """Test one word lookup uses provider default effort function."""
     sent: list = []
     monkeypatch.setattr(
         loop,
@@ -2045,7 +2045,7 @@ def test_one_word_lookup_uses_provider_default_effort(monkeypatch) -> None:
         history=[{"role": "user", "content": "weather"}],
         is_parent_agent=True,
     )
-    assert sent[0]["reasoning_effort"] == "low"
+    assert sent[0]["reasoning_effort"] == "medium"
 
 @pytest.mark.parametrize("mode", ["agent", "plan"])
 def test_root_thinking_level_tool_updates_subsequent_requests(
@@ -2299,7 +2299,7 @@ def test_context_compaction_does_not_consume_first_main_request(monkeypatch) -> 
         model_request_recorder=recorded.append,
     )
 
-    assert sent[0]["reasoning_effort"] == "low"
+    assert sent[0]["reasoning_effort"] == "medium"
     assert [request["request_type"] for request in recorded] == [
         "context_compaction",
         "main_agent",
@@ -2361,8 +2361,8 @@ def test_first_main_agent_effort_is_not_reused_for_provider_fallback(
         is_parent_agent=True,
     )
 
-    assert sent[0]["reasoning_effort"] == "low"
-    assert sent[1]["reasoning_effort"] == "low"
+    assert sent[0]["reasoning_effort"] == "medium"
+    assert sent[1]["reasoning_effort"] == "medium"
 
 def test_initial_effort_escalates_for_complex_work_and_verification_requires_matching_evidence() -> (
     None
@@ -2806,10 +2806,7 @@ def test_task_context_patch_updates_canonical_context(monkeypatch) -> None:
         message for message in result["history"] if message.get("role") == "tool"
     )
     assert "omitted" in context_result["content"]
-    assert any(
-        "Structured task context" in str(m.get("content", ""))
-        for m in requests[1]["messages"]
-    )
+    assert "Structured task context" in requests[1]["messages"][0]["content"]
     assert "scratchpad" not in str(requests[1]["messages"])
 
 def test_selected_instruction_prompt_stays_fixed_after_context_patch(

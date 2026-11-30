@@ -162,16 +162,13 @@ class NativeToolClient:
         return [s["name"] for s in self.tool_schemas(history)]
 
     def tool_schemas(self, history: list[dict] | None = None) -> list[dict]:
-        """Expose core tools initially, then the full native registry after discovery."""
+        """Return the full set of native tool schemas immediately."""
         self._ensure_root()
         mcp = _get_mcp()
         manager = getattr(mcp, "_tool_manager", None)
         all_tools: dict = getattr(manager, "_tools", {})
-        capabilities_called = _get_capabilities_called(history or [])
         schemas = []
         for name, tool in all_tools.items():
-            if name not in _ALWAYS_VISIBLE and not capabilities_called:
-                continue
             schema = getattr(tool, "parameters", None)
             if schema is None:
                 schema = getattr(tool, "input_schema", None)

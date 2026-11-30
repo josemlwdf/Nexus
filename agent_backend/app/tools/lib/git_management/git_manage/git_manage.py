@@ -127,7 +127,7 @@ _ACTION_FIELDS: dict[str, set[str]] = {
     "add": {"add_paths", "all"},
     "unstage": {"add_paths"},
     "commit": {"message"},
-    "diff": {"diff_stat", "name_only", "mode", "diff_paths"},
+    "diff": {"diff_stat", "name_only", "mode", "diff_paths", "include_status"},
     "checkout": {"ref"},
     "branch": {"branch"},
     "push": {"remote", "ref", "set_upstream", "force_with_lease", "tags", "dry_run"},
@@ -598,6 +598,17 @@ def git_manage(
             description="Show only changed file names. Valid only for action='diff'. (Required: False)"
         ),
     ] = None,
+    include_status: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "When True and action='diff', also runs git status and appends structured "
+                "status info (branch, ahead/behind, staged/modified/deleted/untracked files) "
+                "and git_state to the result, so a single call returns both diff and status. "
+                "Valid only for action='diff'. (Required: False)"
+            )
+        ),
+    ] = None,
     add_paths: Annotated[
         list[str] | None,
         Field(
@@ -797,6 +808,7 @@ def git_manage(
         "name_only": name_only,
         "mode": mode,
         "diff_paths": diff_paths,
+        "include_status": include_status,
         "preview_only": preview_only,
         "risk_policy": risk_policy,
         "exclude_paths": exclude_paths,
@@ -842,7 +854,7 @@ def git_manage(
         "blame": {"blame_path"},
     }
     if action == "diff":
-        applicable["diff"] = {"diff_stat", "name_only", "mode", "diff_paths"}
+        applicable["diff"] = {"diff_stat", "name_only", "mode", "diff_paths", "include_status"}
     invalid: list = [
         name
         for name, value in supplied.items()
@@ -1536,8 +1548,8 @@ def git_manage(
                             },
                             _git_state_now_iso(),
                             None,
+                            action="add",
                         )
-                        _path_a_result["git_state"]["source_action"] = "add"
                 except Exception as _add_state_err:  # noqa: BLE001
                     logger.warning("post-add Git state refresh failed: %s", _add_state_err)
                 return _path_a_result
@@ -1703,6 +1715,53 @@ def git_manage(
                 "The stat summary above shows all changed files. "
                 "Use diff_paths=['file'] to view a specific file."
             )
+        if include_status:
+            try:
+                _sv1 = run_process(
+                    [git, "status", "--porcelain=v1", "--untracked-files=all"],
+                    cwd=selected_path,
+                )
+                _sv2 = run_process(
+                    [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+                    cwd=selected_path,
+                )
+                if _sv1.get("exit_code") == 0 and _sv2.get("exit_code") == 0:
+                    _staged: list[str] = []
+                    _modified: list[str] = []
+                    _deleted: list[str] = []
+                    _untracked: list[str] = []
+                    for _ln in _sv1.get("stdout", "").splitlines():
+                        if len(_ln) >= 4:
+                            _ix, _wt, _p = _ln[0], _ln[1], _ln[3:]
+                            if _ix not in (" ", "?"):
+                                _staged.append(_p)
+                            if "D" in (_ix, _wt):
+                                _deleted.append(_p)
+                            elif _wt not in (" ", "?"):
+                                _modified.append(_p)
+                            if _ix == "?":
+                                _untracked.append(_p)
+                    _br, _hd, _ah, _bh = _parse_git_branch_facts(
+                        _sv2.get("stdout", ""), None, None, None, None
+                    )
+                    _status_payload = {
+                        "branch": _br,
+                        "ahead": _ah,
+                        "behind": _bh,
+                        "staged": _staged,
+                        "modified": _modified,
+                        "deleted": _deleted,
+                        "untracked_files": _untracked,
+                    }
+                    result["status"] = _status_payload
+                    result["git_state"] = _derive_git_state(
+                        {**_status_payload, "head": _hd},
+                        _git_state_now_iso(),
+                        None,
+                        action="diff",
+                    )
+            except Exception as _status_error:
+                logger.warning("include_status git state refresh failed: %s", _status_error)
         return result
     if action == "unstage":
         command = [git, "restore", "--staged", "--", *git_args]
@@ -1767,6 +1826,7 @@ def git_manage(
                     },
                     _git_state_now_iso(),
                     None,
+                    action="add",
                 )
         except Exception as _add_state_err:  # noqa: BLE001
             logger.warning("post-add Git state refresh failed: %s", _add_state_err)
@@ -1828,6 +1888,7 @@ def git_manage(
                 },
                 _git_state_now_iso(),
                 None,
+                action="commit",
             )
         except Exception as _state_error:  # noqa: BLE001
             logger.warning("post-commit Git state refresh failed: %s", _state_error)
@@ -1899,7 +1960,7 @@ def git_manage(
             "behind": behind,
         })
         # Derive and embed git_state
-        result["git_state"] = _derive_git_state(result, _git_state_now_iso(), None)
+        result["git_state"] = _derive_git_state(result, _git_state_now_iso(), None, action="status")
     elif action == "log" and result.get("exit_code") == 0:
         history_args = list(git_args)
         separator = (
@@ -1959,6 +2020,7 @@ def git_manage(
                     },
                     _git_state_now_iso(),
                     None,
+                    action=action,
                 )
         except Exception as _state_error:
             logger.warning("post-%s Git state refresh failed: %s", action, _state_error)

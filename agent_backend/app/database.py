@@ -3183,13 +3183,32 @@ def finalize_job_or_continue(
             substantive_steering: list = [
                 r for r in rows if r["requires_verification"] != 0
             ]
+            previous_contract = json.loads(
+                conn.execute(
+                    "SELECT goal_contract FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()["goal_contract"]
+                or "{}"
+            )
             if substantive_steering:
                 context = json.loads(job["task_context"] or "{}")
                 context = _task_context_for_prompt(
                     context, substantive_steering[-1]["content"]
                 )
+                new_objective = str(substantive_steering[-1]["content"] or "").strip()
+                new_contract = _contract_for_steered_objective(previous_contract, new_objective)
+                passed = [
+                    item for item in (previous_contract.get("criteria") or [])
+                    if isinstance(item, dict) and item.get("status") == "passed"
+                ]
+                if passed:
+                    active_task.setdefault("turn_history", []).append(
+                        {"criteria": passed, "archived_at": _utc_now_iso()}
+                    )
+                active_task["objective"] = new_objective
+                active_task["goal_contract"] = new_contract
             else:
                 context = json.loads(job["task_context"] or "{}")
+                new_contract = previous_contract
             active_task["task_context"] = {
                 key: value for key, value in context.items() if key != "project_facts"
             }
@@ -3249,6 +3268,7 @@ def finalize_job_or_continue(
                     history = ?,
                     active_task = ?,
                     task_context = ?,
+                    goal_contract = ?,
                     output = 'Processing queued message.',
                     error = NULL,
                     pending_question = NULL,
@@ -3260,6 +3280,7 @@ def finalize_job_or_continue(
                     json.dumps(_history_without_internal_control(continued_history)),
                     json.dumps(active_task, ensure_ascii=False),
                     json.dumps(context, ensure_ascii=False),
+                    json.dumps(new_contract, ensure_ascii=False),
                     _utc_now_iso(),
                     job_id,
                 ),

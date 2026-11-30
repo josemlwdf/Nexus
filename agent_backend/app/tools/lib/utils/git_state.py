@@ -177,6 +177,7 @@ def derive_git_state_from_status_payload(
     status_payload: dict[str, Any],
     now_iso: str | None = None,
     prev: dict[str, Any] | None = None,
+    action: str = "status",
 ) -> dict[str, Any]:
     """Derive a full git_state from a successful status payload.
 
@@ -184,6 +185,8 @@ def derive_git_state_from_status_payload(
         status_payload: The result dict returned by git_manage(action='status').
         now_iso: ISO-8601 timestamp string; defaults to current UTC time.
         prev: Previous git_state for fallback field values.
+        action: The git action that produced this snapshot (e.g. 'status',
+            'commit', 'push', 'pull', 'add'). Stored as source_action.
 
     Returns:
         A validated git_state dict. On parse failure returns a stale state
@@ -193,14 +196,14 @@ def derive_git_state_from_status_payload(
         now_iso = _now_iso()
 
     try:
-        return _derive_unchecked(status_payload, now_iso)
+        return _derive_unchecked(status_payload, now_iso, action=action)
     except Exception as exc:  # noqa: BLE001
         logger.warning("git_state: parse error deriving state: %s", exc)
         _inc("git_state_refresh_failure")
         # Safe fallback: preserve previous values but mark unknown/stale
         return _unknown_state(now_iso, prev, reason=f"parse_error: {exc}")
 
-def _derive_unchecked(payload: dict[str, Any], now_iso: str) -> dict[str, Any]:
+def _derive_unchecked(payload: dict[str, Any], now_iso: str, action: str = "status") -> dict[str, Any]:
     """Inner deriver — may raise; caller wraps in try/except."""
     # --- Collect file lists (prefer pre-parsed keys; fallback to porcelain v1 stdout)
     # Use key presence to distinguish "explicitly empty" from "not provided"
@@ -223,24 +226,41 @@ def _derive_unchecked(payload: dict[str, Any], now_iso: str) -> dict[str, Any]:
     # --- Dirty detection: use all three buckets, never rely on just one
     dirty = bool(wt) or bool(staged) or bool(modified) or bool(deleted) or bool(untracked)
 
-    # --- Build deduped, stable-sorted modified_files list
-    paths: set[str] = set()
-    for item in [*wt, *staged, *modified, *deleted]:
+    # --- Build deduped, stable-sorted modified_files and deleted_files lists
+    # First collect deleted paths so they can be excluded from modified_files
+    deleted_paths: set[str] = set()
+    for item in deleted:
         if isinstance(item, str) and item:
-            paths.add(item)
-        if isinstance(item, dict):
+            deleted_paths.add(item)
+        elif isinstance(item, dict):
             p = item.get("path")
             if isinstance(p, str) and p:
-                paths.add(p)
-    for item in staged:
+                deleted_paths.add(p)
+    # Also detect deletions from wt/staged porcelain entries (index or worktree == 'D')
+    for item in [*wt, *staged]:
         if isinstance(item, dict):
             p = item.get("path")
-            if isinstance(p, str) and p:
+            idx = item.get("index", " ")
+            wt_char = item.get("worktree", " ")
+            if isinstance(p, str) and p and "D" in (idx, wt_char):
+                deleted_paths.add(p)
+
+    paths: set[str] = set()
+    for item in [*wt, *staged, *modified]:
+        if isinstance(item, str) and item:
+            if item not in deleted_paths:
+                paths.add(item)
+        elif isinstance(item, dict):
+            p = item.get("path")
+            idx = item.get("index", " ")
+            wt_char = item.get("worktree", " ")
+            if isinstance(p, str) and p and "D" not in (idx, wt_char) and p not in deleted_paths:
                 paths.add(p)
     for p in untracked:
         if isinstance(p, str) and p:
             paths.add(p)
     modified_files = sorted(paths)
+    deleted_files = sorted(deleted_paths)
 
     # --- Branch / head / ahead / behind
     branch, head, ahead, behind = parse_branch_head_ab(payload)
@@ -252,11 +272,12 @@ def _derive_unchecked(payload: dict[str, Any], now_iso: str) -> dict[str, Any]:
         "behind": behind,
         "working_tree_clean": not dirty,
         "modified_files": modified_files,
+        "deleted_files": deleted_files,
         "last_verified_at": now_iso,
         "stale": False,
-        "source_action": "status",
+        "source_action": action,
     }
-    _log_update("status", state)
+    _log_update(action, state)
     _inc("git_state_refresh_success")
     return state
 

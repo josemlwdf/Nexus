@@ -3223,6 +3223,30 @@ def run_agent_loop(
                                 + json.dumps(bounded_session, ensure_ascii=False),
                             }
                         )
+                    # Detect whether the last conversation message is a tool result
+                    # from git_manage so we can suppress the redundant git_state echo
+                    # in the dynamic task context (the model already saw it in the
+                    # immediately preceding role:tool message).
+                    _last_msg_is_git_tool = False
+                    if request_messages:
+                        _last_rm = request_messages[-1]
+                        if _last_rm.get("role") == "tool":
+                            _last_tcid = str(_last_rm.get("tool_call_id") or "")
+                            for _rm in reversed(request_messages):
+                                if _rm.get("role") == "assistant":
+                                    for _call in (_rm.get("tool_calls") or []):
+                                        if (
+                                            isinstance(_call, dict)
+                                            and str(_call.get("id") or "") == _last_tcid
+                                        ):
+                                            _fn = (
+                                                (_call.get("function") or {}).get("name") or ""
+                                            )
+                                            if _fn.casefold() == "git_manage":
+                                                _last_msg_is_git_tool = True
+                                            break
+                                    break
+
                     if active_checkpoint or any(
                         active_context.get(key) for key in active_context
                     ):
@@ -3232,9 +3256,13 @@ def run_agent_loop(
                             model=litellm_model,
                         )
                         # Omit empty string/list fields to save tokens per turn.
+                        # Also omit git_state when the last message is already a
+                        # git_manage tool result — the model just received that data
+                        # and re-sending it in the task context is pure duplication.
                         bounded_active_sparse = {
                             k: v for k, v in bounded_active.items()
                             if v != "" and v != []
+                            and not (_last_msg_is_git_tool and k == "git_state")
                         }
                         task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active_sparse, ensure_ascii=False)
                         if _stale_goal_active:
@@ -3271,14 +3299,6 @@ def run_agent_loop(
                     )
                     completion_kwargs["messages"] = request_messages
                     def _auto_effort() -> str:
-                        last_user = next(
-                            (m for m in reversed(messages) if m.get("role") == "user"),
-                            None,
-                        )
-                        if last_user:
-                            content = last_user.get("content", "")
-                            if isinstance(content, str) and len(content.split()) <= 10 and not active_context.get("goal"):
-                                return "low"
                         return "medium"
 
                     if thinking_level == "none":
@@ -4454,34 +4474,9 @@ def run_agent_loop(
                         or (isinstance(result, dict) and isinstance(result.get("git_state"), dict))
                     ):
                         workspace_state_epoch += 1
-                    # JIT tool registration: when get_capabilities succeeds, refresh
-                    # the tool schemas so the next LLM request and dispatcher include
-                    # all newly advertised tools without waiting for a new turn.
-                    _cap_name = _normalize_tool_name(effective_tool_name or raw_name or "")
-                    if (
-                        _cap_name == "get_capabilities"
-                        and not failed
-                        and mcp_tool_schemas_provider is not None
-                        and not _workspace_tools_loaded
-                    ):
-                        try:
-                            _fresh_schemas = mcp_tool_schemas_provider(messages)
-                            _fresh_tools, _fresh_lookup = _to_litellm_tool_schemas(_fresh_schemas)
-                            _existing_fn_names: set[str] = {
-                                t.get("function", {}).get("name")
-                                for t in litellm_tools
-                                if isinstance(t, dict) and t.get("function", {}).get("name")
-                            }
-                            for _t in _fresh_tools:
-                                _fn = _t.get("function", {}).get("name")
-                                if _fn and _fn not in _existing_fn_names:
-                                    litellm_tools.append(_t)
-                                    _existing_fn_names.add(_fn)
-                            for _k, _v in _fresh_lookup.items():
-                                if _k not in tool_lookup:
-                                    tool_lookup[_k] = _v
-                        except Exception:
-                            pass
+                    # Post-get_capabilities schema merge removed: litellm_tools is
+                    # already complete from the start (NativeToolClient.tool_schemas
+                    # now returns the full set immediately), so no JIT merge needed.
                 if wait_for_result_pending and wait_for_result_pending():
                     record_progress()
                     return {
