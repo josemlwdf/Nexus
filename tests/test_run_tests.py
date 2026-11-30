@@ -1,7 +1,7 @@
-"""End-to-end timeout contract check against an installed Nexus MCP server.
+"""Tests for the run_tests native tool — end-to-end timeout contract.
 
 Run with ``$env:NEXUS_RUN_TIMEOUT_INTEGRATION='1'; pytest -q
-tests/test_run_tests_timeout_integration.py``. The configured MCP server must be
+tests/test_run_tests.py``. The configured MCP server must be
 available on this machine; the model response itself is fully deterministic.
 """
 

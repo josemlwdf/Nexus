@@ -149,7 +149,7 @@ class JobWorkerManager:
         task_context_budget_tokens: int = 4000,
         session_context_budget_tokens: int = 2000,
         tool_result_preview_chars: int = 8000,
-        compaction_trigger_ratio: float = 0.6,
+        compaction_trigger_ratio: float = 0.8,
         overflow_compaction_retries: int = 1,
         agent_prompts: dict[str, str] | None = None,
         subagent_process_target: Any = None,

@@ -693,9 +693,9 @@ class NexusPresentation(App):
         if limit:
             pct = int(tokens / limit * 100)
             text = f"ctx {'~' if estimated_tokens else ''}{_fmt_k(tokens)}/{_fmt_k(limit)} {pct}%"
-            if pct >= 85:
+            if pct >= 95:
                 color = ERROR_COLOR
-            elif pct >= 60:
+            elif pct >= 80:
                 color = GOLD_COLOR
             else:
                 color = MUTED_COLOR

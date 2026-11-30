@@ -867,6 +867,28 @@ def _provider_messages(
     of the chat message protocol and can both break gateways and change cache
     keys, so only standard message fields are sent.
     """
+    # Identify active-turn tool results: tool messages from the last assistant
+    # tool-call batch not yet followed by a final assistant text reply.
+    # These must be passed to the model in full — do not truncate them.
+    active_tool_ids: set[str] = set()
+    for _msg in reversed(messages):
+        if not isinstance(_msg, dict) or _msg.get("system_type") == "tool_usage":
+            continue
+        _role = _msg.get("role")
+        if _role == "assistant":
+            if not _msg.get("tool_calls") and not _msg.get("function_call"):
+                # Completed assistant text reply → no active pending batch
+                break
+            # Tool-calling assistant turn at the tail → its calls are active
+            for _call in (_msg.get("tool_calls") or []):
+                if isinstance(_call, dict) and _call.get("id"):
+                    active_tool_ids.add(str(_call["id"]))
+            break
+        elif _role in ("tool", "system"):
+            continue
+        else:
+            break
+
     provider_messages: list[dict[str, Any]] = []
     seen_conversation: bool = False
     for message in messages:
@@ -883,14 +905,18 @@ def _provider_messages(
         if role == "tool":
             content = provider_message.get("content")
             if content is not None:
-                from .context import bounded_tool_result_preview
+                tcid = str(provider_message.get("tool_call_id") or "")
+                if tcid not in active_tool_ids:
+                    from .context import bounded_tool_result_preview
 
-                bounded = bounded_tool_result_preview(
-                    content,
-                    tool_result_preview_chars,
-                    event_id=provider_message.get("tool_call_id"),
-                )
-                provider_message["content"] = _message_content_to_text(bounded)
+                    bounded = bounded_tool_result_preview(
+                        content,
+                        tool_result_preview_chars,
+                        event_id=provider_message.get("tool_call_id"),
+                    )
+                    provider_message["content"] = _message_content_to_text(bounded)
+                else:
+                    provider_message["content"] = _message_content_to_text(content)
         # Non-leading system messages (events/feedback inserted after conversation has begun)
         # break strict user/assistant alternating providers like Gemini and Anthropic.
         # Normalize them to user messages with a [System] prefix so they are valid turns.
@@ -1218,16 +1244,12 @@ def _append_tool_usage_event(
             index
             for index, item in enumerate(messages)
             if item.get("role") == "user"
-            or (
-                item.get("role") == "assistant"
-                and item.get("content")
-                and not item.get("tool_calls")
-            )
+            or item.get("role") == "assistant"
         ),
         default=-1,
     )
-    # Reuse the tool group since the last user or completed assistant message;
-    # the event IDs preserve distinct calls across multiple model rounds.
+    # Reuse the tool group since the last assistant message (user or tool-calling);
+    # each new assistant turn sets a new boundary so rounds get distinct groups.
     group = next(
         (
             item
@@ -1243,8 +1265,6 @@ def _append_tool_usage_event(
             for item in group["events"]
             if _tool_usage_notice(item["name"], item["arguments"])
         )
-        messages.remove(group)
-        messages.append(group)
     else:
         messages.append(
             {
@@ -2506,7 +2526,11 @@ def _maybe_auto_record_context(
             in str(result.get("error") or "")
         ):
             return None
-        error_msg = str(result.get("error") or result.get("message") or "")
+        error_msg = str(
+            result.get("error") or result.get("message")
+            or (f"{result.get('error_code')}: {result.get('hint', '')}" if result.get("error_code") else "")
+            or ""
+        )
         if error_msg:
             operation = f" {_action}" if _is_git and _action else ""
             blocker = f"{tool_name}{operation}: {error_msg[:200]}"
@@ -2709,7 +2733,7 @@ def run_agent_loop(
     mode_provider: Callable[[], str] | None = None,
     thinking_level_updater: Callable[[str | None], Any] | None = None,
     stale_goal_warning_state_provider: Callable[[], bool] | None = None,
-    compaction_trigger_ratio: float = 0.6,
+    compaction_trigger_ratio: float = 0.8,
     overflow_compaction_retries: int = 1,
     mcp_tool_schemas_provider: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
@@ -3020,6 +3044,28 @@ def run_agent_loop(
     if not messages:
         messages: list = [{"role": "user", "content": prompt}]
 
+    # Scan pre-existing history for prior task execution outcomes so that
+    # update_task_context calls are not incorrectly blocked when resuming a
+    # conversation that already contains completed tool results.
+    _meta_outcome_names_init = {
+        TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
+        "get_capabilities", "get_tool_details", "search_repository",
+        CHANGE_MODE_TOOL_NAME, THINKING_LEVEL_TOOL_NAME,
+        EXECUTION_REGISTRY_TOOL_NAME,
+    }
+    for _init_msg in messages:
+        if not isinstance(_init_msg, dict) or _init_msg.get("system_type") != "tool_usage":
+            continue
+        for _init_ev in (_init_msg.get("events") or []):
+            _init_name = str(_init_ev.get("name") or "").casefold()
+            if _init_name not in _meta_outcome_names_init and not any(
+                n in _init_name for n in ("get_capabilities", "get_tool_details")
+            ):
+                task_execution_outcome_seen = True
+                break
+        if task_execution_outcome_seen:
+            break
+
     def record_progress(event: dict[str, Any] | None = None) -> None:
         """Record progress function."""
         nonlocal task_execution_outcome_seen
@@ -3202,14 +3248,6 @@ def run_agent_loop(
                             active_context, len(messages), active_checkpoint
                         )
                     )
-                    # update_task_context is always present in litellm_tools (stable
-                    # core list); filter it OUT per-request when conditions are not met,
-                    # so the core list never mutates between requests (KV cache stable).
-                    if not (task_execution_outcome_seen or bool(active_context.get("blockers")) or _stale_goal_active):
-                        request_tools = [
-                            item for item in (request_tools or [])
-                            if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
-                        ]
                     # Message history is append-only between compaction checkpoints;
                     # compact_if_needed() handles context reduction at a configurable
                     # watermark. No sliding-window head-slice is applied here.

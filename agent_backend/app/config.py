@@ -151,7 +151,7 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
     tool_result_preview_chars = positive_app_int("tool_result_preview_chars", 8000)
 
     # compaction_trigger_ratio: fraction of effective limit at which compaction fires.
-    _ctr_raw = app_cfg.get("compaction_trigger_ratio", 0.6)
+    _ctr_raw = app_cfg.get("compaction_trigger_ratio", 0.8)
     if (
         isinstance(_ctr_raw, bool)
         or not isinstance(_ctr_raw, (int, float))

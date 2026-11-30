@@ -8,7 +8,6 @@ E (empty/redundant task-context messages), G (effort selection).
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +67,22 @@ def test_router_only_prefix_exclusion_does_not_strip_and_keep():
     assert "internal_helper" not in names
 
 
+def test_native_bare_and_mcp_qualified_names_resolve() -> None:
+    """nexus-native tools keep bare names; external MCP tools get a qualified prefix."""
+    import agent_backend.app.agent.loop as _loop
+    schemas, lookup = _loop._to_litellm_tool_schemas([
+        {"server": "nexus-native", "name": "git_manage", "tool_id": "git_manage",
+         "inputSchema": {"type": "object"}},
+        {"server": "my-server", "name": "search", "tool_id": "search",
+         "inputSchema": {"type": "object"}},
+    ])
+    names = {item["function"]["name"] for item in schemas}
+    assert "git_manage" in names
+    assert "mcp_my_server_search" in names
+    assert lookup["git_manage"] == "git_manage"
+    assert lookup["mcp_my_server_search"] == "search"
+
+
 # ---------------------------------------------------------------------------
 # B. Tool list stable across requests (greeting → core tools only)
 # ---------------------------------------------------------------------------
@@ -118,170 +133,6 @@ def test_all_core_tools_always_included():
     names = {t["function"]["name"] for t in selected}
     for t in core_tools:
         assert t["function"]["name"] in names
-
-
-# ---------------------------------------------------------------------------
-# C. CRLF diff and commit safety gate
-# ---------------------------------------------------------------------------
-
-@pytest.fixture()
-def git_repo(tmp_path, monkeypatch):
-    """Create a minimal git repo that the tool can operate on."""
-    import agent_backend.app.tools.lib.utils.support as support
-    monkeypatch.setattr(support, "ROOT", tmp_path)
-    repo = tmp_path
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
-    return repo
-
-
-def _write_and_stage(repo: Path, filename: str, content: str | bytes) -> None:
-    path = repo / filename
-    if isinstance(content, bytes):
-        path.write_bytes(content)
-    else:
-        path.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "add", filename], cwd=repo, check=True, capture_output=True)
-
-
-def test_diff_cap_is_256kb(git_repo):
-    """Diff subprocess cap must be 256 KB so large files are not silently truncated."""
-    # Read the constant from the source rather than import to avoid side-effects.
-    source = Path("agent_backend/app/tools/lib/git_management/git_manage/git_manage.py").read_text()
-    assert "256 * 1024" in source or "262144" in source, (
-        "_diff_max_bytes must be 256*1024 (262144)"
-    )
-
-
-def test_crlf_only_file_replaced_with_notice(git_repo):
-    """A file whose only change is LF→CRLF must appear as a one-line notice, not a full hunk."""
-    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
-
-    # Commit a plain LF file
-    lf_content = "line one\nline two\nline three\n"
-    (git_repo / "sample.txt").write_text(lf_content, encoding="utf-8")
-    subprocess.run(["git", "add", "sample.txt"], cwd=git_repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "add sample"], cwd=git_repo, check=True, capture_output=True)
-
-    # Replace with CRLF-only version (stage the change)
-    crlf_content = lf_content.replace("\n", "\r\n").encode("utf-8")
-    (git_repo / "sample.txt").write_bytes(crlf_content)
-    subprocess.run(["git", "add", "sample.txt"], cwd=git_repo, check=True, capture_output=True)
-
-    result = git_manage(action="diff", mode="staged")
-
-    stdout = result.get("stdout", "")
-    # Should NOT contain the raw diff hunks for the CRLF file
-    assert "@@" not in stdout or "sample.txt: line-ending" in stdout
-    # Should mention the CRLF notice
-    assert "line-ending" in stdout or result.get("crlf_only_files")
-    if result.get("crlf_only_files"):
-        assert "sample.txt" in result["crlf_only_files"]
-
-
-def test_truncated_files_populated_for_crlf_only(git_repo):
-    """truncated_files must list files that only have CRLF changes."""
-    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
-
-    lf_content = "\n".join(f"line {i}" for i in range(50)) + "\n"
-    (git_repo / "eol_file.txt").write_text(lf_content, encoding="utf-8")
-    subprocess.run(["git", "add", "eol_file.txt"], cwd=git_repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "baseline"], cwd=git_repo, check=True, capture_output=True)
-
-    crlf = lf_content.replace("\n", "\r\n").encode("utf-8")
-    (git_repo / "eol_file.txt").write_bytes(crlf)
-    subprocess.run(["git", "add", "eol_file.txt"], cwd=git_repo, check=True, capture_output=True)
-
-    result = git_manage(action="diff", mode="staged")
-    truncated = result.get("truncated_files", [])
-    assert "eol_file.txt" in truncated
-
-
-def test_commit_safety_gate_blocks_crlf_only_staged_files(git_repo):
-    """commit with stage_all=True must return error_code=unreviewed_truncated_files for CRLF-only staged files."""
-    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
-
-    # Baseline commit
-    lf_content = "alpha\nbeta\ngamma\n"
-    (git_repo / "crlf_test.txt").write_text(lf_content, encoding="utf-8")
-    subprocess.run(["git", "add", "crlf_test.txt"], cwd=git_repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "baseline"], cwd=git_repo, check=True, capture_output=True)
-
-    # Stage a CRLF-only change
-    crlf = lf_content.replace("\n", "\r\n").encode("utf-8")
-    (git_repo / "crlf_test.txt").write_bytes(crlf)
-    subprocess.run(["git", "add", "crlf_test.txt"], cwd=git_repo, check=True, capture_output=True)
-
-    result = git_manage(action="commit", stage_all=True, message="add whitespace changes")
-    assert result.get("error_code") == "unreviewed_truncated_files"
-    assert "crlf_test.txt" in result.get("truncated_files", [])
-
-
-def test_real_changes_not_blocked_by_commit_safety_gate(git_repo):
-    """Files with real content changes must pass the commit safety gate."""
-    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
-
-    (git_repo / "real.txt").write_text("original content\n", encoding="utf-8")
-    subprocess.run(["git", "add", "real.txt"], cwd=git_repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "baseline"], cwd=git_repo, check=True, capture_output=True)
-
-    (git_repo / "real.txt").write_text("changed content\n", encoding="utf-8")
-    subprocess.run(["git", "add", "real.txt"], cwd=git_repo, check=True, capture_output=True)
-
-    result = git_manage(action="commit", stage_all=True, message="update real content")
-    assert result.get("error_code") != "unreviewed_truncated_files"
-    assert result.get("exit_code") == 0
-
-
-# ---------------------------------------------------------------------------
-# D. Parallel git batch detection: _last_msg_is_git_tool
-# ---------------------------------------------------------------------------
-
-def test_parallel_git_batch_detection_sets_flag(monkeypatch):
-    """git_state must be suppressed when git_manage is in a parallel trailing batch."""
-    captured: list[dict] = []
-
-    def _fake_completion(**kwargs) -> dict:
-        captured.append(kwargs)
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop, "completion", _fake_completion)
-
-    # Build a conversation where the trailing tool batch has BOTH git_manage AND
-    # another tool, with git_manage NOT being the very last tool message.
-    git_call_id = "g1"
-    ctx_call_id = "c1"
-    history = [
-        {"role": "user", "content": "commit all"},
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {"id": git_call_id, "type": "function",
-                 "function": {"name": "git_manage", "arguments": json.dumps({"action": "diff"})}},
-                {"id": ctx_call_id, "type": "function",
-                 "function": {"name": "update_task_context", "arguments": json.dumps({"content": {"goal": "test"}})}},
-            ],
-        },
-        {"role": "tool", "tool_call_id": git_call_id, "content": json.dumps({"git_state": "clean"})},
-        {"role": "tool", "tool_call_id": ctx_call_id, "content": json.dumps({"ok": True})},
-    ]
-
-    result = run_agent_loop(
-        prompt="commit all",
-        history=history,
-        task_context={"git_state": "some git state", "goal": "test"},
-    )
-    assert result["status"] == "completed"
-
-    # The system messages in the last completion call must NOT include git_state
-    if captured:
-        last_messages = captured[-1]["messages"]
-        combined_content = " ".join(
-            str(m.get("content", "")) for m in last_messages
-            if isinstance(m, dict) and m.get("role") == "system"
-        )
-        assert "git_state" not in combined_content
 
 
 # ---------------------------------------------------------------------------

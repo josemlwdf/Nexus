@@ -788,13 +788,15 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     )
     assert result["status"] == "completed"
     tools = observed["tools"]
-    assert [item["function"]["name"] for item in tools] == [
-        "get_capabilities",
-        "manage_execution_registry",
-        "spawn_subagent",
-    ]
-    assert tools[-2]["function"]["parameters"]["required"] == ["action"]
-    registry_properties = tools[-2]["function"]["parameters"]["properties"]
+    tool_names = [item["function"]["name"] for item in tools]
+    # Core parent-agent tools must be present (additional builtins like git_manage
+    # and update_task_context are also included but not checked here)
+    assert "get_capabilities" in tool_names
+    assert "manage_execution_registry" in tool_names
+    assert "spawn_subagent" in tool_names
+    registry_tool = next(t for t in tools if t["function"]["name"] == "manage_execution_registry")
+    assert registry_tool["function"]["parameters"]["required"] == ["action"]
+    registry_properties = registry_tool["function"]["parameters"]["properties"]
     assert "conversation_id" not in registry_properties
     assert registry_properties["id"]["type"] == "integer"
     assert "task" in registry_properties
@@ -809,7 +811,8 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     assert check_schema["required"] == ["passed", "evidence"]
     assert check_schema["properties"]["passed"]["type"] == "boolean"
     assert check_schema["properties"]["evidence"]["type"] == "string"
-    assert tools[-1]["function"]["parameters"]["required"] == [
+    spawn_tool = next(t for t in tools if t["function"]["name"] == "spawn_subagent")
+    assert spawn_tool["function"]["parameters"]["required"] == [
         "goal",
         "categories",
         "working_path",
@@ -817,7 +820,7 @@ def test_parent_agent_exposes_native_mcp_and_spawn_tools(monkeypatch) -> None:
     ]
     assert (
         "enum"
-        not in tools[-1]["function"]["parameters"]["properties"]["categories"]["items"]
+        not in spawn_tool["function"]["parameters"]["properties"]["categories"]["items"]
     )
 
 def test_registry_tool_rejects_wrong_conversation_id(monkeypatch) -> None:
@@ -1614,7 +1617,9 @@ def test_task_context_tool_appears_after_execution_outcome(monkeypatch) -> None:
     )
 
     assert result["status"] == "completed"
-    assert "update_task_context" not in requests[0]
+    # update_task_context is now always present for KV-cache stability;
+    # premature calls are rejected via a runtime guard, not by hiding the tool
+    assert "update_task_context" in requests[0]
     assert "update_task_context" in requests[1]
 
 def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) -> None:
@@ -1676,13 +1681,13 @@ def test_run_agent_loop_sends_each_server_tool_in_provider_order(monkeypatch) ->
 
     assert result["status"] == "completed"
     functions: list = [item["function"]["name"] for item in observed["tools"]]
-    assert functions == [
-        "get_capabilities",
-        "manage_execution_registry",
-        "spawn_subagent",
-    ]
-    assert observed["tools"][-2]["function"]["name"] == "manage_execution_registry"
-    assert observed["tools"][-2]["function"]["parameters"]["required"] == ["action"]
+    # Core parent-agent tools must all be present (additional builtins like git_manage
+    # and update_task_context are also included for KV-cache stability)
+    assert "get_capabilities" in functions
+    assert "manage_execution_registry" in functions
+    assert "spawn_subagent" in functions
+    registry_tool = next(t for t in observed["tools"] if t["function"]["name"] == "manage_execution_registry")
+    assert registry_tool["function"]["parameters"]["required"] == ["action"]
     assert len(tool_calls) == 1
     assert tool_calls[0][0] == "get_capabilities"
 
@@ -1722,10 +1727,11 @@ def test_provider_schemas_compact_titles_without_losing_validation() -> None:
         },
     ]
     definitions, _ = _to_litellm_tool_schemas(schemas)
-    assert len(definitions) == 4
+    assert len(definitions) == 5
     assert {item["function"]["name"] for item in definitions} == {
         "ask_question",
         "update_task_context",
+        "git_manage",
         "get_capabilities",
         "get_tool_details",
     }

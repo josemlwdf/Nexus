@@ -1,0 +1,285 @@
+"""Tests for the git_manage native tool — CRLF safety, diff caps, status format, and dispatch."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import agent_backend.app.agent.loop as agent_loop
+from agent_backend.app.agent.loop import run_agent_loop
+from agent_backend.app.agent.native_tool_client import NativeToolClient
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and helpers
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def git_repo(tmp_path, monkeypatch):
+    """Create a minimal git repo that the tool can operate on."""
+    import agent_backend.app.tools.lib.utils.support as support
+    monkeypatch.setattr(support, "ROOT", tmp_path)
+    repo = tmp_path
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True, capture_output=True)
+    return repo
+
+
+def _write_and_stage(repo: Path, filename: str, content: str | bytes) -> None:
+    path = repo / filename
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", filename], cwd=repo, check=True, capture_output=True)
+
+
+# ---------------------------------------------------------------------------
+# CRLF diff and commit safety gate
+# ---------------------------------------------------------------------------
+
+def test_diff_cap_is_256kb(git_repo):
+    """Diff subprocess cap must be 256 KB so large files are not silently truncated."""
+    source = Path("agent_backend/app/tools/lib/git_management/git_manage/git_manage.py").read_text()
+    assert "256 * 1024" in source or "262144" in source, (
+        "_diff_max_bytes must be 256*1024 (262144)"
+    )
+
+
+def test_crlf_only_file_replaced_with_notice(git_repo):
+    """A file whose only change is LF→CRLF must appear as a one-line notice, not a full hunk."""
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    lf_content = "line one\nline two\nline three\n"
+    (git_repo / "sample.txt").write_text(lf_content, encoding="utf-8")
+    subprocess.run(["git", "add", "sample.txt"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add sample"], cwd=git_repo, check=True, capture_output=True)
+
+    crlf_content = lf_content.replace("\n", "\r\n").encode("utf-8")
+    (git_repo / "sample.txt").write_bytes(crlf_content)
+    subprocess.run(["git", "add", "sample.txt"], cwd=git_repo, check=True, capture_output=True)
+
+    result = git_manage(action="diff", mode="staged")
+
+    stdout = result.get("stdout", "")
+    assert "@@" not in stdout or "sample.txt: line-ending" in stdout
+    assert "line-ending" in stdout or result.get("crlf_only_files")
+    if result.get("crlf_only_files"):
+        assert "sample.txt" in result["crlf_only_files"]
+
+
+def test_crlf_only_files_not_in_truncated_files(git_repo):
+    """CRLF-only files must appear in crlf_only_files, not truncated_files."""
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    lf_content = "\n".join(f"line {i}" for i in range(50)) + "\n"
+    (git_repo / "eol_file.txt").write_text(lf_content, encoding="utf-8")
+    subprocess.run(["git", "add", "eol_file.txt"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "baseline"], cwd=git_repo, check=True, capture_output=True)
+
+    crlf = lf_content.replace("\n", "\r\n").encode("utf-8")
+    (git_repo / "eol_file.txt").write_bytes(crlf)
+    subprocess.run(["git", "add", "eol_file.txt"], cwd=git_repo, check=True, capture_output=True)
+
+    result = git_manage(action="diff", mode="staged")
+    # CRLF-only files belong in crlf_only_files, not truncated_files
+    assert "eol_file.txt" in result.get("crlf_only_files", [])
+    assert "eol_file.txt" not in result.get("truncated_files", [])
+
+
+def test_commit_safety_gate_blocks_crlf_only_staged_files(git_repo):
+    """commit with stage_all=True must return error_code=unreviewed_truncated_files for CRLF-only staged files."""
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    lf_content = "alpha\nbeta\ngamma\n"
+    (git_repo / "crlf_test.txt").write_text(lf_content, encoding="utf-8")
+    subprocess.run(["git", "add", "crlf_test.txt"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "baseline"], cwd=git_repo, check=True, capture_output=True)
+
+    crlf = lf_content.replace("\n", "\r\n").encode("utf-8")
+    (git_repo / "crlf_test.txt").write_bytes(crlf)
+    subprocess.run(["git", "add", "crlf_test.txt"], cwd=git_repo, check=True, capture_output=True)
+
+    result = git_manage(action="commit", stage_all=True, message="add whitespace changes")
+    assert result.get("error_code") == "unreviewed_truncated_files"
+    assert "crlf_test.txt" in result.get("truncated_files", [])
+
+
+def test_real_changes_not_blocked_by_commit_safety_gate(git_repo):
+    """Files with real content changes must pass the commit safety gate."""
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    (git_repo / "real.txt").write_text("original content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "real.txt"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "baseline"], cwd=git_repo, check=True, capture_output=True)
+
+    (git_repo / "real.txt").write_text("changed content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "real.txt"], cwd=git_repo, check=True, capture_output=True)
+
+    result = git_manage(action="commit", stage_all=True, message="update real content")
+    assert result.get("error_code") != "unreviewed_truncated_files"
+    assert result.get("exit_code") == 0
+
+
+# ---------------------------------------------------------------------------
+# Parallel git batch detection
+# ---------------------------------------------------------------------------
+
+def test_parallel_git_batch_detection_sets_flag(monkeypatch):
+    """git_state must be suppressed when git_manage is in a parallel trailing batch."""
+    captured: list[dict] = []
+
+    def _fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(agent_loop, "completion", _fake_completion)
+
+    git_call_id = "g1"
+    ctx_call_id = "c1"
+    history = [
+        {"role": "user", "content": "commit all"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": git_call_id, "type": "function",
+                 "function": {"name": "git_manage", "arguments": json.dumps({"action": "diff"})}},
+                {"id": ctx_call_id, "type": "function",
+                 "function": {"name": "update_task_context", "arguments": json.dumps({"content": {"goal": "test"}})}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": git_call_id, "content": json.dumps({"git_state": "clean"})},
+        {"role": "tool", "tool_call_id": ctx_call_id, "content": json.dumps({"ok": True})},
+    ]
+
+    result = run_agent_loop(
+        prompt="commit all",
+        history=history,
+        task_context={"git_state": "some git state", "goal": "test"},
+    )
+    assert result["status"] == "completed"
+
+    if captured:
+        last_messages = captured[-1]["messages"]
+        combined_content = " ".join(
+            str(m.get("content", "")) for m in last_messages
+            if isinstance(m, dict) and m.get("role") == "system"
+        )
+        assert "git_state" not in combined_content
+
+
+# ---------------------------------------------------------------------------
+# Input validation
+# ---------------------------------------------------------------------------
+
+def test_native_value_error_keeps_structured_commit_guidance(tmp_path) -> None:
+    client = NativeToolClient(str(tmp_path))
+    result = client.call_tool(
+        "git_manage", {"action": "commit", "message": "commit these changes"}
+    )
+    assert result["error_code"] == "invalid_argument"
+    assert "word 'commit'" in result["message"]
+    assert "imperative summary" in result["hint"]
+    assert result["parameter_schema"]["type"] == "object"
+
+    schema_error = client.call_tool("git_manage", {"action": "not-an-action"})
+    assert schema_error["error_code"] == "invalid_argument"
+    assert schema_error["message"]
+    assert schema_error["parameter_schema"]["properties"]
+
+
+# ---------------------------------------------------------------------------
+# Status format
+# ---------------------------------------------------------------------------
+
+def test_git_status_is_compact_and_keeps_labeled_change_categories(tmp_path) -> None:
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    (tmp_path / "tracked.txt").write_text("base\n")
+    (tmp_path / "deleted.txt").write_text("base\n")
+    (tmp_path / "staged.txt").write_text("base\n")
+    git("add", ".")
+    git("commit", "-m", "initial")
+    (tmp_path / "tracked.txt").write_text("changed\n")
+    (tmp_path / "deleted.txt").unlink()
+    (tmp_path / "staged.txt").write_text("staged change\n")
+    git("add", "staged.txt")
+    (tmp_path / "new.txt").write_text("untracked\n")
+
+    result = NativeToolClient(str(tmp_path)).call_tool("git_manage", {"action": "status"})
+    assert result["staged"] == ["staged.txt"]
+    assert result["modified"] == ["tracked.txt"]
+    assert result["deleted"] == ["deleted.txt"]
+    assert result["untracked_files"] == ["new.txt"]
+    assert "_porcelain_v2" not in result and "working_tree" not in result
+    assert result["git_state"]["working_tree_clean"] is False
+    assert result["git_state"]["branch"]
+
+
+# ---------------------------------------------------------------------------
+# Capability-triggered dispatch
+# ---------------------------------------------------------------------------
+
+def test_capability_then_discovered_git_call_dispatches_on_next_request(monkeypatch) -> None:
+    client = NativeToolClient(str(Path.cwd()))
+    history = [
+        {"role": "user", "content": "Check the repository status."},
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "cap-call",
+                "type": "function",
+                "function": {
+                    "name": "mcp_nexus_native_get_capabilities",
+                    "arguments": "{}",
+                },
+            }],
+        },
+        {"role": "tool", "tool_call_id": "cap-call", "content": "{}"},
+    ]
+    requests = []
+    calls = []
+
+    def completion(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "git-call",
+                    "type": "function",
+                    "function": {
+                        "name": "git_manage",
+                        "arguments": json.dumps({"action": "status"}),
+                    },
+                }],
+            }}]}
+        return {"choices": [{"message": {"content": "Status checked."}}]}
+
+    def dispatch(name, arguments):
+        calls.append((name, arguments))
+        return client.call_tool(name, arguments)
+
+    monkeypatch.setattr(agent_loop, "completion", completion)
+    result = agent_loop.run_agent_loop(
+        prompt="Check the repository status.",
+        history=history,
+        mode="agent",
+        is_parent_agent=True,
+        mcp_tool_schemas=client.tool_schemas(history),
+        tool_executor=dispatch,
+    )
+    assert result["status"] == "completed"
+    assert "git_manage" in {
+        tool["function"]["name"] for tool in requests[0]["tools"]
+    }
+    assert calls == [("git_manage", {"action": "status"})]

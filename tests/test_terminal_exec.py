@@ -1,4 +1,4 @@
-"""Regression coverage for diagnostic commands that hang in the MCP server."""
+"""Tests for the terminal_exec native tool — MCP timeout bounding."""
 
 from __future__ import annotations
 

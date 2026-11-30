@@ -359,7 +359,7 @@ def compact_if_needed(
     agent_prompt: str = "",
     tool_result_preview_chars: int = 8000,
     effective_request_limit: int | None = None,
-    compaction_trigger_ratio: float = 0.6,
+    compaction_trigger_ratio: float = 0.8,
 ) -> tuple[dict[str, Any], int]:
     """Summarize the transcript in bounded chunks using the configured provider sequence."""
     current_context = normalize_context(context)

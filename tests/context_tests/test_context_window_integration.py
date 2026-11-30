@@ -463,10 +463,10 @@ class TestCompactionTriggerRatio:
         # effective_limit = min(context_window=128000, model_budget=30000) = 30000
         assert captured.get("effective_request_limit") == 30000
 
-    def test_trigger_ratio_050_fires_earlier_than_060(
+    def test_trigger_ratio_050_fires_earlier_than_080(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A ratio of 0.5 produces a lower trigger threshold than 0.6."""
+        """A ratio of 0.5 produces a lower trigger threshold than 0.8."""
         from agent_backend.app.agent import context as ctx_module
 
         def _run_for_ratio(ratio: float) -> int:
@@ -505,9 +505,9 @@ class TestCompactionTriggerRatio:
             return int(limit * ratio)
 
         trigger_at_50 = _run_for_ratio(0.5)
-        trigger_at_60 = _run_for_ratio(0.6)
-        # trigger at ratio=0.5 must be lower than trigger at ratio=0.6
-        assert trigger_at_50 < trigger_at_60
+        trigger_at_80 = _run_for_ratio(0.8)
+        # trigger at ratio=0.5 must be lower than trigger at ratio=0.8
+        assert trigger_at_50 < trigger_at_80
 
     def test_compaction_trigger_ratio_configurable_per_call(
         self, monkeypatch: pytest.MonkeyPatch

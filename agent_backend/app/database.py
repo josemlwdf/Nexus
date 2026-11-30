@@ -403,6 +403,25 @@ def _tool_usage_new_events_only(
     return {**message, "events": new_events}
 
 
+def _stable_message_key(index: int, message: dict) -> str:
+    """Build a compact, stable idempotency key for a history message."""
+    import hashlib
+    role = message.get("role", "")
+    if role == "tool":
+        tcid = str(message.get("tool_call_id") or "")
+        return f"history:{index}:tool:{tcid}"
+    if role == "assistant" and message.get("tool_calls"):
+        ids = ",".join(
+            str(c.get("id", "")) for c in (message.get("tool_calls") or [])
+        )
+        return f"history:{index}:assistant_calls:{ids}"
+    content_raw = json.dumps(
+        message.get("content", ""), sort_keys=True, ensure_ascii=False
+    ).encode()
+    content_hash = hashlib.sha256(content_raw).hexdigest()[:12]
+    return f"history:{index}:{role}:{content_hash}"
+
+
 def _sync_history_events_conn(
     conn: sqlite3.Connection, job_id: str, history: list[Any], source: str = "runtime"
 ) -> list[int]:
@@ -478,7 +497,7 @@ def _sync_history_events_conn(
                 _event_type_for_message(message),
                 {"message": payload_message},
                 source,
-                event_key=f"history:{index}:{json.dumps(message, sort_keys=True, ensure_ascii=False)}",
+                event_key=_stable_message_key(index, message),
             )
         )
     return ids

@@ -1,8 +1,7 @@
-"""Live integration check for configured providers using a discovered MCP tool.
+"""Tests for the list_dir native tool — live integration check with configured providers.
 
 Run explicitly with ``$env:NEXUS_RUN_LLM_TOOL_INTEGRATION='1'; pytest -q
-tests/test_configured_llm_list_dir_integration.py``. This makes real requests
-to the providers in the active Nexus config.
+tests/test_list_dir.py``. This makes real requests to the providers in the active Nexus config.
 """
 
 from __future__ import annotations
