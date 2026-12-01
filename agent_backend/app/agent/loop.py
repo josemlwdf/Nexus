@@ -58,7 +58,6 @@ from .native_tool_registry import (
     SPAWN_SUBAGENT_TOOL_NAME,
     SPAWN_SUBAGENT_TOOL_SCHEMA,
     TASK_CONTEXT_TOOL_NAME,
-    THINKING_LEVEL_TOOL_NAME,
 )
 from .tool_names import (
     DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS,
@@ -855,10 +854,52 @@ _PROVIDER_MESSAGE_FIELDS = {
     "refusal",
 }
 
+_GIT_MANAGE_DIFF_MAX_CHARS = 24 * 1024   # 24 KB for git_manage diff results
+_DEFAULT_TOOL_MAX_CHARS = 8 * 1024        # 8 KB for all other tool results
+
+
+def _limit_tool_result_at_ingestion(
+    result_content: str,
+    *,
+    tool_name: str = "",
+    tool_arguments: dict | None = None,
+    call_id: str = "",
+    session_workspace: str | None = None,
+) -> str:
+    """Apply per-tool size limits when a tool result is first added to messages[].
+
+    Once returned, the caller appends the result verbatim and must never mutate it.
+    Oversized content is written to a scratchpad file so the model can retrieve it.
+    """
+    is_git_diff = (
+        tool_name in {"git_manage", "mcp_nexus_native_git_manage"}
+        and isinstance(tool_arguments, dict)
+        and tool_arguments.get("action") == "diff"
+    )
+    max_chars = _GIT_MANAGE_DIFF_MAX_CHARS if is_git_diff else _DEFAULT_TOOL_MAX_CHARS
+    if len(result_content) <= max_chars:
+        return result_content
+
+    scratchpad_ref = ""
+    if session_workspace and call_id:
+        import os as _os
+        scratchpad_dir = _os.path.join(session_workspace, "scratchpads")
+        _os.makedirs(scratchpad_dir, exist_ok=True)
+        scratchpad_path = _os.path.join(scratchpad_dir, f"{call_id}.txt")
+        try:
+            with open(scratchpad_path, "w", encoding="utf-8") as _f:
+                _f.write(result_content)
+            scratchpad_ref = f"\n[Full output ({len(result_content)} chars) saved to scratchpads/{call_id}.txt]"
+        except OSError:
+            pass
+
+    return result_content[:max_chars] + scratchpad_ref + "\n... [tool output truncated at ingestion]"
+
+
 def _provider_messages(
     messages: list[dict[str, Any]],
     *,
-    tool_result_preview_chars: int = 8000,
+    tool_result_preview_chars: int = _GIT_MANAGE_DIFF_MAX_CHARS,
 ) -> list[dict[str, Any]]:
     """Strip persisted UI and app metadata before sending a provider request.
 
@@ -866,29 +907,11 @@ def _provider_messages(
     prefix. Persisted fields such as ``model`` and ``system_type`` are not part
     of the chat message protocol and can both break gateways and change cache
     keys, so only standard message fields are sent.
-    """
-    # Identify active-turn tool results: tool messages from the last assistant
-    # tool-call batch not yet followed by a final assistant text reply.
-    # These must be passed to the model in full — do not truncate them.
-    active_tool_ids: set[str] = set()
-    for _msg in reversed(messages):
-        if not isinstance(_msg, dict) or _msg.get("system_type") == "tool_usage":
-            continue
-        _role = _msg.get("role")
-        if _role == "assistant":
-            if not _msg.get("tool_calls") and not _msg.get("function_call"):
-                # Completed assistant text reply → no active pending batch
-                break
-            # Tool-calling assistant turn at the tail → its calls are active
-            for _call in (_msg.get("tool_calls") or []):
-                if isinstance(_call, dict) and _call.get("id"):
-                    active_tool_ids.add(str(_call["id"]))
-            break
-        elif _role in ("tool", "system"):
-            continue
-        else:
-            break
 
+    Tool results are bounded at ingestion time before being stored in messages[].
+    _provider_messages applies a consistent bound on every request so messages
+    remain byte-identical across subsequent provider calls.
+    """
     provider_messages: list[dict[str, Any]] = []
     seen_conversation: bool = False
     for message in messages:
@@ -905,18 +928,14 @@ def _provider_messages(
         if role == "tool":
             content = provider_message.get("content")
             if content is not None:
-                tcid = str(provider_message.get("tool_call_id") or "")
-                if tcid not in active_tool_ids:
-                    from .context import bounded_tool_result_preview
+                from .context import bounded_tool_result_preview
 
-                    bounded = bounded_tool_result_preview(
-                        content,
-                        tool_result_preview_chars,
-                        event_id=provider_message.get("tool_call_id"),
-                    )
-                    provider_message["content"] = _message_content_to_text(bounded)
-                else:
-                    provider_message["content"] = _message_content_to_text(content)
+                bounded = bounded_tool_result_preview(
+                    content,
+                    tool_result_preview_chars,
+                    event_id=provider_message.get("tool_call_id"),
+                )
+                provider_message["content"] = _message_content_to_text(bounded)
         # Non-leading system messages (events/feedback inserted after conversation has begun)
         # break strict user/assistant alternating providers like Gemini and Anthropic.
         # Normalize them to user messages with a [System] prefix so they are valid turns.
@@ -2529,6 +2548,11 @@ def _maybe_auto_record_context(
             return None
         error_msg = str(
             result.get("error") or result.get("message")
+            or (
+                str(result.get("stderr") or "").strip()
+                if result.get("exit_code") not in (None, 0)
+                else ""
+            )
             or (f"{result.get('error_code')}: {result.get('hint', '')}" if result.get("error_code") else "")
             or ""
         )
@@ -2712,7 +2736,7 @@ def run_agent_loop(
     context_budget_tokens: int = 20000,
     model_request_budget_tokens: int | None = None,
     compaction_request_budget_tokens: int | None = None,
-    tool_result_preview_chars: int = 8000,
+    tool_result_preview_chars: int = _GIT_MANAGE_DIFF_MAX_CHARS,
     task_context_budget_tokens: int = 4000,
     session_context_budget_tokens: int = 2000,
     agent_prompt: str = "",
@@ -2747,6 +2771,18 @@ def run_agent_loop(
 
     active_context = normalize_context(task_context)
     active_checkpoint = context_checkpoint
+    # Initialize goal from the incoming prompt when the previous turn left it empty
+    # (e.g., the session started with a greeting fast-path like "hi").
+    _GREETING_TOKENS = frozenset({
+        "hi", "hello", "hey", "howdy", "yo", "sup", "hiya",
+        "thanks", "thank", "ok", "okay", "cool", "great", "good",
+    })
+    if not active_context.get("goal") and prompt and prompt.strip() and context_updater is not None:
+        _prompt_tokens = set(prompt.strip().lower().split())
+        _is_pure_greeting = bool(_prompt_tokens) and _prompt_tokens.issubset(_GREETING_TOKENS)
+        if not _is_pure_greeting:
+            active_context["goal"] = prompt.strip()
+            context_updater(active_context, active_checkpoint)
     stale_goal_warning_cleared: bool = False
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
     # Detect whether git_manage is available so TASK CONTEXT MANAGEMENT is kept
@@ -2900,20 +2936,6 @@ def run_agent_loop(
     if mode == "plan" and mode_change_callback is not None:
         litellm_tools.append(mode_tool)
         tool_lookup[CHANGE_MODE_TOOL_NAME] = CHANGE_MODE_TOOL_NAME
-    if thinking_level_updater is not None and mode in {"agent", "plan"}:
-        litellm_tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": THINKING_LEVEL_TOOL_NAME,
-                    "description": "Set reasoning effort for subsequent main-agent model requests. Use default to reset to the provider default.",
-                    "parameters": deepcopy(
-                        NATIVE_TOOL_REGISTRY[THINKING_LEVEL_TOOL_NAME]["schema"]
-                    ),
-                },
-            }
-        )
-        tool_lookup[THINKING_LEVEL_TOOL_NAME] = THINKING_LEVEL_TOOL_NAME
     if is_parent_agent and mode == "multiagent":
         litellm_tools.append(
             {
@@ -3039,7 +3061,7 @@ def run_agent_loop(
     _meta_outcome_names_init = {
         TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
         "get_capabilities", "get_tool_details", "search_repository",
-        CHANGE_MODE_TOOL_NAME, THINKING_LEVEL_TOOL_NAME,
+        CHANGE_MODE_TOOL_NAME,
         EXECUTION_REGISTRY_TOOL_NAME,
     }
     for _init_msg in messages:
@@ -3063,7 +3085,7 @@ def run_agent_loop(
             is_meta_outcome = outcome_name in {
                 TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
                 "get_capabilities", "get_tool_details", "search_repository",
-                CHANGE_MODE_TOOL_NAME, THINKING_LEVEL_TOOL_NAME,
+                CHANGE_MODE_TOOL_NAME,
                 EXECUTION_REGISTRY_TOOL_NAME,
             }
             if any(name in outcome_name for name in (
@@ -3375,6 +3397,14 @@ def run_agent_loop(
                     )
                     completion_kwargs["messages"] = request_messages
                     def _auto_effort() -> str:
+                        # Escalate to high on any active tool failure
+                        if _active_failed_tool_operations(messages):
+                            return "high"
+                        # Escalate to high when many files have been modified
+                        _files_changed = active_context.get("files_changed") if active_context else None
+                        if isinstance(_files_changed, list) and len(_files_changed) > 5:
+                            return "high"
+                        # Trivial turn: short non-action message with no prior tool use
                         _latest_user_content = next(
                             (m.get("content", "") for m in reversed(messages)
                              if isinstance(m, dict) and m.get("role") == "user"),
@@ -3400,10 +3430,8 @@ def run_agent_loop(
 
                     if thinking_level == "none":
                         completion_kwargs["think"] = False
-                    elif is_parent_agent:
+                    else:
                         completion_kwargs["reasoning_effort"] = thinking_level or _auto_effort()
-                    elif thinking_level:
-                        completion_kwargs["reasoning_effort"] = thinking_level
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -3815,46 +3843,6 @@ def run_agent_loop(
                                 "name": raw_name,
                                 "failed": True,
                             })
-                            continue
-                        if raw_name == THINKING_LEVEL_TOOL_NAME:
-                            if (
-                                mode not in {"agent", "plan"}
-                                or thinking_level_updater is None
-                            ):
-                                raise ValueError(
-                                    "set_thinking_level is available only to root Agent and Plan conversations"
-                                )
-                            level = args.get("level")
-                            if level not in {
-                                "none",
-                                "low",
-                                "medium",
-                                "high",
-                            }:
-                                raise ValueError(
-                                    "level must be none, low, medium, or high"
-                                )
-                            thinking_level_updater(level)
-                            thinking_level = level
-                            result: dict = {
-                                "thinking_level": level,
-                                "applies_to": "subsequent model requests",
-                            }
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.get("id"),
-                                    "content": _message_content_to_text(result),
-                                }
-                            )
-                            _append_tool_usage_event(messages, call, result)
-                            record_progress(
-                                {
-                                    "type": "tool_outcome",
-                                    "name": raw_name,
-                                    "failed": False,
-                                }
-                            )
                             continue
                         if raw_name == QUESTION_TOOL_NAME:
                             question = validate_question_arguments(args)

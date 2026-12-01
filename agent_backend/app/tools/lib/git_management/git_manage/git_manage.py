@@ -1706,12 +1706,34 @@ def git_manage(
                     [git, "diff", "--cached", "--name-status"],
                     cwd=selected_path,
                 )
-                _added_files: set[str] = set()
+                _non_modify_files: set[str] = set()
                 if _chk_name_status.get("exit_code") == 0:
                     for _ns_line in (_chk_name_status.get("stdout") or "").splitlines():
-                        if _ns_line.startswith("A\t"):
-                            _added_files.add(_ns_line[2:].strip())
-                _crlf_staged = sorted((_all_staged - _real_changed) - _added_files)
+                        _ns_line = _ns_line.strip()
+                        if not _ns_line:
+                            continue
+                        _status_code = _ns_line[0]
+                        # Exclude Added, Deleted, Renamed, Copied, Type-changed —
+                        # only Modified files with zero numstat counts are CRLF-only candidates.
+                        if _status_code in ("A", "D", "R", "C", "T"):
+                            _parts = _ns_line.split("\t")
+                            if len(_parts) >= 2:
+                                _non_modify_files.add(_parts[-1].strip())
+                _crlf_staged = sorted((_all_staged - _real_changed) - _non_modify_files)
+                # Also exclude mode-only changes (e.g., 100755 → 100644) from CRLF-only set
+                _chk_summary = run_process(
+                    [git, "diff", "--cached", "--summary"],
+                    cwd=selected_path,
+                )
+                if _chk_summary.get("exit_code") == 0:
+                    _mode_only_files: set[str] = set()
+                    for _sum_line in (_chk_summary.get("stdout") or "").splitlines():
+                        if "mode change" in _sum_line.lower():
+                            _sum_parts = _sum_line.strip().split()
+                            if _sum_parts:
+                                _mode_only_files.add(_sum_parts[-1])
+                    if _mode_only_files:
+                        _crlf_staged = sorted(set(_crlf_staged) - _mode_only_files)
                 if _crlf_staged and not diff_reviewed:
                     # Atomic: undo staging before returning so the index is unchanged.
                     _restore = run_process([git, "restore", "--staged", "."], cwd=selected_path)
@@ -1781,12 +1803,12 @@ def git_manage(
             # Split budget evenly so combined output stays within _diff_max_bytes.
             _half_max = _diff_max_bytes // 2
             staged = run_process(
-                [git, "diff", "--cached", "--stat", "-p", "--ignore-cr-at-eol", *_name_args_base],
+                [git, "diff", "--cached", "--stat", "-p", "--ignore-cr-at-eol", "--diff-filter=d", *_name_args_base],
                 cwd=selected_path,
                 max_output_bytes=_half_max,
             )
             unstaged = run_process(
-                [git, "diff", "--stat", "-p", "--ignore-cr-at-eol", *_name_args_base],
+                [git, "diff", "--stat", "-p", "--ignore-cr-at-eol", "--diff-filter=d", *_name_args_base],
                 cwd=selected_path,
                 max_output_bytes=_half_max,
             )
@@ -1804,7 +1826,7 @@ def git_manage(
                 stat_lines.append("unstaged:\n" + _unstaged_stat)
         else:
             result = run_process(
-                [git, action, "--stat", "-p", "--ignore-cr-at-eol", *git_args],
+                [git, action, "--stat", "-p", "--ignore-cr-at-eol", "--diff-filter=d", *git_args],
                 cwd=selected_path,
                 max_output_bytes=_diff_max_bytes,
             )
@@ -1815,7 +1837,8 @@ def git_manage(
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
 
-        unified_diff = result.get("stdout") or ""
+        unified_diff = (result.get("stdout") or "").replace("\r\n", "\n").replace("\r", "")
+        result["stdout"] = unified_diff
 
         # --- CRLF-only detection: replace pure line-ending churn with compact notices ---
         def _split_diff_into_file_sections(raw: str) -> list[tuple[str, str]]:
@@ -1897,6 +1920,19 @@ def git_manage(
             unified_diff = _crlf_notices + unified_diff
             result["crlf_only_files"] = _crlf_only_files
 
+        # Collect pure renames for compact listing (bodies excluded by --diff-filter=d)
+        _rename_args: list[str] = []
+        if mode in ("staged", "both"):
+            _rename_args.append("--cached")
+        _rename_r = run_process(
+            [git, "diff", *_rename_args, "--diff-filter=R", "--name-status"],
+            cwd=selected_path,
+        )
+        if _rename_r.get("exit_code") == 0:
+            _rename_lines = [l.strip() for l in (_rename_r.get("stdout") or "").splitlines() if l.strip()]
+            if _rename_lines:
+                result["renames"] = _rename_lines
+
         if stat_lines:
             result["stdout"] = (
                 "=== diff --stat ===\n"
@@ -1916,20 +1952,24 @@ def git_manage(
             )
             result["stdout_truncated"] = True
 
-        # Identify files absent from the diff body (truly truncated or missing).
-        # CRLF-only files are intentionally absent; truncated files are unintentionally absent.
+        # Identify files absent from the FINAL sliced output.
+        # Re-parse the sliced stdout (not the pre-slice unified_diff) so that
+        # files cut by the 32 KB slice are correctly reported as truncated.
+        _final_stdout = result.get("stdout") or ""
+        _visible_sections = _split_diff_into_file_sections(_final_stdout)
+        _visible_paths = {p for p, _ in _visible_sections}
         _requested = set(diff_paths) if diff_paths else set()
         _absent = [
             f for f in sorted(_names_all_r_combined)
-            if f not in _file_section_paths
+            if f not in _visible_paths
             and f not in set(_crlf_only_files)
             and (not _requested or f in _requested)
         ]
-        # If stdout was truncated, the last-seen file section may be cut off too
-        if result.get("stdout_truncated") and _file_sections:
-            _last_path = _file_sections[-1][0]
-            if _last_path not in set(_crlf_only_files) and _last_path not in _absent:
-                _absent.append(_last_path)
+        # If stdout was truncated, the last visible file section may be cut off mid-content.
+        if result.get("stdout_truncated") and _visible_sections:
+            _last_visible = _visible_sections[-1][0]
+            if _last_visible not in set(_crlf_only_files) and _last_visible not in _absent:
+                _absent.append(_last_visible)
         if _absent:
             result["truncated_files"] = _absent
 
@@ -2131,8 +2171,10 @@ def git_manage(
             ]
             _verification: dict = {
                 "status": "passed",
-                "committed_files": _committed_files,
+                "committed_files_count": len(_committed_files),
             }
+            if len(_committed_files) <= 20:
+                _verification["committed_files"] = _committed_files
             result["verification"] = _verification
         except Exception as _ve:  # noqa: BLE001
             logger.warning("post-commit verification failed: %s", _ve)

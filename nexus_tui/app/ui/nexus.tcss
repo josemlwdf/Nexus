@@ -138,13 +138,6 @@ HeaderIcon {
     padding-left: 1;
 }
 
-#working-dir {
-    width: 1fr;
-    height: 1;
-    content-align: left middle;
-    color: $color-hints;
-}
-
 CommandPalette > Vertical {
     width: 80;
     max-width: 90%;
@@ -188,6 +181,16 @@ JobItem {
 JobItem.--highlight {
     border: round $color-job-highlight-border;
     background: $color-job-highlight-bg;
+}
+
+JobItem.job-active {
+    border: round $palette-gold;
+}
+
+WorkingDirHeaderItem {
+    height: 2;
+    padding: 0 1;
+    background: $color-sidebar-bg;
 }
 
 #main-pane {
@@ -234,6 +237,7 @@ JobItem.--highlight {
 
 #command-hints {
     height: 1;
+    width: 1fr;
     color: $color-hints;
 }
 
@@ -253,9 +257,9 @@ JobItem.--highlight {
 }
 
 #prompt-box {
-    height: 9;
-    min-height: 8;
-    max-height: 9;
+    height: 8;
+    min-height: 7;
+    max-height: 8;
     padding: 0;
     border: round $color-prompt-border;
     background: $color-prompt-bg;

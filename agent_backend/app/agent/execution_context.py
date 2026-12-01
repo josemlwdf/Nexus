@@ -24,7 +24,6 @@ _CORE_TOOLS = {
     "get_capabilities",
     "get_tool_details",
     "change_mode",
-    "set_thinking_level",
     "manage_execution_registry",
     "mcp_nexus_native_get_capabilities",
     "mcp_nexus_native_get_tool_details",

@@ -41,7 +41,12 @@ from .database import (
     update_model_request_usage,
     update_task_context,
 )
-from .llm import normalize_litellm_api_base, update_configured_model
+from .llm import (
+    list_available_models,
+    normalize_litellm_api_base,
+    register_model_to_config,
+    update_configured_model,
+)
 from .provider_logging import (
     provider_exception_chain,
     provider_request_context,
@@ -194,6 +199,10 @@ class JobWorkerManager:
         self.subagent_process_target = subagent_process_target
         configure_logging(config_path)
         self._responsive: set[str] = set()
+        self._autodiscovered: list[dict[str, Any]] = []
+        self._autodiscovery_lock = threading.Lock()
+        self._autodiscovery_started = False
+        self._autodiscovery_start_lock = threading.Lock()
         self._progress_queues: dict[str, list[queue.Queue[dict[str, Any]]]] = {}
         self._progress_lock = threading.Lock()
 
@@ -336,6 +345,104 @@ class JobWorkerManager:
                 target=self._probe_loop, name="model-probe", daemon=True
             )
             self._probe_thread.start()
+        self.start_autodiscovery()
+
+    def start_autodiscovery(self) -> None:
+        """Spawn one background thread per provider to discover models via /models endpoint."""
+        with self._autodiscovery_start_lock:
+            if self._autodiscovery_started:
+                return
+            if self._stop_event.is_set():
+                return
+            self._autodiscovery_started = True
+            with self._model_lock:
+                entries = list(self.llm_providers)
+
+        for entry in entries:
+            if not entry.get("base_url"):
+                continue
+            t = threading.Thread(
+                target=self._discover_provider_models,
+                args=(dict(entry),),
+                name=f"autodiscovery-{entry.get('id', 'unknown')}",
+                daemon=True,
+            )
+            t.start()
+
+    def _discover_provider_models(self, entry: dict[str, Any]) -> None:
+        """Fetch /models for one provider and add new models to _autodiscovered."""
+        try:
+            model_ids = list_available_models(
+                base_url=entry["base_url"],
+                api_key_env=entry.get("api_key_env", "OPENAI_API_KEY"),
+                api_key=entry.get("api_key"),
+                timeout_seconds=10.0,
+            )
+        except Exception:
+            return
+
+        with self._model_lock:
+            configured_models = {e.get("model") for e in self.llm_providers}
+
+        new_entries: list[dict[str, Any]] = []
+        for model_id in model_ids:
+            if model_id in configured_models:
+                continue
+            safe_model = (
+                model_id.replace("/", "-").replace(":", "-").replace(".", "-")
+            )
+            ad_id = f"ad-{entry['id']}-{safe_model}"
+            with self._autodiscovery_lock:
+                if any(e["id"] == ad_id for e in self._autodiscovered):
+                    continue
+            new_entries.append(
+                {
+                    "id": ad_id,
+                    "provider": entry["provider"],
+                    "model": model_id,
+                    "base_url": entry["base_url"],
+                    "api_key": entry.get("api_key"),
+                    "api_key_env": entry.get("api_key_env", "OPENAI_API_KEY"),
+                    "autodiscovered": True,
+                    "source_provider_id": entry["id"],
+                    "label": f"{entry['provider']} / {model_id}",
+                }
+            )
+
+        if new_entries:
+            with self._autodiscovery_lock:
+                self._autodiscovered.extend(new_entries)
+
+    def get_autodiscovered_model(self, model_id: str) -> dict[str, Any] | None:
+        """Return an autodiscovered entry by id, or None."""
+        with self._autodiscovery_lock:
+            return next(
+                (e for e in self._autodiscovered if e["id"] == model_id), None
+            )
+
+    def is_autodiscovered(self, model_id: str) -> bool:
+        """Return True if model_id refers to an in-memory autodiscovered model."""
+        return self.get_autodiscovered_model(model_id) is not None
+
+    def register_autodiscovered_model(self, model_id: str) -> bool:
+        """Persist an autodiscovered model to config.json and promote it to configured."""
+        with self._autodiscovery_lock:
+            entry = next(
+                (e for e in self._autodiscovered if e["id"] == model_id), None
+            )
+            if entry is None:
+                return False
+            self._autodiscovered = [
+                e for e in self._autodiscovered if e["id"] != model_id
+            ]
+        # Config write and llm_providers update happen outside _autodiscovery_lock
+        # to avoid holding it longer than needed.
+        if self.config_path:
+            register_model_to_config(config_path=self.config_path, entry=entry)
+        with self._model_lock:
+            if not any(e.get("id") == model_id for e in self.llm_providers):
+                self.llm_providers.append(entry)
+        return True
 
     def stop(self) -> None:
         """Stop worker threads cleanly."""
@@ -393,7 +500,17 @@ class JobWorkerManager:
     def set_model_id(
         self, model_id: str, *, expected_current: str | None = None
     ) -> bool:
-        """Update the configured entry used for future jobs."""
+        """Update the configured entry used for future jobs.
+
+        Accepts both configured and autodiscovered model IDs. Autodiscovered
+        models are transiently added to llm_providers so the worker can use
+        them without persisting to config — registration happens later when
+        a job is actually submitted with this model.
+        """
+        # Resolve autodiscovered entry before acquiring _model_lock to avoid
+        # a lock-order inversion with _autodiscovery_lock.
+        ad_entry = self.get_autodiscovered_model(model_id)
+
         with self._model_lock:
             if expected_current is not None and self.selected_model != expected_current:
                 return False
@@ -402,8 +519,12 @@ class JobWorkerManager:
                 None,
             )
             if selected is None:
-                raise ValueError("unknown model ID")
-            if self.config_path:
+                if ad_entry is None:
+                    raise ValueError("unknown model ID")
+                # Transiently promote so the worker can build requests with it
+                self.llm_providers.append(ad_entry)
+                selected = ad_entry
+            if self.config_path and not selected.get("autodiscovered"):
                 update_configured_model(config_path=self.config_path, model_id=model_id)
             self.selected_model = model_id
             self.llm_model = selected["model"]
@@ -420,6 +541,8 @@ class JobWorkerManager:
 
         Availability probes are asynchronous and can be slow or transiently fail;
         they should not hide models that are present in the user's configuration.
+        Returns configured models first (existing order), then autodiscovered models
+        sorted by provider name then model name.
         """
         with self._model_lock:
             models: list = []
@@ -434,7 +557,28 @@ class JobWorkerManager:
                 if "context_window_tokens" in entry:
                     item["context_window_tokens"] = entry["context_window_tokens"]
                 models.append(item)
-            return models, self.selected_model
+            selected = self.selected_model
+
+        with self._autodiscovery_lock:
+            ad_snapshot = list(self._autodiscovered)
+
+        ad_sorted = sorted(
+            ad_snapshot,
+            key=lambda e: (e.get("provider", "").casefold(), e.get("model", "").casefold()),
+        )
+        for entry in ad_sorted:
+            models.append(
+                {
+                    "id": entry["id"],
+                    "provider": entry["provider"],
+                    "model": entry["model"],
+                    "label": entry.get("label", f"{entry['provider']} / {entry['model']}"),
+                    "available": False,
+                    "autodiscovered": True,
+                }
+            )
+
+        return models, selected
 
     def is_model_responsive(self, model_id: str) -> bool:
         """Is model responsive function."""

@@ -285,7 +285,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         asyncio.create_task(self._initialize_backend_state())
         self._update_status_hints()
         self._refresh_mode_label()
-        self._update_working_dir_indicator(None)
 
         command_input = self._safe_query_one("#command-input", PromptTextArea)
         if command_input is not None:
@@ -1051,7 +1050,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 cli_header.update("")
                 cli_header.styles.display = "none"
             self._update_context_indicator(None)
-            self._update_working_dir_indicator(None)
         self._render_job_list()
         self._update_status_hints()
         log.write(
@@ -1084,7 +1082,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             pass
         self._update_status_hints()
         self._update_context_indicator(None)
-        self._update_working_dir_indicator(None)
         cli_header = self._safe_query_one("#cli-header", Label)
         if cli_header is not None:
             cli_header.update("")

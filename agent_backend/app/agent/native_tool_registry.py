@@ -12,7 +12,6 @@ from .tools.task_context import (
 )
 
 SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
-THINKING_LEVEL_TOOL_NAME = "set_thinking_level"
 EXECUTION_REGISTRY_TOOL_NAME = "manage_execution_registry"
 CHANGE_MODE_TOOL_NAME = "change_mode"
 GENERATE_PLAN_TOOL_NAME = "generate_plan"
@@ -31,9 +30,13 @@ GIT_MANAGE_TOOL_SCHEMA: dict[str, Any] = {
                 "stash", "blame", "init",
             ],
             "description": (
-                "Git operation. add: all, add_paths. unstage: add_paths. commit: message, stage_all, diff_reviewed. "
-                "diff: mode, diff_paths, diff_stat, name_only, include_status, diff_reviewed. "
-                "checkout: ref. branch: branch. push: remote, ref, set_upstream, force_with_lease, tags, dry_run. "
+                "Git operation. "
+                "add: all, add_paths, exclude_paths, allow_risky, preview_only, risk_policy, diff_reviewed. "
+                "unstage: add_paths. "
+                "commit: message, stage_all, diff_reviewed, exclude_paths, allow_risky, risk_policy. "
+                "diff: mode, diff_paths, diff_stat, name_only, include_status. "
+                "checkout: ref. branch: branch. "
+                "push: remote, ref, set_upstream, force_with_lease, tags, dry_run. "
                 "pull: remote, branch. merge/rebase: refs. stash: stash_operation, stash_message. "
                 "log: count, oneline, decorate, all_refs, path_regex, max_candidates, per_file_diffs. "
                 "blame: blame_path. status/init: no extra fields."
@@ -57,7 +60,7 @@ GIT_MANAGE_TOOL_SCHEMA: dict[str, Any] = {
         "name_only": {"type": "boolean", "description": "Show only changed filenames (action=diff only)."},
         "include_status": {
             "type": "boolean",
-            "description": "Also run git status and return structured status alongside the diff (action=diff only).",
+            "description": "Also return structured git status alongside diff (action=diff).",
         },
         "add_paths": {
             "type": "array",
@@ -70,7 +73,7 @@ GIT_MANAGE_TOOL_SCHEMA: dict[str, Any] = {
         },
         "message": {
             "type": "string",
-            "description": "Commit message (action=commit). Do not include the word 'commit'; use an imperative verb phrase.",
+            "description": "Commit message (action=commit). Imperative verb phrase, no 'commit' word.",
         },
         "ref": {
             "type": "string",
@@ -114,21 +117,21 @@ GIT_MANAGE_TOOL_SCHEMA: dict[str, Any] = {
         "risk_policy": {
             "type": "string",
             "enum": ["balanced", "strict"],
-            "description": "Risk policy for staging validation (action=add or commit).",
+            "description": "Risk policy for staging validation (action=add or commit). Values: balanced, strict.",
         },
         "exclude_paths": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Glob patterns to exclude from staging (action=add).",
+            "description": "Glob patterns to exclude from staging (action=add or commit with stage_all).",
         },
         "allow_risky": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Risk categories to allow during staging (action=add). Values: large-binary, unknown.",
+            "description": "Risk categories to allow during staging (action=add or commit with stage_all). Values: large-binary, unknown.",
         },
         "diff_reviewed": {
             "type": "boolean",
-            "description": "Caller has reviewed the diff; bypasses the CRLF staging gate for action=add or action=commit with stage_all=true.",
+            "description": "Set to true on action=commit or action=add after reviewing the diff. Only valid for commit and add; not accepted by action=diff.",
         },
         "stage_all": {
             "type": "boolean",
@@ -139,17 +142,6 @@ GIT_MANAGE_TOOL_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-THINKING_LEVEL_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "level": {
-            "type": "string",
-            "enum": ["none", "low", "medium", "high"],
-        }
-    },
-    "required": ["level"],
-    "additionalProperties": False,
-}
 EXECUTION_REGISTRY_TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -254,11 +246,6 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         "schema": TASK_CONTEXT_TOOL_SCHEMA,
         "registration": "builtin",
     },
-    THINKING_LEVEL_TOOL_NAME: {
-        "description": "Set reasoning effort for subsequent main-agent model requests. Defaults to medium.",
-        "schema": THINKING_LEVEL_TOOL_SCHEMA,
-        "registration": "thinking",
-    },
     SPAWN_SUBAGENT_TOOL_NAME: {
         "description": "Delegate a bounded task to a subagent.",
         "schema": SPAWN_SUBAGENT_TOOL_SCHEMA,
@@ -311,9 +298,11 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
     },
     GIT_MANAGE_TOOL_NAME: {
         "description": (
-            "Run git operations: status, diff (staged/unstaged/both), log, add, commit (with stage_all option), "
+            "Run git operations: status, diff (staged/unstaged/both), log, add, commit (with stage_all), "
             "push, pull, merge, rebase, checkout, branch, stash, blame, init. "
-            "Always review the diff before committing: diff(mode='staged') then commit(message=..., diff_reviewed=True)."
+            "Before committing: run diff(mode='staged', include_status=True) to review all changes. "
+            "If truncated_files is non-empty, inspect each with diff_paths before committing. "
+            "Only pass diff_reviewed=True to commit after all semantic changes are visible."
         ),
         "schema": GIT_MANAGE_TOOL_SCHEMA,
         "registration": "builtin",

@@ -26,6 +26,7 @@ from .widgets import (
     ConversationLog,
     CopyMessageItem,
     ModelItem,
+    ModelSectionHeader,
     PromptTextArea,
     QuestionItem,
     QuestionPanel,
@@ -206,6 +207,7 @@ class NexusHandlersMixin:
             for item in self.query_one("#model-list", ListView).children:
                 if isinstance(item, ModelItem) and item.model_id in availability:
                     item.set_available(availability[item.model_id])
+                # ModelSectionHeader items are skipped (not selectable)
         except Exception:
             # Keep the last known statuses if a transient refresh fails.
             return
@@ -224,8 +226,11 @@ class NexusHandlersMixin:
         model_list.clear()
         rendered: int = 0
 
-        for index, model in enumerate(models):
-            if not isinstance(model, dict) or not isinstance(model.get("id"), str):
+        configured = [m for m in models if isinstance(m, dict) and not m.get("autodiscovered")]
+        autodiscovered = [m for m in models if isinstance(m, dict) and m.get("autodiscovered")]
+
+        for model in configured:
+            if not isinstance(model.get("id"), str):
                 continue
             model_id = model["id"]
             provider = str(model.get("provider", ""))
@@ -244,6 +249,36 @@ class NexusHandlersMixin:
                 )
             )
             rendered += 1
+
+        if autodiscovered:
+            by_provider: dict[str, list] = {}
+            for m in autodiscovered:
+                by_provider.setdefault(str(m.get("provider", "")), []).append(m)
+            for provider_name in sorted(by_provider.keys(), key=str.casefold):
+                model_list.append(ModelSectionHeader(provider_name))
+                for model in sorted(
+                    by_provider[provider_name],
+                    key=lambda m: str(m.get("model", "")).casefold(),
+                ):
+                    if not isinstance(model.get("id"), str):
+                        continue
+                    model_id = model["id"]
+                    provider = str(model.get("provider", ""))
+                    model_name = str(model.get("model", ""))
+                    raw_label = str(model.get("label") or f"{provider} / {model_name}")
+                    label = (
+                        format_model_display_name(model_name or raw_label, provider=provider)
+                        or model_id
+                    )
+                    model_list.append(
+                        ModelItem(
+                            model_id,
+                            label,
+                            selected=model_id == selected_model,
+                            available=model.get("available") is True,
+                        )
+                    )
+                    rendered += 1
 
         picker.styles.display = "block"
         if rendered:

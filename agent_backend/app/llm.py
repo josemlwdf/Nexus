@@ -269,6 +269,64 @@ def list_available_models(
         unique_models.append(model)
     return unique_models
 
+def register_model_to_config(*, config_path: str, entry: dict) -> bool:
+    """Append a new provider entry to config.json if its id is not already present.
+
+    Thread-safe; uses the module-level _CONFIG_LOCK. Returns True if written.
+    """
+    if not config_path or not os.path.exists(config_path):
+        return False
+    new_id = entry.get("id", "")
+    if not new_id:
+        return False
+
+    with _CONFIG_LOCK:
+        try:
+            config_file = Path(config_path)
+            raw = json.loads(config_file.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, dict):
+                return False
+            llm_entries = raw.get("llm")
+            if not isinstance(llm_entries, list):
+                return False
+            if any(isinstance(e, dict) and e.get("id") == new_id for e in llm_entries):
+                return False
+            # Strip internal-only keys before persisting
+            persisted = {
+                k: v for k, v in entry.items()
+                if k not in {"autodiscovered", "source_provider_id", "label", "available"}
+            }
+            llm_entries.append(persisted)
+            raw["llm"] = llm_entries
+
+            parent_dir = config_file.parent
+            parent_dir.mkdir(parents=True, exist_ok=True)
+            temp_file = tempfile.NamedTemporaryFile(
+                "w",
+                dir=str(parent_dir),
+                delete=False,
+                encoding="utf-8",
+                suffix=".tmp",
+            )
+            try:
+                temp_file.write(f"{json.dumps(raw, indent=2)}\n")
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+                temp_file.close()
+                os.replace(temp_file.name, config_path)
+            except Exception:
+                if os.path.exists(temp_file.name):
+                    try:
+                        os.unlink(temp_file.name)
+                    except OSError:
+                        pass
+                raise
+            return True
+        except Exception as exc:
+            logger.warning("register_model_to_config failed: %s", exc)
+            return False
+
+
 def update_configured_model(*, config_path: str, model_id: str) -> None:
     """Persist the selected configured LLM entry ID in config.json."""
     cleaned_id = model_id.strip()

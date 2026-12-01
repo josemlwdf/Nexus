@@ -222,26 +222,29 @@ def create_blueprint(
             return jsonify({"error": "'id' (string) is required."}), 400
 
         cleaned_id = model_id.strip()
-        if not any(
+        is_configured = any(
             entry.get("id") == cleaned_id for entry in runtime_config.llm_providers
-        ):
+        )
+        ad_entry = None if is_configured else worker_manager.get_autodiscovered_model(cleaned_id)
+        if not is_configured and ad_entry is None:
             return jsonify({"error": "unknown model ID"}), 400
 
+        all_entries = runtime_config.llm_providers + ([ad_entry] if ad_entry else [])
         secrets = tuple(
             entry.get("api_key")
-            for entry in runtime_config.llm_providers
+            for entry in all_entries
             if isinstance(entry.get("api_key"), str) and entry.get("api_key")
         )
         try:
             worker_manager.set_model_id(cleaned_id)
             runtime_config.selected_model = cleaned_id
             selected = next(
-                entry
-                for entry in runtime_config.llm_providers
-                if entry["id"] == cleaned_id
+                (entry for entry in all_entries if entry["id"] == cleaned_id),
+                None,
             )
-            runtime_config.llm_model = selected["model"]
-            runtime_config.llm_provider = selected["provider"]
+            if selected:
+                runtime_config.llm_model = selected["model"]
+                runtime_config.llm_provider = selected["provider"]
             return jsonify({"selected_model": cleaned_id}), 200
         except ValueError as exc:
             BACKEND_LOG.error(
@@ -263,6 +266,49 @@ def create_blueprint(
                 details,
             )
             return jsonify({"error": "Failed to update model configuration."}), 500
+
+    @bp.post("/llm/simple")
+    def simple_llm_request_endpoint() -> tuple:
+        """Issue a minimal single-turn LLM call with no tools and low reasoning effort."""
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+
+        system_prompt = body.get("system_prompt")
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            return jsonify({"error": "'system_prompt' (non-empty string) is required."}), 400
+        if len(system_prompt) > 150:
+            return jsonify({"error": "'system_prompt' must be 150 characters or fewer."}), 400
+
+        context = body.get("context")
+        if not isinstance(context, str) or not context.strip():
+            return jsonify({"error": "'context' (non-empty string) is required."}), 400
+
+        from .agent.goals import simple_llm_request
+
+        model = worker_manager.llm_model
+        provider = worker_manager.llm_provider
+        active_entry = next(
+            (e for e in runtime_config.llm_providers if e.get("model") == model),
+            None,
+        )
+        api_key = active_entry.get("api_key") if active_entry else None
+        api_base = active_entry.get("base_url") if active_entry else None
+
+        try:
+            response_text = simple_llm_request(
+                model=model,
+                provider=provider,
+                system_prompt=system_prompt.strip(),
+                context=context.strip(),
+                api_key=api_key,
+                api_base=api_base,
+            )
+        except Exception as exc:
+            BACKEND_LOG.exception("POST /llm/simple failed (%s)", type(exc).__name__)
+            return jsonify({"error": str(exc) or type(exc).__name__}), 502
+
+        return jsonify({"response": response_text}), 200
 
     @bp.get("/jobs")
     @retry_on_lock
@@ -347,6 +393,12 @@ def create_blueprint(
         update_session_context(db_path, job["id"], sc)
         _append_prompt_history(workspace_root, prompt, job["id"])
         worker_manager.enqueue(job["id"])
+
+        # Auto-register the current model if it was autodiscovered and a user
+        # prompt is now being submitted to it.
+        current_model = worker_manager.selected_model
+        if current_model and worker_manager.is_autodiscovered(current_model):
+            worker_manager.register_autodiscovered_model(current_model)
 
         return jsonify(
             {"job_id": job["id"], "status": job["status"], "mode": job["mode"]}

@@ -41,6 +41,7 @@ from .widgets import (
     QuestionPanel,
     SelectablePanel,
     SlashCommandItem,
+    WorkingDirHeaderItem,
 )
 
 class NexusPresentation(App):
@@ -134,81 +135,85 @@ class NexusPresentation(App):
                         f"[{TEXT_COLOR}]Delete selected session[/]",
                         id="prompt-hints",
                     )
-                    yield Label(
-                        "Type / to browse commands",
-                        id="command-hints",
-                    )
                     with Horizontal(id="prompt-footer"):
-                        yield Label("", id="working-dir")
+                        yield Label("Type / to browse commands", id="command-hints")
                         yield Label("", id="context-indicator")
                         yield Label("", id="session-token-indicator")
                 yield Label("", id="status-hints")
 
     def _render_job_list(self) -> None:
-        """Render sidebar list of known jobs."""
+        """Render sidebar list of known jobs, grouped by working directory."""
         list_view = self.query_one("#job-list", ListView)
         self.query_one("#jobs-heading", Label).update(
             f"SESSIONS {len(self.job_order):02d}"
         )
 
-        # Build the desired state: ordered list of (job_id, label) for jobs that exist.
-        desired: list[tuple[str, str]] = []
+        # Group jobs by working directory, preserving job_order within each group.
+        groups: dict[str, list[str]] = {}
         for job_id in self.job_order:
             job = self.jobs.get(job_id)
             if not job:
                 continue
-            marker, color, status = {
-                "queued": ("◌", STATUS_COLOR, "Queued"),
-                "running": ("●", STATUS_COLOR, "Running"),
-                "awaiting_input": ("!", STATUS_COLOR, "Waiting for input"),
-                "completed": ("✓", highlight, "Completed"),
-                "failed": ("×", ERROR_COLOR, "Failed"),
-                "cancelled": ("■", MUTED_COLOR, "Stopped"),
-            }.get(job.status, ("·", MUTED_COLOR, job.status.title()))
-            summary = (
-                "Waiting for children"
-                if job.status == "running"
-                and job.parent_status == "waiting_for_children"
-                else "Active session"
-                if job.status in {"running", "awaiting_input"}
-                else ""
-            )
-            label = (
-                f"{marker}  {escape(job.id[:8])}\n"
-                f"[{color}]● {escape(status)}[/]\n"
-                f"[dim]{summary}[/dim]"
-            )
-            desired.append((job_id, label))
+            key = job.working_directory or "(no project)"
+            groups.setdefault(key, []).append(job_id)
 
-        # Diff against existing DOM children to avoid a full clear+rebuild flicker.
-        existing: list[JobItem] = [
-            child for child in list_view.children if isinstance(child, JobItem)
-        ]
-        desired_ids = [jid for jid, _ in desired]
-        desired_map = dict(desired)
+        # Order groups: active-job group first, then by most-recent job position.
+        active_key: str | None = None
+        if self.active_job_id:
+            active_job = self.jobs.get(self.active_job_id)
+            if active_job:
+                active_key = active_job.working_directory or "(no project)"
 
-        # Remove items no longer in the desired list.
-        for item in existing:
-            if item.job_id not in desired_map:
-                item.remove()
+        def _group_sort_key(key: str) -> tuple[int, int]:
+            if key == active_key:
+                return (0, 0)
+            first_id = groups[key][0] if groups[key] else ""
+            pos = self.job_order.index(first_id) if first_id in self.job_order else 999
+            return (1, pos)
 
-        # Rebuild the existing-items index after removals.
-        existing_map: dict[str, JobItem] = {
-            item.job_id: item
-            for item in list_view.children
-            if isinstance(item, JobItem)
-        }
+        ordered_keys = sorted(groups.keys(), key=_group_sort_key)
 
-        # Update changed labels and append new items in order.
-        for position, (job_id, label) in enumerate(desired):
-            if job_id in existing_map:
-                item = existing_map[job_id]
-                item._label.update(label)
-            else:
-                list_view.append(JobItem(job_id, label))
+        # Clear and rebuild the list with group headers.
+        list_view.clear()
+        active_flat_index: int | None = None
+        flat_index = 0
+        for key in ordered_keys:
+            list_view.append(WorkingDirHeaderItem(key))
+            flat_index += 1
+            for job_id in groups[key]:
+                job = self.jobs.get(job_id)
+                if not job:
+                    continue
+                marker, color, status = {
+                    "queued": ("◌", STATUS_COLOR, "Queued"),
+                    "running": ("●", STATUS_COLOR, "Running"),
+                    "awaiting_input": ("!", STATUS_COLOR, "Waiting for input"),
+                    "completed": ("✓", highlight, "Completed"),
+                    "failed": ("×", ERROR_COLOR, "Failed"),
+                    "cancelled": ("■", MUTED_COLOR, "Stopped"),
+                }.get(job.status, ("·", MUTED_COLOR, job.status.title()))
+                summary = (
+                    "Waiting for children"
+                    if job.status == "running"
+                    and job.parent_status == "waiting_for_children"
+                    else "Active session"
+                    if job.status in {"running", "awaiting_input"}
+                    else ""
+                )
+                label = (
+                    f"{marker}  {escape(job.id[:8])}\n"
+                    f"[{color}]● {escape(status)}[/]\n"
+                    f"[dim]{summary}[/dim]"
+                )
+                item = JobItem(job_id, label)
+                if job_id == self.active_job_id:
+                    item.add_class("job-active")
+                    active_flat_index = flat_index
+                list_view.append(item)
+                flat_index += 1
 
-        if self.active_job_id in self.job_order:
-            list_view.index = self.job_order.index(self.active_job_id)
+        if active_flat_index is not None:
+            list_view.index = active_flat_index
 
     def _display_role(self, role: str) -> str:
         """Map backend message roles to display names."""
@@ -309,7 +314,8 @@ class NexusPresentation(App):
         _log_max_scroll = max(0, log.virtual_size.height - log.size.height)
         _user_at_bottom = _log_max_scroll <= 2 or previous_scroll_y >= _log_max_scroll - 2
         should_scroll_to_bottom = (
-            (has_new_message and _user_at_bottom)
+            is_new_displayed_job
+            or (has_new_message and _user_at_bottom)
             or self._pending_prompt_scroll
             or self._transient_command_output is not None
         )
@@ -343,7 +349,6 @@ class NexusPresentation(App):
             self._rendered_job_error = job.error
             self._update_status_hints()
             self._update_context_indicator(job)
-            self._update_working_dir_indicator(job)
             return
 
         log.clear()
@@ -575,7 +580,6 @@ class NexusPresentation(App):
             log.call_after_refresh(self._restore_log_scroll, log, previous_scroll_y)
         self._update_status_hints()
         self._update_context_indicator(job)
-        self._update_working_dir_indicator(job)
 
     def _show_inline_text_input(
         self, title: str, placeholder: str, value: str = ""
@@ -642,18 +646,6 @@ class NexusPresentation(App):
             return max(1, len(_json.dumps(history, ensure_ascii=False)) // 4)
         except Exception:
             return 0
-
-    def _update_working_dir_indicator(self, job: JobState | None = None) -> None:
-        """Display the active session working directory or TUI startup directory."""
-        label = self._safe_query_one("#working-dir", Label)
-        if label is None:
-            return
-        working_dir = (
-            job.working_directory
-            if job is not None and job.working_directory
-            else self.startup_directory
-        )
-        label.update(f"[{MUTED_COLOR}]dir: {escape(working_dir)}[/]")
 
     def _update_context_indicator(self, job: JobState | None = None) -> None:
         """Refresh the context-window usage label in the prompt box."""

@@ -22,6 +22,7 @@ from ..shared import (
     ERROR_COLOR,
     HIGHLIGHT,
     INPUT_BACKGROUND_COLOR,
+    MUTED_COLOR,
     TEXT_COLOR,
     format_model_display_name,
     highlight,
@@ -239,6 +240,32 @@ class ModelItem(ListItem):
         row.append(self.label_text)
         self.query_one(Label).update(row)
 
+class ModelSectionHeader(ListItem):
+    """Non-selectable section divider between configured and autodiscovered models."""
+
+    def __init__(self, title: str) -> None:
+        """Init function."""
+        row = Text(f"── {title} ──", style=MUTED_COLOR)
+        super().__init__(Label(row), disabled=True)
+
+
+class WorkingDirHeaderItem(ListItem):
+    """Non-selectable sidebar header showing a working-directory project group."""
+
+    def __init__(self, working_dir: str) -> None:
+        """Init function."""
+        from pathlib import Path as _Path
+        parts = _Path(working_dir).parts
+        if len(parts) >= 2:
+            short = "/".join(parts[-2:])
+        elif parts:
+            short = parts[-1]
+        else:
+            short = working_dir
+        row = Text(short, style=MUTED_COLOR)
+        super().__init__(Label(row), disabled=True)
+
+
 class QuestionItem(ListItem):
     """Selectable answer option for a pending agent question."""
 
@@ -441,6 +468,7 @@ class PromptTextArea(TextArea):
 
     BINDINGS: ClassVar[list] = [
         Binding("enter", "submit_prompt", "Submit", priority=True),
+        Binding("ctrl+c", "clear_prompt", show=False, priority=True),
     ]
 
     def render_line(self, y: int) -> Strip:
@@ -471,3 +499,11 @@ class PromptTextArea(TextArea):
         app = self.app
         if hasattr(app, "submit_prompt_text"):
             app.submit_prompt_text(self.text)
+
+    def action_clear_prompt(self) -> None:
+        """Clear prompt text if non-empty with no selection, otherwise quit."""
+        if self.text and not self.selected_text:
+            self.clear()
+            self.move_cursor((0, 0))
+        else:
+            self.app.action_quit()

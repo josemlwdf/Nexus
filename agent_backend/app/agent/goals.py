@@ -9,6 +9,7 @@ from typing import Any
 
 from .tool_names import DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS
 from .tool_names import normalize_tool_name
+from ..llm import normalize_litellm_api_base
 
 _GENERIC_CRITERIA_PHRASES = frozenset(
     {
@@ -80,6 +81,64 @@ def classify_task_turn(
     # Only treat as non-substantive when the model explicitly returns False.
     requires_verification = parsed.get("requires_verification", True) is not False
     return {"new_task": new_task, "requires_verification": requires_verification}
+
+def simple_llm_request(
+    *,
+    model: str,
+    provider: str,
+    system_prompt: str,
+    context: str,
+    api_key: str | None = None,
+    api_base: str | None = None,
+) -> str:
+    """Issue a minimal single-turn LLM call with no tools and low reasoning effort.
+
+    Returns the raw text response from the model.
+    """
+    from litellm import completion
+    from .loop import _resolve_litellm_model
+
+    kwargs: dict = {
+        "model": _resolve_litellm_model(model=model, provider=provider),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": context},
+        ],
+        "reasoning_effort": "low",
+    }
+    if api_key:
+        kwargs["api_key"] = api_key
+    if api_base:
+        kwargs["api_base"] = normalize_litellm_api_base(provider=provider, base_url=api_base)
+    try:
+        response = completion(**kwargs)
+    except Exception as exc:
+        msg = str(exc).casefold()
+        effort_rejected = type(exc).__name__ == "BadRequestError" and any(
+            t in msg
+            for t in (
+                "reasoning_effort",
+                "unsupported",
+                "unknown parameter",
+                "unknown field",
+                "unrecognized",
+                "invalid parameter",
+            )
+        )
+        if not effort_rejected:
+            raise
+        fallback = dict(kwargs)
+        fallback.pop("reasoning_effort", None)
+        response = completion(**fallback)
+
+    if isinstance(response, dict):
+        content = response.get("choices", [{}])[0].get("message", {}).get("content")
+    else:
+        content = response.choices[0].message.content
+    if not isinstance(content, str):
+        raise TypeError("simple_llm_request_missing_response")
+    return content
+
 
 def _resolve_explicit_criteria(
     contract: dict[str, Any],
