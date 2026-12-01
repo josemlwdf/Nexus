@@ -2642,6 +2642,56 @@ def _is_terminal_tool_batch(
     )
     return isinstance(result, dict) and not _is_tool_result_failure(result)
 
+
+def _extract_commit_summary(messages: list[dict[str, Any]], call_id: str) -> str | None:
+    """Extract verified commit info from a successful git_manage commit tool result.
+
+    Returns 'Committed N file(s) [<sha7>]' or None if no SHA is found.
+    Falls back to None so callers can use the pre-commit narration instead.
+    """
+    result_msg = next(
+        (m for m in reversed(messages)
+         if m.get("role") == "tool" and str(m.get("tool_call_id") or "") == call_id),
+        None,
+    )
+    if not result_msg:
+        return None
+    content = result_msg.get("content") or ""
+    if isinstance(content, list):
+        content = " ".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    parsed: dict | None = None
+    try:
+        parsed = json.loads(content)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    sha: str | None = None
+    file_count: int | None = None
+    if isinstance(parsed, dict):
+        sha = (
+            str(parsed.get("sha") or parsed.get("commit") or parsed.get("commit_sha") or "").strip()
+            or None
+        )
+        for fc_key in ("files_committed", "files_changed", "num_files"):
+            if fc_key in parsed:
+                try:
+                    file_count = int(parsed[fc_key])
+                except (TypeError, ValueError):
+                    pass
+                break
+    if not sha:
+        m = re.search(r'\b([0-9a-f]{7,40})\b', content or "")
+        if m:
+            sha = m.group(1)
+    if not sha:
+        return None
+    parts = [f"Committed {file_count} file(s)" if file_count is not None else "Committed"]
+    parts.append(f"[{sha[:7]}]")
+    return " ".join(parts)
+
+
 def _reconcile_available_tool_blockers(
     context: dict[str, Any],
     tool_name: str,
@@ -4609,7 +4659,9 @@ def run_agent_loop(
                 # already succeeded (result is in `messages`) and the assistant
                 # already wrote the final sentence.
                 if assistant_content and _is_terminal_tool_batch(message, messages):
-                    final_content = assistant_content
+                    _term_call_id = str((message.get("tool_calls") or [{}])[0].get("id") or "")
+                    _commit_summary = _extract_commit_summary(messages, _term_call_id)
+                    final_content = _commit_summary or assistant_content
                     for _tidx in range(len(messages) - 1, -1, -1):
                         if (
                             messages[_tidx].get("role") == "assistant"
