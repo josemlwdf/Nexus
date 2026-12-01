@@ -4472,7 +4472,7 @@ def run_agent_loop(
                                 try:
                                     details = tool_executor(
                                         "get_tool_details",
-                                        {"tool_name": raw_name},
+                                        {"name": raw_name},
                                     )
                                     if not _is_tool_result_failure({"content": details}):
                                         result = dict(original_error) if isinstance(original_error, dict) else {"error": original_error}

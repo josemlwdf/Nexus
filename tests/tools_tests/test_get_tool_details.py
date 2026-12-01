@@ -19,7 +19,7 @@ def test_get_tool_details_returns_schema_for_list_dir_through_backend(
     monkeypatch.setattr(
         loop_module,
         "completion",
-        tool_completion("get_tool_details", {"tool_name": "list_dir"}),
+        tool_completion("get_tool_details", {"name": "list_dir"}),
     )
 
     app, client = backend
