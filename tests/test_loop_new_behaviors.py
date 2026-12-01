@@ -309,3 +309,80 @@ def test_provider_messages_strips_metadata_fields():
     assert "system_type" not in result[0]
     assert "model" not in result[0]
     assert result[0]["content"] == "some result"
+
+
+# ---------------------------------------------------------------------------
+# Goal initialization from latest user message in history (Task 3)
+# ---------------------------------------------------------------------------
+
+def test_goal_set_from_latest_user_message_when_prompt_is_greeting(monkeypatch):
+    monkeypatch.setattr(loop, "completion", _stub_completion)
+    captured = {}
+
+    def context_updater(ctx, checkpoint):
+        captured.update(ctx)
+
+    run_agent_loop(
+        prompt="hi",
+        history=[{"role": "user", "content": "commit all changes"}],
+        task_context={"goal": ""},
+        context_updater=context_updater,
+    )
+    assert captured.get("goal") == "commit all changes"
+
+
+def test_goal_skips_greeting_history_messages(monkeypatch):
+    monkeypatch.setattr(loop, "completion", _stub_completion)
+    captured = {}
+
+    def context_updater(ctx, checkpoint):
+        captured.update(ctx)
+
+    run_agent_loop(
+        prompt="hi",
+        history=[
+            {"role": "user", "content": "hi"},
+            {"role": "user", "content": "deploy everything"},
+        ],
+        task_context={"goal": ""},
+        context_updater=context_updater,
+    )
+    assert captured.get("goal") == "deploy everything"
+
+
+def test_goal_not_set_when_all_history_greetings(monkeypatch):
+    monkeypatch.setattr(loop, "completion", _stub_completion)
+    captured = {}
+    called = []
+
+    def context_updater(ctx, checkpoint):
+        called.append(True)
+        captured.update(ctx)
+
+    run_agent_loop(
+        prompt="hi",
+        history=[
+            {"role": "user", "content": "hello"},
+            {"role": "user", "content": "hey"},
+        ],
+        task_context={"goal": ""},
+        context_updater=context_updater,
+    )
+    assert captured.get("goal", "") == ""
+
+
+def test_goal_not_overridden_when_already_set(monkeypatch):
+    monkeypatch.setattr(loop, "completion", _stub_completion)
+    captured = {}
+
+    def context_updater(ctx, checkpoint):
+        captured.update(ctx)
+
+    run_agent_loop(
+        prompt="fix it",
+        history=[],
+        task_context={"goal": "existing goal"},
+        context_updater=context_updater,
+    )
+    # context_updater may be called for other reasons; goal must not change
+    assert captured.get("goal", "existing goal") == "existing goal"

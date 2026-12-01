@@ -2766,11 +2766,30 @@ def run_agent_loop(
         "hi", "hello", "hey", "howdy", "yo", "sup", "hiya",
         "thanks", "thank", "ok", "okay", "cool", "great", "good",
     })
-    if not active_context.get("goal") and prompt and prompt.strip() and context_updater is not None:
-        _prompt_tokens = set(prompt.strip().lower().split())
-        _is_pure_greeting = bool(_prompt_tokens) and _prompt_tokens.issubset(_GREETING_TOKENS)
-        if not _is_pure_greeting:
-            active_context["goal"] = prompt.strip()
+
+    def _is_greeting(text: str) -> bool:
+        _tokens = set(text.strip().lower().split())
+        return bool(_tokens) and _tokens.issubset(_GREETING_TOKENS)
+
+    if not active_context.get("goal") and context_updater is not None:
+        _goal_candidate: str | None = None
+        if prompt and prompt.strip() and not _is_greeting(prompt):
+            _goal_candidate = prompt.strip()
+        else:
+            for _msg in reversed(messages):
+                if _msg.get("role") != "user":
+                    continue
+                _msg_text = _msg.get("content") or ""
+                if isinstance(_msg_text, list):
+                    _msg_text = " ".join(
+                        b.get("text", "") for b in _msg_text
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    )
+                if isinstance(_msg_text, str) and _msg_text.strip() and not _is_greeting(_msg_text):
+                    _goal_candidate = _msg_text.strip()
+                    break
+        if _goal_candidate:
+            active_context["goal"] = _goal_candidate
             context_updater(active_context, active_checkpoint)
     stale_goal_warning_cleared: bool = False
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
