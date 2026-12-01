@@ -502,7 +502,6 @@ class PromptTextArea(TextArea):
 
     def on_paste(self, event: Paste) -> None:
         """Redirect large pastes to a temp file and show a compact placeholder."""
-        event.prevent_default()
         pasted = event.text
         line_count = pasted.count("\n") + 1
         if line_count >= _LARGE_PASTE_THRESHOLD:

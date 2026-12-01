@@ -711,7 +711,8 @@ class NexusPresentation(App):
                 return f"{n:,}"
             return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k"
 
-        if job.total_tokens is None:
+        display_tokens = job.input_tokens if job.input_tokens is not None else job.total_tokens
+        if display_tokens is None:
             if job.history:
                 total = self._estimate_request_tokens(
                     job.history, model=getattr(self, "_selected_model_name", None)
@@ -721,7 +722,7 @@ class NexusPresentation(App):
                 value: str = "0"
         else:
             value = (
-                f"{'~' if job.usage_estimated else ''}{_fmt_total(job.total_tokens)}"
+                f"{'~' if job.usage_estimated else ''}{_fmt_total(display_tokens)}"
             )
         indicator.update(f"| [{color}]Total: {value} tokens[/]")
 

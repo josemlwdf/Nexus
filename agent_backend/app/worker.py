@@ -15,6 +15,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .agent.context import estimate_tokens
 from .agent.mcp_client import MCPClientManager
 from .agent.native_tool_client import NativeToolClient
 from .database import (
@@ -1053,14 +1054,10 @@ class JobWorkerManager:
                         for key, value in request.items()
                         if key != "request_type"
                     },
-                    input_tokens=max(
-                        1,
-                        len(
-                            __import__("json").dumps(
-                                request.get("messages", []), ensure_ascii=False
-                            )
-                        )
-                        // 4,
+                    input_tokens=estimate_tokens(
+                        request.get("messages", []),
+                        model=request.get("model", "gpt-4o-mini"),
+                        tools=request.get("tools") or None,
                     ),
                     request_type=request.get("request_type"),
                 ),

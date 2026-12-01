@@ -47,7 +47,7 @@ TIER_2_ONE_LINERS: dict[str, str] = {
     "web_search": "public web search",
 }
 
-_DEFERRED_HEADER = 'Need a tool below? Call get_tool_details({"name": "<tool>"}) first:\n'
+_DEFERRED_HEADER = 'Need a tool below? Call get_tool_details({"tool_name": "<tool>"}) first:\n'
 
 
 def build_deferred_tool_index(available: frozenset[str] | None = None) -> str:

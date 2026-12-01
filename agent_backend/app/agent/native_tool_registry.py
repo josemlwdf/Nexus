@@ -240,25 +240,21 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "Ask user. Wait for answer.",
         "schema": QUESTION_TOOL_SCHEMA,
         "registration": "builtin",
-        "tier": 1,
     },
     TASK_CONTEXT_TOOL_NAME: {
         "description": TASK_CONTEXT_TOOL_DESCRIPTION,
         "schema": TASK_CONTEXT_TOOL_SCHEMA,
         "registration": "builtin",
-        "tier": 1,
     },
     SPAWN_SUBAGENT_TOOL_NAME: {
         "description": "Delegate a bounded task to a subagent.",
         "schema": SPAWN_SUBAGENT_TOOL_SCHEMA,
         "registration": "subagent",
-        "tier": 1,
     },
     EXECUTION_REGISTRY_TOOL_NAME: {
         "description": "Manage tasks. Omit the task number when your current task is clear. For get or update, you may select by exact task objective; if selection is ambiguous, use one candidate's short integer ID. Verification is an object keyed by check name, with each value containing passed (boolean) and evidence (string). Registry errors mean the update was not applied; inspect the returned error details before retrying. Conversation and child IDs are managed automatically.",
         "schema": EXECUTION_REGISTRY_TOOL_SCHEMA,
         "registration": "coordinator",
-        "tier": 1,
     },
     CHANGE_MODE_TOOL_NAME: {
         "description": "Switch this conversation to agent or multiagent. In Plan mode, call only after the user explicitly approves implementation.",
@@ -269,7 +265,6 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
         "registration": "plan",
-        "tier": 1,
     },
     GENERATE_PLAN_TOOL_NAME: {
         "description": "Write or replace plan.md in the conversation working directory.",
@@ -280,7 +275,6 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
         "registration": "plan",
-        "tier": 1,
     },
     SEARCH_REPOSITORY_TOOL_NAME: {
         "description": "Search readable source and documentation files under the conversation working directory. This tool is read-only.",
@@ -291,7 +285,6 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
         "registration": "plan",
-        "tier": 1,
     },
     SEND_MESSAGE_TOOL_NAME: {
         "description": "Send a message to another agent.",
@@ -302,7 +295,6 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
         "registration": "internal",
-        "tier": 1,
     },
     GIT_MANAGE_TOOL_NAME: {
         "description": (
@@ -314,6 +306,5 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         ),
         "schema": GIT_MANAGE_TOOL_SCHEMA,
         "registration": "builtin",
-        "tier": 2,
     },
 }

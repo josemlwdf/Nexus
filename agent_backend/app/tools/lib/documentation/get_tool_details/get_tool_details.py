@@ -26,13 +26,13 @@ def register(mcp: Any) -> None:
     original_tool = mcp._tool_details_original_tool
 
     def get_tool_details(
-        name: Annotated[
+        tool_name: Annotated[
             str,
             Field(description=("Registered tool name. (Required: True)")),
         ],
     ) -> dict:
         """Get tool details function."""
-        requested_name = (name or "").strip()
+        requested_name = (tool_name or "").strip()
         canonical_name = _canonical_tool_name(requested_name)
         manager_tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", {})
 
@@ -79,7 +79,7 @@ def register(mcp: Any) -> None:
             return item
 
         arguments = {
-            arg_name: _compact_detail(detail) for arg_name, detail in arguments.items()
+            name: _compact_detail(detail) for name, detail in arguments.items()
         }
         return {
             "tool_name": resolved_name,
@@ -100,12 +100,12 @@ def register(mcp: Any) -> None:
     }
 
     def get_tool_schema(
-        name: Annotated[
+        tool_name: Annotated[
             str, Field(description="Registered tool name. (Required: True)")
         ],
     ) -> dict:
         """Return full argument details, including nested fields and constraints."""
-        result = get_tool_details(name)
+        result = get_tool_details(tool_name)
         if result.get("error_code"):
             return result
         entry = catalog[result["tool_name"]]

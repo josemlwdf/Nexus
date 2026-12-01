@@ -117,6 +117,7 @@ def _serialize_job(job: dict) -> dict:
         "latest_request_tokens": job.get("latest_request_tokens"),
         "latest_request_estimated": job.get("latest_request_estimated"),
         "total_tokens": job.get("total_tokens"),
+        "input_tokens": job.get("input_tokens"),
         "usage_estimated": job.get("usage_estimated"),
     }
 

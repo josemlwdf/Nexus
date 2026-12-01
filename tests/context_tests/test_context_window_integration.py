@@ -104,7 +104,7 @@ class TestContextWindowIntegration:
         captured_calls: list[dict[str, Any]] = []
 
         def _fake_completion(
-            *, model: str, messages: list[dict[str, Any]], tools=None
+            *, model: str, messages: list[dict[str, Any]], tools=None, **kwargs
         ) -> dict:
             """Fake completion function."""
             captured_calls.append(

@@ -519,6 +519,7 @@ class NexusHttpMixin:
             latest_request_tokens=payload.get("latest_request_tokens"),
             latest_request_estimated=payload.get("latest_request_estimated"),
             total_tokens=payload.get("total_tokens"),
+            input_tokens=payload.get("input_tokens"),
             usage_estimated=payload.get("usage_estimated"),
             parent_status=str(payload.get("parent_status", "active")),
             outstanding_jobs=list(payload.get("outstanding_jobs", [])),

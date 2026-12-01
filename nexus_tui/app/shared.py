@@ -37,6 +37,7 @@ class JobState:
     latest_request_tokens: int | None = None
     latest_request_estimated: bool | None = None
     total_tokens: int | None = None
+    input_tokens: int | None = None
     usage_estimated: bool | None = None
     parent_status: str = "active"
     outstanding_jobs: list[dict[str, Any]] = field(default_factory=list)
@@ -54,6 +55,7 @@ class ConversationEntry:
     updated_at: str | None
     tab: str
     total_tokens: int | None = None
+    input_tokens: int | None = None
     usage_estimated: bool | None = None
 
 def filter_slash_commands(

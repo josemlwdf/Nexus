@@ -24,11 +24,12 @@ class ConversationItem(ListItem):
         prompt = entry.prompt.strip() if entry.prompt else "(no prompt)"
         prompt_preview = prompt if len(prompt) <= 40 else f"{prompt[:37]}..."
         timestamp = entry.updated_at or "unknown time"
+        _display_tokens = entry.input_tokens if entry.input_tokens is not None else entry.total_tokens
         usage = (
             "tokens unavailable"
-            if entry.total_tokens is None
+            if _display_tokens is None
             else (
-                f"tokens {'~' if entry.usage_estimated else ''}{entry.total_tokens:,}"
+                f"tokens {'~' if entry.usage_estimated else ''}{_display_tokens:,}"
             )
         )
         marker = "[x]" if selected else "[ ]"

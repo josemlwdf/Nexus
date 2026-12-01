@@ -2334,6 +2334,7 @@ def job_token_usage(db_path: str, job_id: str) -> dict[str, Any]:
         "latest_request_tokens": latest["input_tokens"] if latest else None,
         "latest_request_estimated": bool(latest["input_estimated"]) if latest else None,
         "total_tokens": (row["input"] or 0) if count else None,
+        "input_tokens": (row["input"] or 0) if count else None,
         "usage_estimated": bool(row["input_estimated"] or 0) if count else None,
     }
 
