@@ -617,8 +617,8 @@ def test_run_agent_loop_includes_mcp_tools_in_litellm_request(monkeypatch) -> No
     monkeypatch.setattr(loop, "completion", _fake_completion)
 
     result = run_agent_loop(
-        prompt="hello",
-        history=[{"role": "user", "content": "hello"}],
+        prompt="list the files in this project",
+        history=[{"role": "user", "content": "list the files in this project"}],
         model="gpt-x",
         provider="openai",
         mcp_tools=["get_capabilities"],
