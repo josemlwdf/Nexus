@@ -128,16 +128,17 @@ def test_python_rendering_resolves_colors_from_stylesheet() -> None:
         )
 
 
-def test_conversation_log_messages_write_plain_text() -> None:
-    """Every message written to ConversationLog should be plain text (no Padding wrapper)."""
+def test_conversation_log_messages_write_rich_text() -> None:
+    """Every message written to ConversationLog should be a rich Text object (no Padding wrapper)."""
+    from rich.text import Text
     log = Mock(spec=ConversationLog)
 
     NexusPresentation()._write_log_message(log, "Test message", style="on #292929")
 
     assert log.write.called
     written = log.write.call_args.args[0]
-    assert isinstance(written, str)
-    assert "Test message" in written
+    assert isinstance(written, Text)
+    assert "Test message" in str(written)
 
 
 def test_textual_boost_does_not_override_prompt_with_default_blue() -> None:

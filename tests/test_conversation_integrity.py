@@ -470,6 +470,7 @@ class TestEndToEndIntegrity:
             turn += 1
             observed_requests.append(kwargs)
             if turn == 1:
+                # First turn: call a tool that returns huge content
                 return {
                     "choices": [
                         {
@@ -482,6 +483,20 @@ class TestEndToEndIntegrity:
                         }
                     ]
                 }
+            if turn == 2:
+                # Second turn: call a small tool so huge result moves to history
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    _tool_call("small_call_2", "mcp_nexus_native_fetch_small", {})
+                                ],
+                            }
+                        }
+                    ]
+                }
             return {"choices": [{"message": {"role": "assistant", "content": "Done with huge data"}}]}
 
         monkeypatch.setattr(loop, "completion", fake_completion)
@@ -489,24 +504,29 @@ class TestEndToEndIntegrity:
         result = run_agent_loop(
             prompt="Fetch huge data and analyze",
             history=[],
-            mcp_tools=["fetch_huge"],
-            tool_executor=lambda name, args: huge_content,
+            mcp_tools=["fetch_huge", "fetch_small"],
+            tool_executor=lambda name, args: huge_content if name == "fetch_huge" else "small_result",
             tool_result_preview_chars=2000,
         )
 
         assert result["status"] == "completed"
         # 1. The persisted history retains the full 30,000+ char result
         tool_messages = [m for m in result["history"] if m.get("role") == "tool"]
-        assert len(tool_messages) == 1
-        assert tool_messages[0]["content"] == huge_content
-        assert len(tool_messages[0]["content"]) > 30000
+        huge_msgs = [m for m in tool_messages if len(m.get("content", "")) > 30000]
+        assert len(huge_msgs) == 1
+        assert huge_msgs[0]["content"] == huge_content
 
-        # 2. The provider message received by completion in turn 2 was bounded
-        assert len(observed_requests) == 2
-        provider_tool_msg = next(m for m in observed_requests[1]["messages"] if m.get("role") == "tool")
-        assert len(provider_tool_msg["content"]) <= 2000
-        assert "truncated" in provider_tool_msg["content"]
-        assert "huge_call_1" in provider_tool_msg["content"]
+        # 2. The third request (turn 3) sees the huge tool result bounded in the
+        # provider message: it is now in historical context (not the active batch),
+        # so tool_result_preview_chars applies.
+        assert len(observed_requests) == 3
+        provider_tool_msgs = [m for m in observed_requests[2]["messages"] if m.get("role") == "tool"]
+        # Find the huge one (the small one is still the active batch result)
+        old_huge_msgs = [m for m in provider_tool_msgs if m.get("tool_call_id") == "huge_call_1"]
+        assert len(old_huge_msgs) == 1
+        assert len(old_huge_msgs[0]["content"]) <= 2000
+        assert "truncated" in old_huge_msgs[0]["content"]
+        assert "huge_call_1" in old_huge_msgs[0]["content"]
 
     def test_main_agent_requests_remain_below_configured_token_budget(self, monkeypatch) -> None:
         observed_requests = []
@@ -529,12 +549,13 @@ class TestEndToEndIntegrity:
 
         monkeypatch.setattr(loop, "completion", fake_completion)
 
-        # Configured budget = 1000 tokens
+        # Budget must be larger than the base system-prompt cost (~3k tokens).
+        # We use 5000 to give room for a few turns while still verifying capping.
         result = run_agent_loop(
             prompt="Stay below token budget across multiple turns",
             history=[],
-            llm_providers=[{"provider": "openai", "model": "gpt-budget-test", "context_window_tokens": 1000}],
-            context_budget_tokens=1000,
+            llm_providers=[{"provider": "openai", "model": "gpt-budget-test", "context_window_tokens": 5000}],
+            context_budget_tokens=5000,
             tool_executor=lambda name, args: "Short tool output",
         )
 
@@ -543,7 +564,7 @@ class TestEndToEndIntegrity:
             messages = req["messages"]
             from agent_backend.app.agent.context import estimate_tokens
             tokens = estimate_tokens(messages, model="gpt-budget-test", tools=req.get("tools"))
-            assert tokens <= 1000
+            assert tokens <= 5000
 
     def test_latest_user_objective_and_tool_call_result_pairing_survive_trimming(self) -> None:
         messages: list[dict[str, Any]] = [

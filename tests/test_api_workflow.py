@@ -139,6 +139,7 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
             "ask_question",
             "change_mode",
             "generate_plan",
+            "git_manage",
             "manage_execution_registry",
             "search_repository",
             "send_message",
@@ -267,6 +268,7 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                     "ask_question",
                     "change_mode",
                     "generate_plan",
+                    "git_manage",
                     "manage_execution_registry",
                     "search_repository",
                     "send_message",
@@ -338,6 +340,7 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                     "ask_question",
                     "change_mode",
                     "generate_plan",
+                    "git_manage",
                     "manage_execution_registry",
                     "search_repository",
                     "send_message",
@@ -404,7 +407,7 @@ def test_job_flow_propagates_discovered_mcp_tools_to_litellm_request(
 
     try:
         with app.test_client() as client:
-            create_response = client.post("/jobs", json={"prompt": "hello backend"})
+            create_response = client.post("/jobs", json={"prompt": "hello backend", "working_directory": str(tmp_path)})
             assert create_response.status_code == 202
             job_id = create_response.get_json()["job_id"]
 
@@ -541,7 +544,7 @@ def test_respond_to_running_job_queues_and_processes_steering(
         }
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
+    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: {"new_task": False, "requires_verification": True})
     create_response = client.post("/jobs", json={"prompt": "first turn"})
     assert create_response.status_code == 202
     job_id = create_response.get_json()["job_id"]
@@ -574,17 +577,18 @@ def test_respond_to_running_job_queues_and_processes_steering(
     assert final_job["status"] == "completed"
     assert final_job["goal"]["objective"] == "first turn"
     assert len(observed_messages) == 2
-    assert observed_messages[1][-1] == {
-        "role": "user",
-        "content": "steer this turn",
-    }
+    # Verify the steering message is included in the second LLM call.
+    assert any(
+        m.get("role") == "user" and m.get("content") == "steer this turn"
+        for m in observed_messages[1]
+    )
     import re
 
     task_context_messages: list = [
         message["content"]
         for message in observed_messages[1]
-        if message.get("role") == "system"
-        and message.get("content", "").startswith("Structured task context")
+        if message.get("role") == "user"
+        and message.get("content", "").startswith("[System] Structured task context")
     ]
     assert task_context_messages
     serialized_context = re.search(r"\{.*\}$", task_context_messages[0], re.DOTALL)
@@ -982,16 +986,19 @@ def test_create_job_persists_api_default_and_requested_workspace_root(
     app_client, tmp_path
 ) -> None:
     """Test create job persists api default and requested workspace root function."""
+    import os
     app, client = app_client
     manager = app.extensions["agent_backend"]["worker_manager"]
     manager.enqueue = lambda _job_id: None
 
+    # Default workspace comes from NEXUS_DEFAULT_WORKSPACE_ROOT env var (set by conftest fixture)
+    expected_default = os.environ.get("NEXUS_DEFAULT_WORKSPACE_ROOT", "/")
     default_response = client.post("/jobs", json={"prompt": "API default"})
     assert default_response.status_code == 202
     default_job = client.get(
         f"/jobs/{default_response.get_json()['job_id']}"
     ).get_json()
-    assert default_job["working_directory"] == "/"
+    assert default_job["working_directory"] == expected_default
 
     requested_response = client.post(
         "/jobs", json={"prompt": "requested", "working_directory": str(tmp_path)}

@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
-from lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
 
 def make_tool(properties: dict, required: list = None):
     """Helper to create a mock tool with given schema."""
@@ -24,7 +24,7 @@ def make_tool(properties: dict, required: list = None):
 
 def get_signature(tool, name="test_tool"):
     """Helper to get signature for a mock tool."""
-    with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP") as mock_mcp:
+    with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP") as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {name: tool}
         mock_mcp._tool_manager = mock_manager

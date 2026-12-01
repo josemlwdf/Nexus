@@ -224,6 +224,7 @@ def test_auto_effort_greeting_low(monkeypatch):
     run_agent_loop(
         prompt="hi",
         history=[{"role": "user", "content": "hi"}],
+        is_parent_agent=True,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")
@@ -243,6 +244,7 @@ def test_auto_effort_action_request_medium(monkeypatch):
     run_agent_loop(
         prompt="commit all",
         history=[{"role": "user", "content": "commit all"}],
+        is_parent_agent=True,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")
@@ -270,6 +272,7 @@ def test_auto_effort_prior_tools_forces_medium(monkeypatch):
             {"role": "tool", "tool_call_id": "t1", "content": "{}"},
             {"role": "user", "content": "ok"},
         ],
+        is_parent_agent=True,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")

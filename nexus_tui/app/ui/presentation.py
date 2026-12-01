@@ -203,8 +203,7 @@ class NexusPresentation(App):
         for position, (job_id, label) in enumerate(desired):
             if job_id in existing_map:
                 item = existing_map[job_id]
-                inner = item.query_one(Label)
-                inner.update(label)
+                item._label.update(label)
             else:
                 list_view.append(JobItem(job_id, label))
 

@@ -6,7 +6,7 @@ from pathlib import Path
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
-from lib.workspace_context.get_capabilities.get_capabilities import _extract_enum_values
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _extract_enum_values
 
 
 def test_enum_field_pattern():

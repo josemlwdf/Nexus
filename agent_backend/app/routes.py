@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -311,7 +312,7 @@ def create_blueprint(
                 {"error": "'mode' must be one of: agent, multiagent, plan."}
             ), 400
 
-        workspace_root = body.get("working_directory", "/")
+        workspace_root = body.get("working_directory") or os.environ.get("NEXUS_DEFAULT_WORKSPACE_ROOT", "/")
         if (
             not isinstance(workspace_root, str)
             or not Path(workspace_root).is_absolute()

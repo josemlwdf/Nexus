@@ -48,9 +48,9 @@ def test_git_and_terminal_context_contract_is_explicit():
     prompts = load_agent_prompts(str(Path(__file__).resolve().parents[1] / "config.json"))
     for role in ("agent", "multiagent"):
         prompt = prompts[role]
-        assert "only `git_management`" in prompt or "Git work, discover only" in prompt
-        assert "staged diff" in prompt
-        assert "safety-flagged" in prompt
+        assert "git_manage" in prompt and "immediately" in prompt
+        assert "truncated_files" in prompt
+        assert "terminal task mutation" in prompt
         assert "context-only" in prompt
     assert "replace shell-based Git steps" not in prompts["agent"]
     assert "MANDATORY: Update `files_changed`" not in prompts["agent"]
@@ -118,7 +118,7 @@ def test_agent_mode_exposes_direct_native_tools_and_optional_delegation(monkeypa
     requests = []
     monkeypatch.setattr(loop, "completion", lambda **kwargs: (requests.append(kwargs) or {"choices": [{"message": {"content": "done"}}]}))
     run_agent_loop(
-        prompt="work", history=[{"role": "user", "content": "work"}],
+        prompt="implement and delegate subtasks", history=[{"role": "user", "content": "implement and delegate subtasks"}],
         mode="agent", allow_subagents=True,
         mcp_tool_schemas=[
             {"server": "nexus-native", "name": name, "inputSchema": {"type": "object"}}

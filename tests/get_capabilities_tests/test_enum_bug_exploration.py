@@ -17,7 +17,7 @@ from pathlib import Path
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
 
 
 class TestStringEnumEmbedded:
@@ -43,7 +43,7 @@ class TestStringEnumEmbedded:
             "required": ["action"]
         }
         
-        with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+        with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
             mock_manager = MagicMock()
             mock_manager._tools = {"test_tool": mock_tool}
             mock_mcp._tool_manager = mock_manager
@@ -80,7 +80,7 @@ class TestIntegerEnumEmbedded:
             "required": ["priority"]
         }
         
-        with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+        with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
             mock_manager = MagicMock()
             mock_manager._tools = {"test_tool": mock_tool}
             mock_mcp._tool_manager = mock_manager
@@ -119,7 +119,7 @@ class TestAnyOfConstEmbedded:
             "required": ["mode"]
         }
         
-        with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+        with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
             mock_manager = MagicMock()
             mock_manager._tools = {"test_tool": mock_tool}
             mock_mcp._tool_manager = mock_manager
@@ -163,7 +163,7 @@ class TestGitManageActionEnum:
             "required": ["action"]
         }
         
-        with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+        with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
             mock_manager = MagicMock()
             mock_manager._tools = {"git_manage": mock_tool}
             mock_mcp._tool_manager = mock_manager
@@ -212,7 +212,7 @@ class TestMixedTypeEnum:
             "required": ["value"]
         }
         
-        with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+        with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
             mock_manager = MagicMock()
             mock_manager._tools = {"test_tool": mock_tool}
             mock_mcp._tool_manager = mock_manager
@@ -250,7 +250,7 @@ class TestOptionalEnumParameter:
             "required": []  # mode is optional
         }
         
-        with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+        with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
             mock_manager = MagicMock()
             mock_manager._tools = {"test_tool": mock_tool}
             mock_mcp._tool_manager = mock_manager

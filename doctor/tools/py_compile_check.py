@@ -69,13 +69,28 @@ def py_compile_check(
         "total_errors": 0,
     }
 
+    # --- Resolve nexus_mcp root from handy_config ---
+    handy_args = (handy_config or {}).get("args") or []
+    handy_entry = Path(handy_args[0]).resolve() if handy_args else None
+    if not handy_args:
+        handy_root = None
+        handy_reason = "No args configured for nexus_mcp"
+    elif handy_entry and not handy_entry.exists():
+        handy_root = None
+        handy_reason = f"Entry point does not exist: {handy_entry}"
+    else:
+        handy_root = handy_entry.parent if handy_entry else None
+        handy_reason = None
+
     for label, root, reason in [
         ("nexus",       nexus_path, None if nexus_path.is_dir() else f"Nexus root does not exist: {nexus_path}"),
+        ("nexus_mcp",   handy_root, handy_reason),
     ]:
         if root is None or reason is not None:
             results["projects"][label] = {
                 "root": None,
                 "errors": {},
+                "files": [],
                 "unreachable": True,
                 "unreachable_reason": reason or "Path could not be resolved from config",
             }
@@ -87,6 +102,7 @@ def py_compile_check(
             results["projects"][label] = {
                 "root": str(root),
                 "errors": {},
+                "files": [],
                 "unreachable": True,
                 "unreachable_reason": f"Cannot walk directory: {exc}",
             }
@@ -102,6 +118,7 @@ def py_compile_check(
         results["projects"][label] = {
             "root": str(root),
             "errors": errors,
+            "files": [str(f) for f in py_files],
             "unreachable": False,
         }
         results["total_files"] += len(py_files)

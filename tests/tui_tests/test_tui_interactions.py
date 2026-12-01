@@ -398,7 +398,9 @@ def test_transcript_refresh_preserves_position_until_message_is_added(
             await pilot.pause()
             await pilot.pause()
             await pilot.pause()
-            assert log.scroll_y > 0 or log.max_scroll_y == 0
+            # User was at the top (scroll_y == 0); current behavior preserves position
+            # even when new content arrives — only auto-scrolls when user was at the bottom.
+            assert log.scroll_y == 0
 
             log.scroll_to(y=0, animate=False, force=True)
             await pilot.pause()

@@ -187,7 +187,8 @@ class JobItem(ListItem):
 
     def __init__(self, job_id: str, text: str) -> None:
         """Init function."""
-        super().__init__(Label(text))
+        self._label = Label(text)
+        super().__init__(self._label)
         self.job_id = job_id
 
 class SlashCommandItem(ListItem):

@@ -12,7 +12,7 @@ sys.modules['mcp.server.fastmcp'] = MagicMock()
 sys.modules['mcp.server.fastmcp.exceptions'] = MagicMock()
 
 # Now we can import - this will use the mocked modules
-from lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature, _MCP
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature, _MCP
 
 
 def run_test(test_name, mock_tool_params, expected_signature=None, expected_contains=None):

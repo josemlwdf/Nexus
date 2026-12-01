@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
 import pytest
 
-from lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
 
 def make_mock_mcp(tools: dict):
     """Create a mock _MCP object with the given tools dict."""
@@ -65,7 +65,7 @@ class TestGitManageIntegration:
 
     def test_git_manage_all_actions_in_signature(self):
         tool = self._git_manage_tool()
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"git_manage": tool})):
             sig = _tool_usage_signature("git_manage")
 
@@ -76,7 +76,7 @@ class TestGitManageIntegration:
 
     def test_git_manage_exact_action_enum_format(self):
         tool = self._git_manage_tool()
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"git_manage": tool})):
             sig = _tool_usage_signature("git_manage")
 
@@ -88,7 +88,7 @@ class TestGitManageIntegration:
     def test_git_manage_action_not_showing_str(self):
         """Verify the bug is fixed: 'action: str' must NOT appear."""
         tool = self._git_manage_tool()
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"git_manage": tool})):
             sig = _tool_usage_signature("git_manage")
 
@@ -99,7 +99,7 @@ class TestGitManageIntegration:
     def test_git_manage_non_enum_params_still_correct(self):
         """Non-enum parameters (message, paths) still format correctly."""
         tool = self._git_manage_tool()
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"git_manage": tool})):
             sig = _tool_usage_signature("git_manage")
 
@@ -123,7 +123,7 @@ class TestComparisonAcrossTools:
             },
             required=["path"]
         )
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"my_tool": tool})):
             sig = _tool_usage_signature("my_tool")
 
@@ -136,7 +136,7 @@ class TestComparisonAcrossTools:
             {"mode": {"type": "string", "enum": ["fast", "slow"]}},
             required=["mode"]
         )
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"my_tool": tool})):
             sig = _tool_usage_signature("my_tool")
 
@@ -158,7 +158,7 @@ class TestMultiEnumParameters:
             },
             required=["action", "format", "verbose"]
         )
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"my_tool": tool})):
             sig = _tool_usage_signature("my_tool")
 
@@ -180,7 +180,7 @@ class TestMultiEnumParameters:
             },
             required=["source", "level"]
         )
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"my_tool": tool})):
             sig = _tool_usage_signature("my_tool")
 
@@ -204,7 +204,7 @@ class TestEndToEndUserWorkflow:
             {"action": {"type": "string", "enum": actions}},
             required=["action"]
         )
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"git_manage": tool})):
             # Step 1: User calls get_capabilities (simulated via _tool_usage_signature)
             sig = _tool_usage_signature("git_manage")
@@ -230,7 +230,7 @@ class TestEndToEndUserWorkflow:
             {"action": {"type": "string", "enum": actions}},
             required=["action"]
         )
-        with patch("lib.workspace_context.get_capabilities.get_capabilities._MCP",
+        with patch("agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP",
                    make_mock_mcp({"git_manage": tool})):
             sig = _tool_usage_signature("git_manage")
 

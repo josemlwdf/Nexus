@@ -2812,7 +2812,7 @@ def test_task_context_patch_updates_canonical_context(monkeypatch) -> None:
         message for message in result["history"] if message.get("role") == "tool"
     )
     assert "omitted" in context_result["content"]
-    assert "Structured task context" in requests[1]["messages"][0]["content"]
+    assert any("Structured task context" in str(m.get("content", "")) for m in requests[1]["messages"])
     assert "scratchpad" not in str(requests[1]["messages"])
 
 def test_selected_instruction_prompt_stays_fixed_after_context_patch(
@@ -3258,8 +3258,10 @@ def test_fallback_attempts_count_with_each_model_limit(monkeypatch) -> None:
     )
     assert result["status"] == "completed"
     assert len(observed) == 1
+    # No system messages are injected (no agent_prompt/session_context in this call),
+    # so all 10 history messages fit within the second model's context_window=10.
     assert observed[0][1] == [
-        item for i in range(1, 5) for item in (str(i), f"answer {i}")
+        item for i in range(5) for item in (str(i), f"answer {i}")
     ]
 
 def test_context_limit_error_when_first_and_latest_do_not_fit(monkeypatch) -> None:
@@ -3713,27 +3715,25 @@ def test_system_message_prefix_order_no_stale_warning(monkeypatch) -> None:
     assert captured, "completion() was never called"
     messages = captured[0]["messages"]
     system_msgs: list = [m for m in messages if m.get("role") == "system"]
+    all_msgs: list = [m for m in messages if m.get("role") in ("system", "user")]
 
-    assert len(system_msgs) >= 3, (
-        f"Expected at least 3 system messages, got {len(system_msgs)}: "
-        f"{[m['content'][:60] for m in system_msgs]}"
+    # ROLE prompt must be first system message
+    assert system_msgs and "ROLE" in system_msgs[0]["content"], (
+        f"Expected ROLE prompt at system[0], got: {system_msgs[0]['content'][:80] if system_msgs else 'none'}"
     )
-    # [0] ROLE prompt — most static, anchors the KV-cache prefix
-    assert "ROLE" in system_msgs[0]["content"], (
-        f"Expected ROLE prompt at index 0, got: {system_msgs[0]['content'][:80]}"
-    )
-    # [1] structured session context
-    assert "Structured session context" in system_msgs[1]["content"], (
-        f"Expected session context at index 1, got: {system_msgs[1]['content'][:80]}"
+    # Session context must be second system message
+    assert len(system_msgs) >= 2 and "Structured session context" in system_msgs[1]["content"], (
+        f"Expected session context at system[1], got: {system_msgs[1]['content'][:80] if len(system_msgs) > 1 else 'none'}"
     )
     assert "nexus" in system_msgs[1]["content"]
-    # [2] structured task context
-    assert "Structured task context" in system_msgs[2]["content"], (
-        f"Expected task context at index 2, got: {system_msgs[2]['content'][:80]}"
+    # Task context is in dynamic suffix — may be converted to user role
+    task_ctx_msg = next(
+        (m for m in all_msgs if "Structured task context" in str(m.get("content", ""))), None
     )
-    assert "Write tests" in system_msgs[2]["content"]
+    assert task_ctx_msg is not None, "Structured task context missing from messages"
+    assert "Write tests" in str(task_ctx_msg.get("content", ""))
     # stale-goal warning must be absent
-    all_content = " ".join(m["content"] for m in system_msgs)
+    all_content = " ".join(str(m.get("content", "")) for m in all_msgs)
     assert "goal may be stale" not in all_content, (
         "Stale warning should not appear when provider says cleared"
     )
@@ -3772,27 +3772,30 @@ def test_system_message_prefix_order_with_stale_warning(monkeypatch) -> None:
     assert captured, "completion() was never called"
     messages = captured[0]["messages"]
     system_msgs: list = [m for m in messages if m.get("role") == "system"]
+    all_msgs: list = [m for m in messages if m.get("role") in ("system", "user")]
 
-    assert len(system_msgs) >= 4, (
-        f"Expected >=4 system messages (ROLE+session+task+stale), got {len(system_msgs)}: "
-        f"{[m['content'][:60] for m in system_msgs]}"
+    # ROLE prompt must be first system message
+    assert system_msgs and "ROLE" in system_msgs[0]["content"], (
+        f"ROLE expected at system[0]: {system_msgs[0]['content'][:80] if system_msgs else 'none'}"
     )
-    # Ordering: ROLE first
-    assert "ROLE" in system_msgs[0]["content"], (
-        f"ROLE expected at [0]: {system_msgs[0]['content'][:80]}"
+    # Session context must be second system message
+    assert len(system_msgs) >= 2 and "Structured session context" in system_msgs[1]["content"], (
+        f"session ctx expected at system[1]: {system_msgs[1]['content'][:80] if len(system_msgs) > 1 else 'none'}"
     )
-    # Session second
-    assert "Structured session context" in system_msgs[1]["content"], (
-        f"session ctx expected at [1]: {system_msgs[1]['content'][:80]}"
+    # Task context is in dynamic suffix — may be converted to user role
+    task_ctx_msg = next(
+        (m for m in all_msgs if "Structured task context" in str(m.get("content", ""))), None
     )
-    # Task third
-    assert "Structured task context" in system_msgs[2]["content"], (
-        f"task ctx expected at [2]: {system_msgs[2]['content'][:80]}"
+    assert task_ctx_msg is not None, "Structured task context missing from messages"
+    # Stale warning also in dynamic suffix — may be converted to user role
+    stale_msg = next(
+        (m for m in all_msgs if "goal may be stale" in str(m.get("content", ""))), None
     )
-    # Stale warning last — must never precede the structural messages
-    assert "goal may be stale" in system_msgs[3]["content"], (
-        f"stale warning expected at [3]: {system_msgs[3]['content'][:80]}"
-    )
+    assert stale_msg is not None, "Stale warning missing from messages"
+    # Stale warning must come after (or in the same message as) task context
+    task_idx = all_msgs.index(task_ctx_msg)
+    stale_idx = all_msgs.index(stale_msg)
+    assert task_idx <= stale_idx, "Stale warning must appear after or with task context"
 
 def test_request_keeps_latest_update_task_context_pair(monkeypatch) -> None:
     """The newest context patch and matching result stay paired in history."""
@@ -3853,12 +3856,12 @@ def test_request_keeps_latest_update_task_context_pair(monkeypatch) -> None:
 
     second_messages: list[dict] = requests[1]["messages"]
 
-    # 1. Structured task context must be in the system prompt of request 2
+    # 1. Structured task context must be present in request 2 (may be user role after provider normalization)
     assert any(
-        m.get("role") == "system"
+        m.get("role") in ("system", "user")
         and "Structured task context" in str(m.get("content", ""))
         for m in second_messages
-    ), "Structured task context missing from second request system prompt"
+    ), "Structured task context missing from second request"
 
     assert any(
         call.get("id") == "ctx-1"
@@ -3914,7 +3917,7 @@ def test_request_keeps_direct_update_task_context_pair(monkeypatch) -> None:
     second_messages: list[dict] = requests[1]["messages"]
 
     assert any(
-        m.get("role") == "system"
+        m.get("role") in ("system", "user")
         and "Structured task context" in str(m.get("content", ""))
         for m in second_messages
     ), "Structured task context missing from second request"
@@ -4380,12 +4383,12 @@ def test_long_history_unchanged_goal_still_warns(monkeypatch) -> None:
     )
 
     assert result["status"] == "completed"
-    system_content = " ".join(
-        message["content"]
+    all_content = " ".join(
+        str(message.get("content", ""))
         for message in captured[0]["messages"]
-        if message.get("role") == "system"
+        if message.get("role") in ("system", "user")
     )
-    assert "goal may be stale" in system_content
+    assert "goal may be stale" in all_content
 
 
 # ---------------------------------------------------------------------------

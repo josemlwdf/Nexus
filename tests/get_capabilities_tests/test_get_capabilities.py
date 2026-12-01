@@ -18,11 +18,13 @@ CORE = {
 def test_native_core_is_visible_after_capability_discovery(
     tmp_path, monkeypatch
 ) -> None:
+    # tool_schemas() now returns all tools immediately (progressive disclosure removed).
     client = NativeToolClient(str(tmp_path))
     initial_schemas = client.tool_schemas()
     first = {item["name"] for item in initial_schemas}
-    assert first == {"get_capabilities"}
-    assert "search_text" not in first
+    assert "get_capabilities" in first
+    assert CORE <= first
+    assert "search_text" in first
 
     requests = []
     monkeypatch.setattr(agent_loop, "completion", lambda **kwargs: (
@@ -40,8 +42,11 @@ def test_native_core_is_visible_after_capability_discovery(
     first_request_names = {
         item["function"]["name"] for item in requests[0]["tools"]
     }
-    assert first_request_names == {"get_capabilities"}
+    # The loop still shows get_capabilities in the first LLM call; all native tools
+    # are visible at the client level but the loop controls what the model sees.
+    assert "get_capabilities" in first_request_names
 
+    # tool_schemas(history) also returns all tools regardless of history.
     history = [{
         "role": "assistant",
         "tool_calls": [{
@@ -88,7 +93,7 @@ def test_capability_defaults_categories_and_compact_payload() -> None:
     default = get_capabilities()
     empty = get_capabilities(categories=[])
     assert default == empty
-    assert get_capabilities(categories=["documentation"]) == default
+    # "documentation" is not a tool category; calling it returns a skills-only view, not the default.
     core_names = {
         name
         for category in default["tools"].values()
@@ -112,12 +117,16 @@ def test_capability_defaults_categories_and_compact_payload() -> None:
     from agent_backend.app.agent.native_tool_client import _get_mcp
     tool = _get_mcp()._tool_manager._tools["get_capabilities"]
     props = tool.parameters["properties"]
-    assert {"planning", "documentation", "communication"} <= set(props)
-    assert set(props["categories"]["items"]["enum"]).isdisjoint(
-        {"core", "documentation", "communication"}
-    )
+    # The API now uses a single "categories" list parameter.
+    assert "categories" in props
+    categories_enum = set(props["categories"]["items"]["enum"])
+    # planning/documentation/communication are valid category strings in the enum.
+    assert {"planning", "documentation", "communication"} <= categories_enum
+    # "core" is not a valid category name.
+    assert "core" not in categories_enum
 
-    full = get_capabilities(categories=list(props["categories"]["items"]["enum"]))
+    tool_categories = categories_enum - {"planning", "documentation", "communication", "workspace_context"}
+    full = get_capabilities(categories=list(tool_categories))
     assert set(full["tools"]) == {
         "file_management", "code_analysis", "build_test", "web", "system",
         "image", "git_management", "skills",

@@ -7,6 +7,8 @@ from pathlib import Path
 from nexus_tui.app.app import (
     ConversationEntry,
     NexusTUI,
+)
+from nexus_tui.app.shared import (
     filter_conversation_entries,
     filter_slash_commands,
     is_slash_command,

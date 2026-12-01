@@ -418,10 +418,11 @@ class TestCompactionProviderFailureLogging:
         model_entry = providers[0]
 
         # Build a history that exceeds the trigger so compaction is attempted.
+        # Must exceed _MIN_COMPACTION_TOKENS (8000) to bypass the early-exit guard.
         history = [
             {"role": "user", "content": _make_text("User", 500)},
             {"role": "assistant", "content": _make_text("Assistant", 500)},
-        ] * 4
+        ] * 10
         context = empty_context()
         context["goal"] = "test goal"
 
@@ -437,8 +438,8 @@ class TestCompactionProviderFailureLogging:
                 context=context,
                 checkpoint=0,
                 history=history,
-                budget=8000,
-                effective_request_limit=2000,
+                budget=80000,
+                effective_request_limit=20000,
                 compaction_trigger_ratio=0.1,
             )
 
@@ -475,7 +476,7 @@ class TestCompactionProviderFailureLogging:
         history = [
             {"role": "user", "content": _make_text("User", 500)},
             {"role": "assistant", "content": _make_text("Asst", 500)},
-        ] * 4
+        ] * 10
         context = empty_context()
         context["goal"] = "test"
 
@@ -491,8 +492,8 @@ class TestCompactionProviderFailureLogging:
                 context=context,
                 checkpoint=0,
                 history=history,
-                budget=8000,
-                effective_request_limit=2000,
+                budget=80000,
+                effective_request_limit=20000,
                 compaction_trigger_ratio=0.1,
             )
 

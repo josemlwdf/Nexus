@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 # Direct import without package structure
 sys.path.insert(0, str(Path(__file__).parent))
-from get_capabilities import _tool_usage_signature
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _tool_usage_signature
 
 
 def test_simple_string_type_preserved():
@@ -23,7 +23,7 @@ def test_simple_string_type_preserved():
         "required": ["name"]
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -48,7 +48,7 @@ def test_simple_integer_type_preserved():
         "required": ["count"]
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -73,7 +73,7 @@ def test_simple_boolean_type_preserved():
         "required": ["enabled"]
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -98,7 +98,7 @@ def test_simple_number_type_preserved():
         "required": ["price"]
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -121,7 +121,7 @@ def test_optional_parameter_syntax_preserved():
         "required": []  # name is optional
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -146,7 +146,7 @@ def test_default_value_display_preserved():
         "required": []
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -171,7 +171,7 @@ def test_integer_default_preserved():
         "required": []
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -195,7 +195,7 @@ def test_union_type_preserved():
         "required": ["value"]
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -212,7 +212,7 @@ def test_no_schema_returns_empty_parens():
     mock_tool = MagicMock()
     mock_tool.parameters = None  # No schema
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -232,7 +232,7 @@ def test_empty_properties_returns_empty_parens():
         "properties": {}
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager
@@ -257,7 +257,7 @@ def test_multiple_parameters_comma_separated():
         "required": ["name", "count", "enabled"]
     }
     
-    with patch('lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
+    with patch('agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities._MCP') as mock_mcp:
         mock_manager = MagicMock()
         mock_manager._tools = {"test_tool": mock_tool}
         mock_mcp._tool_manager = mock_manager

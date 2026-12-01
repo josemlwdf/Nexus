@@ -95,18 +95,18 @@ def test_context_indicator_renders_token_usage_and_percentage(monkeypatch) -> No
             assert "Total: ~10k tokens" in str(session.render())
             assert str(session.render().spans[0].style) == MUTED_COLOR
 
-            # Mock 65,000 tokens (65% -> GOLD_COLOR)
-            with patch.object(app, "_estimate_request_tokens", return_value=65_000):
+            # Mock 85,000 tokens (85% -> GOLD_COLOR, threshold is >= 80%)
+            with patch.object(app, "_estimate_request_tokens", return_value=85_000):
                 app._update_context_indicator(job)
             content = str(indicator.render())
-            assert "ctx ~65k/100k 65%" in content
+            assert "ctx ~85k/100k 85%" in content
             assert str(session.render().spans[0].style) == GOLD_COLOR
 
-            # Mock 90,000 tokens (90% -> ERROR_COLOR)
-            with patch.object(app, "_estimate_request_tokens", return_value=90_000):
+            # Mock 96,000 tokens (96% -> ERROR_COLOR, threshold is >= 95%)
+            with patch.object(app, "_estimate_request_tokens", return_value=96_000):
                 app._update_context_indicator(job)
             content = str(indicator.render())
-            assert "ctx ~90k/100k 90%" in content
+            assert "ctx ~96k/100k 96%" in content
             assert str(session.render().spans[0].style) == ERROR_COLOR
 
     asyncio.run(run_test())
@@ -268,14 +268,16 @@ def test_session_indicators_are_mounted_in_topbar_and_connection_status_is_minim
             topbar = app.query_one("#topbar")
             prompt_box = app.query_one("#prompt-box")
 
+            # answer-model is in #prompt-header (inside #prompt-box), not in #topbar
+            # context-indicator, session-token-indicator, working-dir are in #prompt-footer
             for widget_id in (
                 "#answer-model",
                 "#context-indicator",
                 "#session-token-indicator",
                 "#working-dir",
             ):
-                assert topbar.query_one(widget_id) is not None
-                assert not prompt_box.query(widget_id)
+                assert prompt_box.query_one(widget_id) is not None
+                assert not topbar.query(widget_id)
 
             status_text = str(app.query_one("#connection-status", Label).render())
             assert "Connected" in status_text

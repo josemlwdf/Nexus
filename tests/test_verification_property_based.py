@@ -18,7 +18,7 @@ import json
 import re
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
 from agent_backend.app.agent.goals import _find_confirmation_evidence
@@ -426,6 +426,11 @@ class TestNumberFormatInvarianceProperty:
         self, word: str, digit: str, prefix: str, suffix: str
     ) -> None:
         """Word number in arbitrary context normalizes same as digit in same context."""
+        # Skip cases where the last token of prefix is a word-tens (twenty, thirty, …)
+        # because "thirty eleven" normalizes as compound (41) but "thirty 11" becomes "30 11".
+        _tens_words = {"twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"}
+        prefix_tokens = prefix.split()
+        assume(not prefix_tokens or prefix_tokens[-1].casefold() not in _tens_words)
         # Use space to guarantee word boundary
         word_form = f"{prefix} {word} {suffix}"
         digit_form = f"{prefix} {digit} {suffix}"

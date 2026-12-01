@@ -773,7 +773,7 @@ def test_classified_new_objective_reaches_next_model_request(tmp_path, monkeypat
     injected_context = "\n".join(
         message.get("content", "")
         for message in request_messages
-        if message.get("role") == "system"
+        if message.get("role") in ("system", "user")
     )
     assert "second objective" in injected_context
     assert "old episode decision" not in injected_context

@@ -34,15 +34,16 @@ def test_mcp_info_lists_native_then_each_server_alphabetically() -> None:
         ui = FakeUI()
         await NexusHttpMixin._show_mcp_info(ui)
         available_tools = ui.message.plain.split("Available Tools\n", 1)[1]
+        # Servers are sorted alphabetically: mcp-x < mcp-y < nexus
         assert available_tools.splitlines() == [
             "- ask_question (Nexus)",
             "- spawn_subagent (Nexus)",
-            "- get_tool_details (subagent-only)",
-            "- invoke_tool (subagent-only)",
             "- first (MCP mcp-x)",
             "- second (MCP mcp-x)",
             "- alpha (MCP mcp-y)",
             "- zeta (MCP mcp-y)",
+            "- get_tool_details (subagent-only)",
+            "- invoke_tool (subagent-only)",
         ]
 
     asyncio.run(run_test())

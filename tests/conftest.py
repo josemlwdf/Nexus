@@ -52,9 +52,12 @@ def app_client(tmp_path, monkeypatch) -> None:
         encoding="utf-8",
     )
 
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
     monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("AGENT_DB_PATH", str(db_path))
     monkeypatch.setenv("AGENT_WORKER_THREADS", "1")
+    monkeypatch.setenv("NEXUS_DEFAULT_WORKSPACE_ROOT", str(workspace_dir))
 
     app = create_app()
     app.config["TESTING"] = True

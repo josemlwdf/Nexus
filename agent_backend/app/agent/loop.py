@@ -1244,12 +1244,13 @@ def _append_tool_usage_event(
             index
             for index, item in enumerate(messages)
             if item.get("role") == "user"
-            or item.get("role") == "assistant"
+            or (item.get("role") == "assistant" and item.get("content"))
         ),
         default=-1,
     )
-    # Reuse the tool group since the last assistant message (user or tool-calling);
-    # each new assistant turn sets a new boundary so rounds get distinct groups.
+    # Reuse the tool group since the last user/assistant-text message.
+    # Pure tool-dispatch assistant messages (content=None) don't advance the boundary,
+    # so consecutive tool rounds share one group until a real user or text reply appears.
     group = next(
         (
             item
@@ -2745,18 +2746,6 @@ def run_agent_loop(
     from .context import normalize_context
 
     active_context = normalize_context(task_context)
-    # When a previous interaction has fully completed and the user sends a new
-    # objective, the stale goal and transient blockers from the prior turn are
-    # no longer meaningful.  Reset them so the new task starts with a clean slate.
-    if active_context.get("goal") and _has_prior_completed_turn(messages):
-        active_context = {
-            **active_context,
-            "goal": "",
-            "plan": [],
-            "acceptance_criteria": [],
-            "completed_work": [],
-            "blockers": [],
-        }
     active_checkpoint = context_checkpoint
     stale_goal_warning_cleared: bool = False
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
@@ -3117,6 +3106,7 @@ def run_agent_loop(
             if completion is None:
                 raise RuntimeError("litellm_unavailable")
 
+            incoming_steering: list = []
             if steering_message_consumer is not None:
                 incoming_steering = steering_message_consumer(messages)
                 messages.extend(incoming_steering)
@@ -3126,15 +3116,6 @@ def run_agent_loop(
                     from .context import normalize_context
 
                     active_context = normalize_context(task_context)
-                    if active_context.get("goal") and _has_prior_completed_turn(messages):
-                        active_context = {
-                            **active_context,
-                            "goal": "",
-                            "plan": [],
-                            "acceptance_criteria": [],
-                            "completed_work": [],
-                            "blockers": [],
-                        }
                     active_checkpoint = context_checkpoint
                     if incoming_steering and active_context.get("goal") != prior_goal:
                         stale_goal_warning_cleared: bool = True
@@ -3358,7 +3339,19 @@ def run_agent_loop(
                                 "content": "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed.",
                             }
                         )
-                    request_messages = static_prefix + request_messages + dynamic_suffix
+                    # When steering messages arrived this iteration, place them
+                    # after the task-context suffix so the user's latest
+                    # instruction is the last thing the model sees.
+                    n_steering = len(incoming_steering)
+                    if n_steering and len(request_messages) >= n_steering:
+                        request_messages = (
+                            static_prefix
+                            + request_messages[:-n_steering]
+                            + dynamic_suffix
+                            + request_messages[-n_steering:]
+                        )
+                    else:
+                        request_messages = static_prefix + request_messages + dynamic_suffix
                     context_limit = entry.get("context_window_tokens")
                     effective_limit = (
                         min(filter(None, [context_limit, effective_model_budget]))
@@ -3407,8 +3400,10 @@ def run_agent_loop(
 
                     if thinking_level == "none":
                         completion_kwargs["think"] = False
-                    else:
+                    elif is_parent_agent:
                         completion_kwargs["reasoning_effort"] = thinking_level or _auto_effort()
+                    elif thinking_level:
+                        completion_kwargs["reasoning_effort"] = thinking_level
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -4379,7 +4374,7 @@ def run_agent_loop(
                                 "error_code": "tool_removed",
                             }
                         elif (
-                            raw_name in tool_lookup.values()
+                            (raw_name in tool_lookup.values() or is_unwrapped_invoke_tool)
                             and tool_executor is not None
                         ):
                             failure_stage: str = "dispatch"
@@ -4603,12 +4598,30 @@ def run_agent_loop(
                 deferred_pending = bool(
                     defer_user_messages_pending and defer_user_messages_pending()
                 )
-                # Always continue the loop so the agent can inspect tool results
-                # before giving its final response.  Triggering early exit on a
-                # turn that still has tool_calls (mid-turn narration alongside a
-                # commit) caused the Completion Evaluator to fire before the agent
-                # saw the commit result.  Pure completion turns (tool_calls empty)
-                # are handled after the model's next response below.
+                # When the assistant committed (or performed another single
+                # mutating op) AND included inline narration, we can skip the
+                # extra model round-trip and return immediately.  This is safe
+                # because _is_terminal_tool_batch only fires when the tool
+                # already succeeded (result is in `messages`) and the assistant
+                # already wrote the final sentence.
+                if assistant_content and _is_terminal_tool_batch(message, messages):
+                    final_content = assistant_content
+                    for _tidx in range(len(messages) - 1, -1, -1):
+                        if (
+                            messages[_tidx].get("role") == "assistant"
+                            and messages[_tidx].get("tool_calls")
+                        ):
+                            messages[_tidx] = {**messages[_tidx], "content": final_content}
+                            break
+                    record_progress(None)
+                    return {
+                        "status": "completed",
+                        "history": messages,
+                        "output": final_content,
+                        "error": None,
+                        "selected_model": selected_entry.get("id") if selected_entry else None,
+                        "selected_model_fallback": bool(selected_index),
+                    }
                 continue
             content = message.get("content") if message else ""
             if wait_for_result_pending and wait_for_result_pending():

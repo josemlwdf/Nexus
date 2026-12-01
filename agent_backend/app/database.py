@@ -3101,11 +3101,16 @@ def consume_steering_messages(
         previous_goal = str(previous_context.get("goal") or "").strip()
 
         if substantive_rows:
-            # Refresh goal/context/contract from the last substantive turn.
+            # Refresh task context and contract from the last substantive steering turn.
+            # Steering is within the current task episode: criteria/pending_work/blockers
+            # are refreshed, but the formal task objective is preserved unchanged.
             last_substantive = substantive_rows[-1]["content"]
             objective = str(last_substantive or "").strip()
             context = _task_context_for_prompt(previous_context, objective)
             previous_contract = json.loads(active_row["goal_contract"] or "{}")
+            contract = _contract_for_steered_objective(previous_contract, objective)
+            # Restore the original objective — steering does not change the task.
+            contract["objective"] = previous_contract.get("objective", objective)
             passed = [
                 item for item in (previous_contract.get("criteria") or [])
                 if isinstance(item, dict) and item.get("status") == "passed"
@@ -3114,7 +3119,6 @@ def consume_steering_messages(
                 active.setdefault("turn_history", []).append(
                     {"criteria": passed, "archived_at": _utc_now_iso()}
                 )
-            contract = _contract_for_steered_objective(previous_contract, objective)
             if objective != previous_goal:
                 context["pending_work"] = []
                 context["blockers"] = []
@@ -3122,7 +3126,6 @@ def consume_steering_messages(
                     **(active.get("turn_state") or {}),
                     "stale_goal_warning_cleared": True,
                 }
-            active["objective"] = str(last_substantive or "").strip()
             active["goal_contract"] = contract
             active["task_context"] = {
                 key: value for key, value in context.items() if key != "project_facts"
@@ -3213,8 +3216,11 @@ def finalize_job_or_continue(
                 context = _task_context_for_prompt(
                     context, substantive_steering[-1]["content"]
                 )
-                new_objective = str(substantive_steering[-1]["content"] or "").strip()
-                new_contract = _contract_for_steered_objective(previous_contract, new_objective)
+                new_objective_text = str(substantive_steering[-1]["content"] or "").strip()
+                new_contract = _contract_for_steered_objective(previous_contract, new_objective_text)
+                # Restore the original objective — steering is within the current
+                # task episode and must not change the formally tracked task objective.
+                new_contract["objective"] = previous_contract.get("objective", new_objective_text)
                 passed = [
                     item for item in (previous_contract.get("criteria") or [])
                     if isinstance(item, dict) and item.get("status") == "passed"
@@ -3223,7 +3229,6 @@ def finalize_job_or_continue(
                     active_task.setdefault("turn_history", []).append(
                         {"criteria": passed, "archived_at": _utc_now_iso()}
                     )
-                active_task["objective"] = new_objective
                 active_task["goal_contract"] = new_contract
             else:
                 context = json.loads(job["task_context"] or "{}")

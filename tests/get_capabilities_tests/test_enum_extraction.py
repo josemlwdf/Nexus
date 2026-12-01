@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
-from lib.workspace_context.get_capabilities.get_capabilities import _extract_enum_values
+from agent_backend.app.tools.lib.workspace_context.get_capabilities.get_capabilities import _extract_enum_values
 
 class TestEnumFieldPattern:
     """Tests for Pattern 1: enum field."""

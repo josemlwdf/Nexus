@@ -1712,9 +1712,10 @@ def test_queued_steering_mixed_flags_updates_from_last_substantive(tmp_path) -> 
 
     assert len(added) == 2
     stored = get_job(db_path, job["id"])
-    # Goal must come from the substantive message, not the trailing "continue".
+    # task_context.goal must come from the substantive message, not the trailing "continue".
     assert stored["task_context"]["goal"] == "also add error handling"
-    assert stored["active_task"]["objective"] == "also add error handling"
+    # Steering stays within the current episode — objective is unchanged.
+    assert stored["active_task"]["objective"] == "implement the parser"
 
 def test_all_non_substantive_steering_keeps_current_objective(tmp_path) -> None:
     """consume_steering_messages with only ack messages must not change the active objective."""

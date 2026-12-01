@@ -119,8 +119,8 @@ def test_count_turn_tool_calls_counts_tool_messages() -> None:
         },
         {"role": "tool", "tool_call_id": "tc1", "content": "file contents"},
     ]
-    # 1 assistant tool_call entry + 1 tool result = 2
-    assert _count_turn_tool_calls(history) == 2
+    # counts tool result messages only (1), not assistant tool_calls, to avoid double-counting
+    assert _count_turn_tool_calls(history) == 1
 
 
 def test_count_turn_tool_calls_stops_at_latest_user_message() -> None:
