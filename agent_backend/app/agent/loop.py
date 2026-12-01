@@ -908,9 +908,9 @@ def _provider_messages(
     of the chat message protocol and can both break gateways and change cache
     keys, so only standard message fields are sent.
 
-    Tool results are bounded at ingestion time before being stored in messages[].
-    _provider_messages applies a consistent bound on every request so messages
-    remain byte-identical across subsequent provider calls.
+    Tool results are bounded once at ingestion time (via _limit_tool_result_at_ingestion)
+    before being stored in messages[]. _provider_messages is a pure metadata-stripping
+    step that never modifies tool result content.
     """
     provider_messages: list[dict[str, Any]] = []
     seen_conversation: bool = False
@@ -925,17 +925,6 @@ def _provider_messages(
             for key, value in message.items()
             if key in _PROVIDER_MESSAGE_FIELDS
         }
-        if role == "tool":
-            content = provider_message.get("content")
-            if content is not None:
-                from .context import bounded_tool_result_preview
-
-                bounded = bounded_tool_result_preview(
-                    content,
-                    tool_result_preview_chars,
-                    event_id=provider_message.get("tool_call_id"),
-                )
-                provider_message["content"] = _message_content_to_text(bounded)
         # Non-leading system messages (events/feedback inserted after conversation has begun)
         # break strict user/assistant alternating providers like Gemini and Anthropic.
         # Normalize them to user messages with a [System] prefix so they are valid turns.
@@ -4520,11 +4509,19 @@ def run_agent_loop(
                         _provider_model_result = {
                             k: v for k, v in model_result.items() if k != "git_state"
                         }
+                    _raw_tool_content = _message_content_to_text(_provider_model_result)
+                    _bounded_tool_content = _limit_tool_result_at_ingestion(
+                        _raw_tool_content,
+                        tool_name=effective_tool_name or raw_name or "",
+                        tool_arguments=nested_arguments if isinstance(nested_arguments, dict) else {},
+                        call_id=str(call.get("id") or ""),
+                        session_workspace=(session_context or {}).get("session_workspace"),
+                    )
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.get("id"),
-                            "content": _message_content_to_text(_provider_model_result),
+                            "content": _bounded_tool_content,
                         }
                     )
                     _append_tool_usage_event(messages, call, model_result)

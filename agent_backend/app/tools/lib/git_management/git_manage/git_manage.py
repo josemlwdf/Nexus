@@ -1973,13 +1973,13 @@ def git_manage(
         if _absent:
             result["truncated_files"] = _absent
 
-        stdout_len = len(result.get("stdout") or "")
-        if stdout_len > 12000 or result.get("stdout_truncated"):
-            result["stdout_truncated"] = True
+        if result.get("stdout_truncated"):
             result["truncated_files_hint"] = (
                 "Diff output was truncated. "
                 "The stat summary above shows all changed files. "
-                "Use diff_paths=['file'] to view a specific file."
+                "Inspect ALL truncated_files in a SINGLE call: "
+                "diff_paths=[<list all truncated file paths here>]. "
+                "Do not issue one call per file."
             )
         if include_status:
             try:
