@@ -60,6 +60,7 @@ from .native_tool_registry import (
     TASK_CONTEXT_TOOL_NAME,
 )
 from .toolset_tiers import build_deferred_tool_index, filter_to_tier1
+from .skill_tiers import build_skills_index
 from .tool_names import (
     DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS,
 )
@@ -2823,6 +2824,20 @@ def run_agent_loop(
         _tokens = set(text.strip().lower().split())
         return bool(_tokens) and _tokens.issubset(_GREETING_TOKENS)
 
+    _GIT_INTENT_KEYWORDS: frozenset[str] = frozenset({
+        "commit", "diff", "stash", "branch", "push", "pull", "merge",
+        "rebase", "checkout", "add", "git",
+        "status", "log", "blame", "repository",
+    })
+
+    def _has_git_intent(text: str) -> bool:
+        return bool(set(text.lower().split()) & _GIT_INTENT_KEYWORDS)
+
+    def _coerce_bool_strings(a: dict) -> dict:
+        if not isinstance(a, dict):
+            return a
+        return {k: (True if v == "True" else False if v == "False" else v) for k, v in a.items()}
+
     _stale_warning_suppressed = False
     if not active_context.get("goal") and context_updater is not None:
         _goal_candidate: str | None = None
@@ -3122,18 +3137,36 @@ def run_agent_loop(
     # Tier-2 tools remain registered for execution; the agent discovers their
     # full schemas via get_tool_details when needed.
     if enable_tier_filtering and mode in {"agent", "multiagent"}:
+        # Auto-promote git_manage to Tier-1 when the user request or recent
+        # history signals clear git intent so the model can call it immediately
+        # without a get_tool_details round-trip.
+        _recent_user_text = " ".join(
+            str(m.get("content") or "")
+            for m in messages[-5:]
+            if isinstance(m, dict) and m.get("role") == "user"
+        )
+        _git_exceptions: frozenset[str] = (
+            frozenset({"git_manage"})
+            if (_has_git_intent(prompt or "") or _has_git_intent(_recent_user_text))
+            else frozenset()
+        )
         _tier1_names = {t.get("function", {}).get("name") for t in litellm_tools}
-        litellm_tools = filter_to_tier1(litellm_tools)
+        litellm_tools = filter_to_tier1(litellm_tools, exceptions=_git_exceptions)
         # Remove deferred tools from the lookup only if they were tier-2 natives;
         # keep MCP proxy entries so invoke_tool continues to route correctly.
         _removed = _tier1_names - {t.get("function", {}).get("name") for t in litellm_tools}
         for _removed_name in _removed:
             tool_lookup.pop(_removed_name, None)
-        # Inject deferred tool index into the system prompt once per session so the
-        # agent knows these tools exist and how to load their schemas on demand.
-        _deferred_index = build_deferred_tool_index()
-        if _deferred_index:
+        # Inject compact 1-line index only for tools that are actually deferred this turn.
+        _actually_deferred = frozenset(_removed)
+        _deferred_index = build_deferred_tool_index(_actually_deferred)
+        if _deferred_index and not _is_greeting_turn:
             run_agent_prompt = run_agent_prompt + "\n\nAVAILABLE ON DEMAND\n" + _deferred_index
+        # Inject skills index (Tier 2A always + Tier 2B stack-gated).
+        _repo_path = (session_context or {}).get("session_workspace")
+        _skills_index = build_skills_index(_repo_path)
+        if _skills_index and not _is_greeting_turn:
+            run_agent_prompt = run_agent_prompt + "\n\n" + _skills_index
 
     task_execution_outcome_seen = False
 
@@ -3375,7 +3408,7 @@ def run_agent_loop(
                         static_prefix.append(
                             {"role": "system", "content": request_agent_prompt}
                         )
-                    if session_context:
+                    if session_context and not _is_greeting_turn:
                         bounded_session = bound_structured_context(
                             session_context,
                             budget_tokens=session_context_budget_tokens,
@@ -3531,6 +3564,8 @@ def run_agent_loop(
                         completion_kwargs["think"] = False
                     else:
                         completion_kwargs["reasoning_effort"] = thinking_level or _auto_effort()
+                    if _is_greeting_turn:
+                        completion_kwargs["reasoning_effort"] = "none"
                     api_key = entry.get("api_key")
                     key_env = entry.get("api_key_env")
                     if api_key or key_env:
@@ -4465,6 +4500,7 @@ def run_agent_loop(
                             and tool_executor is not None
                         ):
                             failure_stage: str = "dispatch"
+                            args = _coerce_bool_strings(args)
                             result = tool_executor(raw_name, args)
                             if _is_target_validation_error(result):
                                 original_error = result

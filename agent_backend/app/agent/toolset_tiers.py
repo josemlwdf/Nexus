@@ -61,12 +61,25 @@ def build_deferred_tool_index(available: frozenset[str] | None = None) -> str:
     return (_DEFERRED_HEADER + "\n".join(lines)) if lines else ""
 
 
-def filter_to_tier1(schemas: list[dict]) -> list[dict]:
-    """Return only Tier-1 schemas from a list of LiteLLM tool dicts."""
+def filter_to_tier1(
+    schemas: list[dict],
+    exceptions: frozenset[str] | None = None,
+) -> list[dict]:
+    """Remove Tier-2 tool schemas from the LLM payload.
+
+    Tier-1 and unregistered (e.g. MCP proxy) tools pass through unchanged.
+    Tier-2 tools are removed unless their name appears in *exceptions*, which
+    allows callers to promote specific Tier-2 tools (e.g. git_manage when the
+    user request has clear git intent) without permanently moving them to Tier 1.
+    """
+    _exc = exceptions or frozenset()
     return [
         s
         for s in schemas
         if isinstance(s, dict)
         and isinstance(s.get("function"), dict)
-        and s["function"].get("name") in TIER_1_TOOLS
+        and (
+            s["function"].get("name") not in TIER_2_TOOLS
+            or s["function"].get("name") in _exc
+        )
     ]
