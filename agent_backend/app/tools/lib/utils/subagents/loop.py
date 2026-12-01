@@ -62,6 +62,19 @@ def _tool_subagent_result(**args) -> dict:
     return _call_subagent_tool("subagent_result", args)
 
 
+def _tool_subagent_run(**args) -> dict:
+    """Expose subagent_run as a regular callable for the loop allowlist."""
+    return _call_subagent_tool("subagent_run", args)
+
+
+def _tool_get_tool_details(name: str) -> dict:
+    """Return the argument schema for a named tool from the in-process allowlist."""
+    schema = _TOOL_ARGUMENTS.get(name)
+    if schema is None:
+        return {"error": f"Unknown tool '{name}'.", "available": sorted(_TOOL_ARGUMENTS)}
+    return {"name": name, "arguments": schema}
+
+
 _ALLOWED_TOOLS: dict[str, ToolFn] = {
     "read_files": read_files.read_files,
     "search_text": code_search.search_text,
@@ -75,8 +88,30 @@ _ALLOWED_TOOLS: dict[str, ToolFn] = {
     # Resolve these lazily: tools imports loop during module initialization.
     "subagent_status": _tool_subagent_status,
     "subagent_result": _tool_subagent_result,
+    "subagent_run": _tool_subagent_run,
+    "get_tool_details": _tool_get_tool_details,
 }
 
+# Tools whose full schemas are always shown in the system prompt (upfront tier).
+_UPFRONT_TOOLS: frozenset[str] = frozenset({
+    "read_files",
+    "search_text",
+    "find_files",
+    "create_file",
+    "apply_edits",
+    "code_get_diagnostics",
+    "run_tests",
+    "subagent_status",
+    "subagent_result",
+    "subagent_run",
+    "get_tool_details",
+})
+
+# Tools exposed as a compact 1-line index; full schema via get_tool_details.
+_DEFERRED_TOOL_SUMMARIES: dict[str, str] = {
+    "git_manage": "branch, stage, commit, push, pull, merge, rebase, stash, blame, log",
+    "code_polish": "format and lint-fix files",
+}
 
 _TOOL_ARGUMENTS: dict = {
     "read_files": '{"paths": ["workspace-relative path"], "line_ranges"?: [{"path": "...", "start_line": 1, "end_line": 20}], "start_line"?: 1, "end_line"?: 20, "encoding"?: "utf-8", "include_metadata"?: false}',
@@ -90,6 +125,8 @@ _TOOL_ARGUMENTS: dict = {
     "git_manage": 'Use workspace-relative repo_path. Examples: {"action":"add","all":true,"repo_path":"."} stages all changes; {"action":"add","add_paths":["task-owned.txt"],"repo_path":"."} stages that path. Omitting add_paths also stages all for compatibility. Do not use CLI flags such as --all as path values. For commits, inspect the staged diff and provide a specific message accurately describing its changes: {"action":"commit","message":"Describe staged changes","repo_path":"."}. For status use {"action":"status","repo_path":"."}.',
     "subagent_status": '{"task_id": "t_1"}',
     "subagent_result": '{"task_id": "t_1", "offset"?: 0}',
+    "subagent_run": '{"role": "coder|explorer|reviewer|planner|committer|generalist", "task": "...", "context"?: "...", "deliverable"?: "...", "wait"?: true}',
+    "get_tool_details": '{"name": "tool_name"}',
 }
 
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -381,25 +418,29 @@ def complete_once(
 ) -> str:
     """Complete once function."""
     ordered_tools = sorted(role.allowed_tools)
-    system_prompt = "\n".join(
-        [
-            f"You are the '{role.name}' subagent.",
-            role.system_prompt,
-            f"Allowed tools: {', '.join(ordered_tools)}",
-            "Tool argument shapes (optional fields may be omitted):\n"
-            + "\n".join(
-                f"{name}: {_TOOL_ARGUMENTS[name]}"
-                for name in ordered_tools
-                if name in _TOOL_ARGUMENTS
-            ),
-            "Return only JSON with one of these shapes:",
-            '{"tool": "<tool_name>", "args": { ... }}',
-            '{"final": "<final result text>"}',
-            f"Target result format: {role.result_format}",
-            "Never call tools outside the allowlist.",
-            "For apply_edits, every edit uses pattern and replacement (not old_str/new_str).",
-        ]
-    )
+    _upfront = [t for t in ordered_tools if t in _UPFRONT_TOOLS and t in _TOOL_ARGUMENTS]
+    _deferred = [t for t in ordered_tools if t in _DEFERRED_TOOL_SUMMARIES]
+    _prompt_parts = [
+        f"You are the '{role.name}' subagent.",
+        role.system_prompt,
+        f"Allowed tools: {', '.join(ordered_tools)}",
+        "Tool argument shapes (optional fields may be omitted):\n"
+        + "\n".join(f"{name}: {_TOOL_ARGUMENTS[name]}" for name in _upfront),
+    ]
+    if _deferred:
+        _prompt_parts.append(
+            "Deferred tools — call get_tool_details({\"name\": \"<tool>\"}) for full schema:\n"
+            + "\n".join(f"- {name}: {_DEFERRED_TOOL_SUMMARIES[name]}" for name in _deferred)
+        )
+    _prompt_parts += [
+        "Return only JSON with one of these shapes:",
+        '{"tool": "<tool_name>", "args": { ... }}',
+        '{"final": "<final result text>"}',
+        f"Target result format: {role.result_format}",
+        "Never call tools outside the allowlist.",
+        "For apply_edits, every edit uses pattern and replacement (not old_str/new_str).",
+    ]
+    system_prompt = "\n".join(_prompt_parts)
     if not history:
         goal: list = [f"Task: {task}"]
         if context:

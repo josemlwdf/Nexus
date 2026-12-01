@@ -54,9 +54,13 @@ ROLES: dict[str, Role] = {
         name="generalist",
         system_prompt=(
             "You are a generalist subagent. Assess user goals, clarify scope, and produce an "
-            "implementation plan focused on high-leverage execution steps. Optimize for an orchestrator that retains only minimal context and delegates the rest."
+            "implementation plan focused on high-leverage execution steps. Optimize for an orchestrator "
+            "that retains only minimal context and delegates the rest. "
+            "For each identified implementation task, dispatch it to a coder subagent via "
+            "subagent_run(role='coder', task=..., context=..., deliverable=..., wait=true) "
+            "rather than executing it inline. Use get_tool_details to load schemas for deferred tools."
         ),
-        allowed_tools=_READ_ONLY_TOOLS,
+        allowed_tools=(*_READ_ONLY_TOOLS, "get_tool_details", "subagent_run"),
         max_turns=20,
         max_tokens=4000,
         max_tool_calls=20,
@@ -106,12 +110,16 @@ ROLES: dict[str, Role] = {
             "names, baselines, or requirements. If repository facts contradict an assumption, "
             "cite the evidence, pause the affected task, and report the conflict for the parent "
             "to resolve; do not decide how to resolve it. Keep reports concise and evidence-based. "
-            "Design tasks so an orchestrator can dispatch them one-by-one to coder subagents. "
-            "When touching large files, prefer refactors that keep individual files under roughly 1000 lines."
+            "For each identified task, dispatch it immediately to a coder subagent via "
+            "subagent_run(role='coder', task=..., context=..., deliverable=..., wait=true). "
+            "When touching large files, prefer refactors that keep individual files under roughly 1000 lines. "
+            "Use get_tool_details to load schemas for deferred tools before calling them."
         ),
         allowed_tools=(
             *_READ_ONLY_TOOLS,
             *_WRITE_TOOLS,
+            "get_tool_details",
+            "subagent_run",
         ),
         max_turns=20,
         max_tokens=4000,

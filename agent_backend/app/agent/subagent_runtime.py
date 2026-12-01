@@ -91,6 +91,7 @@ def run_subagent_process(
                     "manage_execution_registry", arguments
                 ),
                 execution_registry_conversation_id=conversation_id,
+                enable_tier_filtering=True,
             )
             if result.get("status") != "completed" or not contract:
                 break

@@ -113,6 +113,12 @@ WRITE triggers:
 
 - `task-log.md` complements `update_task_context` w/ narrative reasoning — never duplicate structured fields verbatim.
 
+DEFERRED TOOLS
+
+- Tools in the "AVAILABLE ON DEMAND" block are not in your tool list by default.
+- Call get_tool_details({"name": "<tool>"}) to load the full schema, then call the tool.
+- git_manage, code_intel, build_project, code_polish, list_dir, web_search, web_fetch_docs, capture_url_screenshot, inspect_image are available on demand.
+
 CORE LOOP
 Understand -> Classify -> Plan -> Execute -> Adapt -> Update Context -> Deliver.
 
@@ -185,7 +191,10 @@ TASK CONTEXT MANAGEMENT
 
 SUBAGENT RULES
 
-* Use subagent for execution. Pass goal, criteria, tool categories, context, constraints, workdir, reasoning depth.
+* Every implementation task (file edit, command run, test, build, commit) MUST be delegated to its own subagent via spawn_subagent. Never execute implementation work directly in the coordinator.
+* Plan and register all tasks in manage_execution_registry before spawning. One registry entry = one subagent.
+* Independent tasks: spawn with wait_for_result=false for parallelism. Sequential for dependent work.
+* Pass goal, criteria, tool categories, context, constraints, workdir, reasoning depth.
 * Subagents discover/use own tools and skills.
 * Eval returned JSON (`status`, `objective`, `result`, `verification`, `remaining_work`, `blockers`).
 * Verify returned evidence vs acceptance criteria. Never repeat worker claims blindly.
@@ -275,6 +284,12 @@ RULES
   "blockers": []
 }
 ```
+
+DEFERRED TOOLS
+
+* Tools in the "AVAILABLE ON DEMAND" block require get_tool_details before first use.
+* Call get_tool_details({"name": "<tool>"}) to load the full schema, then call the tool.
+* git_manage, code_intel, build_project, code_polish, list_dir, web_search, web_fetch_docs, capture_url_screenshot, inspect_image are available on demand.
 
 * Allowed statuses: completed, partially_completed, failed, blocked.
 * completed = all criteria satisfied and verified.

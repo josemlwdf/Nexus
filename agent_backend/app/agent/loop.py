@@ -59,6 +59,7 @@ from .native_tool_registry import (
     SPAWN_SUBAGENT_TOOL_SCHEMA,
     TASK_CONTEXT_TOOL_NAME,
 )
+from .toolset_tiers import build_deferred_tool_index, filter_to_tier1
 from .tool_names import (
     DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS,
 )
@@ -2800,6 +2801,7 @@ def run_agent_loop(
     compaction_trigger_ratio: float = 0.8,
     overflow_compaction_retries: int = 1,
     mcp_tool_schemas_provider: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    enable_tier_filtering: bool = True,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
     # Legacy direct callers that identify a root coordinator retain that role;
@@ -2859,9 +2861,12 @@ def run_agent_loop(
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
     # Detect whether git_manage is available so TASK CONTEXT MANAGEMENT is kept
     # stable across all requests (not conditionally injected per turn).
+    # Check registered schemas before tier filtering — git_manage is deferred
+    # (not in litellm_tools) but is still a registered, callable tool.
     _has_git_manage: bool = bool(
         (mcp_tools and any("git_manage" in t for t in mcp_tools))
         or (mcp_tool_schemas and any("git_manage" in s.get("name", "") for s in mcp_tool_schemas))
+        or "git_manage" in NATIVE_TOOL_REGISTRY
     )
     initial_user_text = next(
         (
@@ -3112,6 +3117,23 @@ def run_agent_loop(
     # Keep the core tool list stable and identically ordered across every request
     # so the KV cache key never changes between turns.
     litellm_tools.sort(key=lambda t: t.get("function", {}).get("name", ""))
+
+    # Apply Tier-1 filtering: remove Tier-2 tool schemas from the LLM payload.
+    # Tier-2 tools remain registered for execution; the agent discovers their
+    # full schemas via get_tool_details when needed.
+    if enable_tier_filtering and mode in {"agent", "multiagent"}:
+        _tier1_names = {t.get("function", {}).get("name") for t in litellm_tools}
+        litellm_tools = filter_to_tier1(litellm_tools)
+        # Remove deferred tools from the lookup only if they were tier-2 natives;
+        # keep MCP proxy entries so invoke_tool continues to route correctly.
+        _removed = _tier1_names - {t.get("function", {}).get("name") for t in litellm_tools}
+        for _removed_name in _removed:
+            tool_lookup.pop(_removed_name, None)
+        # Inject deferred tool index into the system prompt once per session so the
+        # agent knows these tools exist and how to load their schemas on demand.
+        _deferred_index = build_deferred_tool_index()
+        if _deferred_index:
+            run_agent_prompt = run_agent_prompt + "\n\nAVAILABLE ON DEMAND\n" + _deferred_index
 
     task_execution_outcome_seen = False
 
