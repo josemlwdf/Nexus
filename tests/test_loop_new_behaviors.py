@@ -470,7 +470,7 @@ def _mock_run_process_factory(name_only_stdout: str, diff_stdout: str):
         cmd_str = " ".join(str(c) for c in cmd_list)
         if "--name-only" in cmd_str and "-p" not in cmd_str and "--stat" not in cmd_str:
             return {"stdout": name_only_stdout, "stderr": "", "exit_code": 0}
-        if "-p" in cmd_str or ("--stat" in cmd_str and "diff" in cmd_str):
+        if ("diff" in cmd_str and "-p" in cmd_str) or ("--stat" in cmd_str and "diff" in cmd_str):
             return {"stdout": diff_stdout, "stderr": "", "exit_code": 0}
         if "--diff-filter=R" in cmd_str:
             return {"stdout": "", "stderr": "", "exit_code": 0}
