@@ -1634,6 +1634,34 @@ def git_manage(
                 "exit_code": 1,
             }
 
+        # --- Review ledger gate: enforce for the manual add+commit path ---
+        _session_id = str(support.SESSION_ID or "")
+        if _session_id and not bool(stage_all) and not diff_reviewed:
+            _staged_r = run_process([git, "diff", "--cached", "--name-only"], cwd=selected_path)
+            _staged_names = [
+                f.strip() for f in (_staged_r.get("stdout") or "").splitlines() if f.strip()
+            ]
+            if _staged_names:
+                from .review_ledger import get_review_ledger
+                _ledger = get_review_ledger(_session_id)
+                _unreviewed = _ledger.unreviewed_paths(_staged_names)
+                if _unreviewed:
+                    return {
+                        "supported": True,
+                        "error_code": "unreviewed_staged_files",
+                        "error": (
+                            f"unreviewed_staged_files: {len(_unreviewed)} staged file(s) have not "
+                            "been reviewed via diff"
+                        ),
+                        "unreviewed_files": _unreviewed,
+                        "hint": (
+                            "Inspect changes with git_manage(action='diff', mode='staged', "
+                            "diff_paths=[ALL unreviewed paths in one call]); "
+                            "then commit with diff_reviewed=True."
+                        ),
+                        "exit_code": 1,
+                    }
+
         # --- stage_all: run staging orchestrator before committing ---
         if bool(stage_all):
             _sa_orchestrator = StagingOrchestrator(
@@ -1973,6 +2001,12 @@ def git_manage(
         if _absent:
             result["truncated_files"] = _absent
 
+        # Record visible paths in the per-session review ledger.
+        _session_id = str(support.SESSION_ID or "")
+        if _session_id and _visible_paths:
+            from .review_ledger import get_review_ledger
+            get_review_ledger(_session_id).record_diff(_visible_paths)
+
         if result.get("stdout_truncated"):
             result["truncated_files_hint"] = (
                 "Diff output was truncated. "
@@ -2179,6 +2213,11 @@ def git_manage(
         except Exception as _ve:  # noqa: BLE001
             logger.warning("post-commit verification failed: %s", _ve)
             result["verification"] = {"status": "skipped", "reason": str(_ve)}
+        # Clear the review ledger after a successful commit.
+        _session_id_post = str(support.SESSION_ID or "")
+        if _session_id_post:
+            from .review_ledger import get_review_ledger
+            get_review_ledger(_session_id_post).clear()
     if result.get("exit_code") != 0 and not result.get("hint"):
         result["hint"] = (
             "Correct invalid arguments before trying again. If the Git diagnostic indicates a transient failure, "
