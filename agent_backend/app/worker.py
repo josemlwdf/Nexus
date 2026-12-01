@@ -1181,12 +1181,9 @@ class JobWorkerManager:
                 # Compute the number of tool calls this turn made.
                 turn_history = result.get("history", history)[turn_start_history_len:]
                 turn_tool_calls = sum(
-                    (
-                        len(msg.get("tool_calls") or [])
-                        if msg.get("role") == "assistant"
-                        else (1 if msg.get("role") == "tool" else 0)
-                    )
+                    len(msg.get("tool_calls") or [])
                     for msg in turn_history
+                    if msg.get("role") == "assistant"
                 )
                 turn_output = result.get("output")
                 has_non_empty_output = isinstance(turn_output, str) and turn_output.strip()

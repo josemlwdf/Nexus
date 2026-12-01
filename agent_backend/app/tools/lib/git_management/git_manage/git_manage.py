@@ -756,10 +756,10 @@ def git_manage(
     diff_reviewed: Annotated[
         bool | None,
         Field(
-            description="Set True when the caller has already reviewed staged changes via diff and "
-                        "confirms CRLF-only files are intentional. For action='add': suppresses the "
-                        "followup diff hint. For action='commit': bypasses the CRLF staging gate "
-                        "when stage_all=True. (Required: False)"
+            description="Set True when the caller has already reviewed all staged changes via diff(mode='both') "
+                        "and the diff was complete (no truncated_files). For action='commit' with stage_all=True: "
+                        "skips the separate add+diff(staged) steps and bypasses the CRLF staging gate. "
+                        "For action='add': suppresses the followup diff hint. (Required: False)"
         ),
     ] = None,
     stage_all: Annotated[
@@ -1634,7 +1634,12 @@ def git_manage(
                 "exit_code": 1,
             }
 
-        # --- Review ledger gate: enforce for the manual add+commit path ---
+        # --- Review ledger gate: enforce for the manual add+commit path only. ---
+        # When stage_all=True, the caller is relying on a prior diff review; commit
+        # proceeds unconditionally (gate bypassed by `not bool(stage_all)` condition).
+        # When diff_reviewed=True, the caller asserted all changes were reviewed.
+        # Both bypass the ledger check intentionally, enabling direct commit after
+        # a complete diff(mode="both") without a separate add + diff(staged) step.
         _session_id = str(support.SESSION_ID or "")
         if _session_id and not bool(stage_all) and not diff_reviewed:
             _staged_r = run_process([git, "diff", "--cached", "--name-only"], cwd=selected_path)
@@ -2161,6 +2166,54 @@ def git_manage(
         # on success, verification.committed_files already conveys what was committed.
         result["staged_diff_summary"] = staged_diff_summary
     if action == "commit" and result.get("exit_code") != 0:
+        _combined_out = (str(result.get("stdout") or "") + str(result.get("stderr") or "")).casefold()
+        if "nothing to commit" in _combined_out or "nothing added to commit" in _combined_out:
+            try:
+                _ntc_sv2 = run_process(
+                    [git, "status", "--porcelain=v2", "--branch"],
+                    cwd=selected_path,
+                )
+                _ntc_log = run_process(
+                    [git, "log", "-1", "--format=%H%n%s%n%aI"],
+                    cwd=selected_path,
+                )
+                _ntc_br = run_process(
+                    [git, "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=selected_path,
+                )
+                if _ntc_sv2.get("exit_code") == 0 and _ntc_log.get("exit_code") == 0:
+                    _sv2_lines = (_ntc_sv2.get("stdout") or "").splitlines()
+                    _wt_clean = not any(
+                        line.startswith(("1 ", "2 ", "? ")) for line in _sv2_lines
+                    )
+                    _ahead = 0
+                    for _sv2_l in _sv2_lines:
+                        if _sv2_l.startswith("# branch.ab "):
+                            _ab_parts = _sv2_l.split()
+                            if len(_ab_parts) >= 3:
+                                try:
+                                    _ahead = int(_ab_parts[2].lstrip("+"))
+                                except (ValueError, IndexError):
+                                    pass
+                    _ll = (_ntc_log.get("stdout") or "").splitlines()
+                    _branch_name = (_ntc_br.get("stdout") or "").strip()
+                    result["outcome"] = "already_clean"
+                    result["working_tree_clean"] = _wt_clean
+                    result["head"] = {
+                        "hash": _ll[0].strip() if _ll else "",
+                        "subject": _ll[1].strip() if len(_ll) > 1 else "",
+                        "date": _ll[2].strip() if len(_ll) > 2 else "",
+                        "branch": _branch_name,
+                        "ahead": _ahead,
+                    }
+                    result["hint"] = (
+                        "Working tree was already clean. This commit was NOT created by this "
+                        "operation. Inspect head.hash and head.subject to determine which commit "
+                        "is current HEAD. Do not report this as your own commit."
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+    if action == "commit" and result.get("exit_code") != 0 and "outcome" not in result:
         result["hint"] = (
             "If the commit outcome is ambiguous, inspect git_manage status and git_manage log before retrying; "
             "retry only if no commit was created. "

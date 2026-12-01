@@ -229,6 +229,55 @@ def test_git_status_is_compact_and_keeps_labeled_change_categories(tmp_path) -> 
 # Capability-triggered dispatch
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# already_clean commit provenance (Defect 5)
+# ---------------------------------------------------------------------------
+
+def test_commit_nothing_to_commit_returns_already_clean_outcome(git_repo):
+    """Commit on a clean tree returns structured already_clean outcome with HEAD metadata."""
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    # Create an initial commit so the repo has HEAD
+    (git_repo / "file.txt").write_text("hello")
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=git_repo, check=True, capture_output=True)
+
+    # Now commit on an already-clean tree
+    result = git_manage(action="commit", message="should not create this")
+
+    assert result.get("outcome") == "already_clean", f"Expected already_clean, got: {result}"
+    assert result.get("working_tree_clean") is True
+    assert result.get("exit_code") != 0, "A no-op commit must have non-zero exit code"
+    head = result.get("head") or {}
+    assert head.get("hash"), "head.hash must be non-empty"
+    assert head.get("subject"), "head.subject must be non-empty"
+    assert "NOT created by this operation" in result.get("hint", ""), (
+        f"hint must warn that commit was not created; got: {result.get('hint')}"
+    )
+
+
+def test_commit_failed_provenance_never_reported_success(git_repo):
+    """A failed commit (already_clean) must not have outcome indicating success."""
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    (git_repo / "file.txt").write_text("hello")
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=git_repo, check=True, capture_output=True)
+
+    result = git_manage(action="commit", message="phantom no-op change")
+
+    assert result.get("exit_code") != 0, "Clean-tree commit must fail"
+    assert result.get("outcome") != "committed", (
+        f"outcome must not claim 'committed' on a no-op; got: {result}"
+    )
+    assert result.get("success") is not True, (
+        "success must not be True on a no-op commit"
+    )
+    assert result.get("verification", {}).get("status") != "passed", (
+        "verification.status must not be 'passed' on a no-op commit"
+    )
+
+
 def test_capability_then_discovered_git_call_dispatches_on_next_request(monkeypatch) -> None:
     client = NativeToolClient(str(Path.cwd()))
     history = [

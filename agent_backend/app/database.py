@@ -2665,6 +2665,7 @@ def start_task_episode(
         contract = _initial_goal_contract(objective)
         context = empty_task_context()
         context["goal"] = objective
+        context["acceptance_criteria"] = []   # defensive reset: prior episode may have populated this
         active: dict = {
             "id": str(uuid.uuid4()),
             "objective": objective,

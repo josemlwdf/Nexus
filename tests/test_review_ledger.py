@@ -189,3 +189,44 @@ def test_commit_passes_after_review(tmp_path, monkeypatch):
     assert result.get("error_code") != "unreviewed_staged_files", (
         f"Ledger gate must not block after review; got: {result}"
     )
+
+
+# ---------------------------------------------------------------------------
+# stage_all + diff_reviewed bypasses ledger gate (Defect 2)
+# ---------------------------------------------------------------------------
+
+
+def test_stage_all_diff_reviewed_bypasses_ledger_gate(tmp_path, monkeypatch):
+    """commit(stage_all=True, diff_reviewed=True) skips the ledger unreviewed check.
+
+    A file that has NOT been recorded in the ledger must still be committable
+    when diff_reviewed=True signals that the caller has already reviewed the diff.
+    """
+    import uuid
+    from agent_backend.app.tools.lib.utils import support as _support
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    _init_git_repo(tmp_path)
+
+    # Create initial commit so HEAD exists
+    (tmp_path / "init.txt").write_text("init\n")
+    subprocess.run(["git", "add", "init.txt"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    # Modify the file — NOT recorded in the ledger
+    (tmp_path / "init.txt").write_text("changed\n")
+
+    session_id = f"test-bypass-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(_support, "ROOT", tmp_path)
+    monkeypatch.setattr(_support, "SESSION_ID", session_id)
+
+    result = git_manage(
+        action="commit",
+        stage_all=True,
+        diff_reviewed=True,
+        message="direct change after diff review",
+    )
+
+    assert result.get("error_code") != "unreviewed_staged_files", (
+        f"diff_reviewed=True must bypass ledger gate; got: {result}"
+    )

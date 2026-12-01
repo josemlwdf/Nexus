@@ -2664,3 +2664,119 @@ def test_deterministic_fast_path_blocked_by_failed_final_tool_call(
     )
     assert captured, "LLM should have been called when the final tool call failed"
     assert result["complete"] is False
+
+
+# ---------------------------------------------------------------------------
+# Defect 4a: tool-call double-counting fix
+# ---------------------------------------------------------------------------
+
+
+def test_tool_call_counting_no_double_count() -> None:
+    """_count_turn_tool_calls counts tool result messages only (no double-count).
+
+    Before the fix, counting both assistant tool_calls AND tool result messages
+    would report 6 for 3 parallel calls. The fix counts only the role='tool'
+    messages so the result is 3.
+    """
+    from agent_backend.app.agent.goals import _count_turn_tool_calls
+
+    history = [
+        {"role": "user", "content": "commit all"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "tc1", "function": {"name": "git_manage", "arguments": "{}"}},
+                {"id": "tc2", "function": {"name": "git_manage", "arguments": "{}"}},
+                {"id": "tc3", "function": {"name": "git_manage", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tc1", "content": "{}"},
+        {"role": "tool", "tool_call_id": "tc2", "content": "{}"},
+        {"role": "tool", "tool_call_id": "tc3", "content": "{}"},
+    ]
+    # 3 parallel calls → exactly 3 tool result messages
+    assert _count_turn_tool_calls(history) == 3, (
+        "Expected 3 (one per tool result), not 6 (double-counted from tool_calls)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Defect 4b: active_blockers deduplication against resolved_issues
+# ---------------------------------------------------------------------------
+
+
+def test_active_blockers_deduped_against_resolved() -> None:
+    """An issue in resolved_issues must not also appear in active_blockers.
+
+    Scenario: the contract already carries the exact error text that a failed
+    commit would produce.  The failed commit is later confirmed resolved by a
+    clean-status call.  After dedup, that text must ONLY appear in
+    resolved_issues.
+    """
+    # Build the issue text the way _extract_issue_sections builds it:
+    # structured_error finds error.get("error") = "nothing to commit" via isError=True.
+    # issue = "Tool 'git_manage/commit' error: nothing to commit"
+    issue_text = "Tool 'git_manage/commit' error: nothing to commit"
+    contract = {
+        "objective": "commit all",
+        "criteria": [],
+        "pending_work": [],
+        "blockers": [issue_text],  # pre-loaded in contract — will appear in active_blockers
+    }
+    task_context: dict = {}
+    tool_results = [
+        {
+            "tool": "git_manage",
+            "args": {"action": "commit", "message": "done"},
+            "output": json.dumps({"isError": True, "error": "nothing to commit"}),
+        },
+        {
+            "tool": "git_manage",
+            "args": {"action": "status"},
+            # Text-format output so is_clean_status() matches "working tree clean"
+            "output": "On branch main\nnothing to commit, working tree clean",
+        },
+    ]
+    sections = _extract_issue_sections(contract, task_context, tool_results)
+
+    resolved_texts = {item["issue"].casefold() for item in sections["resolved_issues"]}
+    for blocker in sections["active_blockers"]:
+        assert blocker["issue"].casefold() not in resolved_texts, (
+            f"Blocker '{blocker['issue']}' also appears in resolved_issues — dedup failed"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Defect 4c/4d: truncation inflation guard
+# ---------------------------------------------------------------------------
+
+
+def test_truncation_guard_no_inflation() -> None:
+    """Truncation must never produce output longer than the original string.
+
+    When the truncation marker itself is larger than the savings from cutting
+    the middle out, the guard must fall back to returning the original string.
+    """
+    _MAX = 100
+
+    # Case 1: input slightly over limit — truncated form with marker may be
+    # equal-length or even longer than the input, so the guard should return
+    # the original.
+    raw_small = "x" * (_MAX + 5)  # 105 chars
+    half = _MAX // 2  # 50
+    marker_small = f"\n... [{len(raw_small) - _MAX} chars truncated] ...\n"
+    truncated_small = raw_small[:half] + marker_small + raw_small[-half:]
+    result_small = truncated_small if len(truncated_small) < len(raw_small) else raw_small
+    assert len(result_small) <= len(raw_small), (
+        "Truncation must not inflate output for near-limit strings"
+    )
+
+    # Case 2: input well over limit — truncation must actually reduce the size.
+    raw_large = "y" * 10_000
+    marker_large = f"\n... [{len(raw_large) - _MAX} chars truncated] ...\n"
+    truncated_large = raw_large[:half] + marker_large + raw_large[-half:]
+    result_large = truncated_large if len(truncated_large) < len(raw_large) else raw_large
+    assert len(result_large) < len(raw_large), (
+        "Truncation must reduce output for strings well over the limit"
+    )

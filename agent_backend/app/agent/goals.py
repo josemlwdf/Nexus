@@ -306,11 +306,9 @@ def _extract_relevant_tool_results(
                 raw_output = str(raw_output)
                 if len(raw_output) > _MAX_TOOL_OUTPUT_CHARS:
                     half = _MAX_TOOL_OUTPUT_CHARS // 2
-                    output = (
-                        raw_output[:half]
-                        + f"\n... [{len(raw_output) - _MAX_TOOL_OUTPUT_CHARS} chars truncated] ...\n"
-                        + raw_output[-half:]
-                    )
+                    _trunc_marker = f"\n... [{len(raw_output) - _MAX_TOOL_OUTPUT_CHARS} chars truncated] ...\n"
+                    _truncated = raw_output[:half] + _trunc_marker + raw_output[-half:]
+                    output = _truncated if len(_truncated) < len(raw_output) else raw_output
                 else:
                     output = raw_output
 
@@ -796,6 +794,12 @@ def _extract_issue_sections(
                     {"failed_call": result},
                     deduplicate=False,
                 )
+    # Dedup: remove any active_blocker whose issue text already appears in resolved_issues.
+    _resolved_texts = {item["issue"].casefold() for item in sections["resolved_issues"]}
+    sections["active_blockers"] = [
+        item for item in sections["active_blockers"]
+        if item["issue"].casefold() not in _resolved_texts
+    ]
     return sections
 
 def _normalized_action(result: dict[str, Any] | Any) -> str | None:
@@ -1168,6 +1172,26 @@ def _extract_git_facts(tool_results: list[dict[str, Any]]) -> list[dict[str, Any
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 facts.append({"fact": canonical, "value": value, **source})
         # Explicit clean status is useful evidence only when counts are also supplied.
+        # Handle already_clean outcome: working tree was already clean before the commit call.
+        # Synthesize zero counts so _apply_structured_git_evidence can fire the deterministic
+        # fast-path for "commit all" objectives even when no commit was created by this tool.
+        if (
+            result.get("tool") in {"git_manage", "git_commit"}
+            and not _invalidates_git_counts(result)
+        ):
+            data = _structured_result_data(str(result.get("output") or ""))
+            if (
+                isinstance(data, dict)
+                and str(data.get("outcome") or "").casefold() == "already_clean"
+                and data.get("working_tree_clean") is True
+            ):
+                _ac_source = {
+                    "tool": result.get("tool", "git_manage"),
+                    "result": result,
+                    "tool_call_id": result.get("tool_call_id"),
+                }
+                for _key in ("staged_count", "unstaged_count", "untracked_count"):
+                    facts.append({"fact": _key, "value": 0, **_ac_source})
     return facts
 
 def _compact_git_facts(
@@ -1699,6 +1723,23 @@ def evaluate_goal(
         [record for record in execution_records if record.get("status") == "SUCCESS"],
     )
     git_facts = _extract_git_facts(relevant_tool_results)
+    # Supplement git_facts from task_context.git_state when tool results lack counts.
+    if not any(f["fact"] in {"staged_count", "unstaged_count", "untracked_count"} for f in git_facts):
+        _gs = (task_context or {}).get("git_state") or {}
+        _tc_src = {"tool": "task_context", "result": None, "tool_call_id": None}
+        for _canonical, _aliases in (
+            ("staged_count", ("staged_count", "staged")),
+            ("unstaged_count", ("unstaged_count", "unstaged", "modified")),
+            ("untracked_count", ("untracked_count", "untracked_files")),
+        ):
+            if any(f["fact"] == _canonical for f in git_facts):
+                continue
+            _val = next(
+                (_gs[k] for k in _aliases if k in _gs and isinstance(_gs.get(k), int)),
+                None,
+            )
+            if _val is not None:
+                git_facts.append({"fact": _canonical, "value": _val, **_tc_src})
     evaluator_git_facts = _compact_git_facts(git_facts, execution_records)
     structured_criteria = _apply_structured_git_evidence(explicit_criteria, git_facts)
     no_open_work = (

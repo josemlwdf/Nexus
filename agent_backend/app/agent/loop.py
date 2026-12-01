@@ -2821,6 +2821,7 @@ def run_agent_loop(
         _tokens = set(text.strip().lower().split())
         return bool(_tokens) and _tokens.issubset(_GREETING_TOKENS)
 
+    _stale_warning_suppressed = False
     if not active_context.get("goal") and context_updater is not None:
         _goal_candidate: str | None = None
         if prompt and prompt.strip() and not _is_greeting(prompt):
@@ -2841,7 +2842,20 @@ def run_agent_loop(
         if _goal_candidate:
             active_context["goal"] = _goal_candidate
             context_updater(active_context, active_checkpoint)
-    stale_goal_warning_cleared: bool = False
+            _stale_warning_suppressed = True
+    elif active_context.get("goal"):
+        from .context import is_goal_likely_stale as _is_goal_stale
+        if not _is_goal_stale(active_context, len(messages), active_checkpoint):
+            _stale_warning_suppressed = True
+    stale_goal_warning_cleared: bool = _stale_warning_suppressed
+    _is_greeting_turn = (
+        _is_greeting(prompt)
+        and not active_context.get("goal")
+        and not active_context.get("pending_work")
+        and not active_context.get("blockers")
+        and not active_context.get("acceptance_criteria")
+        and mode == "agent"
+    )
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
     # Detect whether git_manage is available so TASK CONTEXT MANAGEMENT is kept
     # stable across all requests (not conditionally injected per turn).
@@ -2867,8 +2881,10 @@ def run_agent_loop(
             ],
         )
     )
-    run_agent_prompt = (
-        select_instruction_modules(
+    if _is_greeting_turn:
+        run_agent_prompt = "You are NEXUS, a coding assistant. Reply briefly and conversationally."
+    elif mode == "agent":
+        run_agent_prompt = select_instruction_modules(
             agent_prompt,
             task_text=initial_task_text,
             mode=mode,
@@ -2878,9 +2894,8 @@ def run_agent_loop(
             ),
             has_git_manage=_has_git_manage,
         )
-        if mode == "agent"
-        else agent_prompt
-    )
+    else:
+        run_agent_prompt = agent_prompt
     # History persists across coordinator re-entry within the same job, so it
     # also serves as the durable record of failed nested calls.
     failed_nested_calls = _failed_nested_call_keys(messages)
@@ -3284,7 +3299,9 @@ def run_agent_loop(
                             ],
                         )
                     )
-                    if mode == "agent":
+                    if _is_greeting_turn:
+                        request_tools = []
+                    elif mode == "agent":
                         request_tools = select_task_tools(
                             litellm_tools, task_text=initial_task_text
                         )
@@ -3309,6 +3326,8 @@ def run_agent_loop(
                             active_context, len(messages), active_checkpoint
                         )
                     )
+                    # INVARIANT: `messages` is the persistent history list; append-only within this loop.
+                    # `request_messages` is a per-request pruned VIEW (new list). Never assign back to `messages`.
                     # Message history is append-only between compaction checkpoints;
                     # compact_if_needed() handles context reduction at a configurable
                     # watermark. No sliding-window head-slice is applied here.
