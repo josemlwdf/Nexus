@@ -386,3 +386,203 @@ def test_goal_not_overridden_when_already_set(monkeypatch):
     )
     # context_updater may be called for other reasons; goal must not change
     assert captured.get("goal", "existing goal") == "existing goal"
+
+
+# ---------------------------------------------------------------------------
+# _limit_tool_result_at_ingestion wired at ingestion (item 7)
+# ---------------------------------------------------------------------------
+
+
+def test_limit_tool_result_at_ingestion_called_during_loop(monkeypatch):
+    """_limit_tool_result_at_ingestion must be called when a real tool result is
+    appended to the conversation — not just defined as dead code."""
+    from unittest.mock import patch, MagicMock
+
+    _LARGE_RESULT = "x" * 20_000  # 20 KB — well above any per-tool limit
+
+    _call_count = []
+    _original = loop._limit_tool_result_at_ingestion
+
+    def _tracking_ingestion(content, **kwargs):
+        _call_count.append(content)
+        return _original(content, **kwargs)
+
+    # First completion call returns a tool call; second returns a final answer.
+    _turn = [0]
+
+    def _two_turn_completion(**kwargs):
+        _turn[0] += 1
+        if _turn[0] == 1:
+            return {
+                "choices": [{
+                    "message": {
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_ingestion_test",
+                            "type": "function",
+                            "function": {
+                                "name": "git_manage",
+                                "arguments": json.dumps({"action": "status"}),
+                            },
+                        }],
+                    }
+                }]
+            }
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    def _large_tool_executor(tool_name, args):
+        return {"stdout": _LARGE_RESULT}
+
+    monkeypatch.setattr(loop, "completion", _two_turn_completion)
+
+    with patch.object(loop, "_limit_tool_result_at_ingestion", side_effect=_tracking_ingestion):
+        run_agent_loop(
+            prompt="check status",
+            history=[],
+            tool_executor=_large_tool_executor,
+        )
+
+    assert _call_count, (
+        "_limit_tool_result_at_ingestion was never called; it is still dead code at ingestion"
+    )
+    # The large content (or at least a significant substring) must have been seen
+    assert any(len(c) > 1000 for c in _call_count), (
+        f"Expected large content to be passed; got sizes: {[len(c) for c in _call_count]}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# git_manage diff: truncated_files and stdout_truncated correctness (items 2, 9)
+# ---------------------------------------------------------------------------
+
+
+def _make_diff_section(filename: str, body_chars: int) -> str:
+    """Build a syntactically valid single-file diff section of approximately body_chars."""
+    header = f"diff --git a/{filename} b/{filename}\n--- a/{filename}\n+++ b/{filename}\n@@ -1 +1 @@\n"
+    body = "+" + "x" * (body_chars - 1) + "\n"
+    return header + body
+
+
+def _mock_run_process_factory(name_only_stdout: str, diff_stdout: str):
+    """Return a run_process mock that discriminates git subcommands by args."""
+    def _mock(cmd, **kwargs):
+        cmd_list = list(cmd)
+        cmd_str = " ".join(str(c) for c in cmd_list)
+        if "--name-only" in cmd_str and "-p" not in cmd_str and "--stat" not in cmd_str:
+            return {"stdout": name_only_stdout, "stderr": "", "exit_code": 0}
+        if "-p" in cmd_str or ("--stat" in cmd_str and "diff" in cmd_str):
+            return {"stdout": diff_stdout, "stderr": "", "exit_code": 0}
+        if "--diff-filter=R" in cmd_str:
+            return {"stdout": "", "stderr": "", "exit_code": 0}
+        if "ls-files" in cmd_str:
+            return {"stdout": "", "stderr": "", "exit_code": 0}
+        # rev-parse, branch checks, status, etc.
+        return {"stdout": "true", "stderr": "", "exit_code": 0}
+    return _mock
+
+
+def test_no_spurious_stdout_truncated_for_15kb_diff(tmp_path, monkeypatch):
+    """stdout_truncated must NOT be set for a 15 KB diff — the old 12 KB threshold bug."""
+    from agent_backend.app.tools.lib.utils import support as _support
+    from agent_backend.app.tools.lib.git_management.git_manage import git_manage as _gm_module
+
+    _diff_content = _make_diff_section("foo.py", 15_000)  # ~15 KB
+
+    monkeypatch.setattr(_support, "ROOT", tmp_path)
+    monkeypatch.setattr(_support, "SESSION_ID", "")  # no ledger recording needed
+    (tmp_path / ".git").mkdir()  # satisfy _git_marker check
+
+    monkeypatch.setattr(
+        _gm_module,
+        "run_process",
+        _mock_run_process_factory("foo.py\n", _diff_content),
+    )
+
+    result = _gm_module.git_manage(action="diff", repo_path=str(tmp_path))
+
+    assert not result.get("stdout_truncated"), (
+        "stdout_truncated must NOT be set for a 15 KB diff (old 12 KB spurious threshold bug)"
+    )
+    assert "truncated_files_hint" not in result, (
+        "truncated_files_hint must NOT be set for a non-truncated diff"
+    )
+    assert result.get("exit_code", 0) == 0 or "stdout" in result
+
+
+def test_stdout_truncated_set_for_35kb_diff(tmp_path, monkeypatch):
+    """stdout_truncated IS set when the diff genuinely exceeds the 32 KB active limit."""
+    from agent_backend.app.tools.lib.utils import support as _support
+    from agent_backend.app.tools.lib.git_management.git_manage import git_manage as _gm_module
+
+    _diff_content = _make_diff_section("foo.py", 35_000)  # ~35 KB > 32 KB limit
+
+    monkeypatch.setattr(_support, "ROOT", tmp_path)
+    monkeypatch.setattr(_support, "SESSION_ID", "")
+    (tmp_path / ".git").mkdir()
+
+    monkeypatch.setattr(
+        _gm_module,
+        "run_process",
+        _mock_run_process_factory("foo.py\n", _diff_content),
+    )
+
+    result = _gm_module.git_manage(action="diff", repo_path=str(tmp_path))
+
+    assert result.get("stdout_truncated"), (
+        "stdout_truncated must be set for a 35 KB diff that exceeds the 32 KB limit"
+    )
+
+
+def test_truncated_files_populated_when_diff_cut(tmp_path, monkeypatch):
+    """When a diff is truncated at 32 KB mid-section, the last visible file must appear
+    in truncated_files so the agent knows to re-inspect it."""
+    from agent_backend.app.tools.lib.utils import support as _support
+    from agent_backend.app.tools.lib.git_management.git_manage import git_manage as _gm_module
+
+    # a.py section: ~1 KB (fully visible after truncation)
+    # b.py section: ~40 KB (header visible, body cut by 32 KB limit)
+    _a_section = _make_diff_section("a.py", 1_000)
+    _b_section = _make_diff_section("b.py", 40_000)
+    _diff_content = _a_section + _b_section  # ~41 KB
+
+    monkeypatch.setattr(_support, "ROOT", tmp_path)
+    monkeypatch.setattr(_support, "SESSION_ID", "")
+    (tmp_path / ".git").mkdir()
+
+    monkeypatch.setattr(
+        _gm_module,
+        "run_process",
+        _mock_run_process_factory("a.py\nb.py\n", _diff_content),
+    )
+
+    result = _gm_module.git_manage(action="diff", repo_path=str(tmp_path))
+
+    assert result.get("stdout_truncated"), "Diff must be reported as truncated"
+    truncated = result.get("truncated_files", [])
+    assert "b.py" in truncated, (
+        f"b.py (cut mid-section) must appear in truncated_files; got: {truncated}"
+    )
+
+
+def test_truncated_files_absent_for_small_diff(tmp_path, monkeypatch):
+    """When the diff fits within the limit, truncated_files must be absent."""
+    from agent_backend.app.tools.lib.utils import support as _support
+    from agent_backend.app.tools.lib.git_management.git_manage import git_manage as _gm_module
+
+    _diff_content = _make_diff_section("a.py", 500) + _make_diff_section("b.py", 500)
+
+    monkeypatch.setattr(_support, "ROOT", tmp_path)
+    monkeypatch.setattr(_support, "SESSION_ID", "")
+    (tmp_path / ".git").mkdir()
+
+    monkeypatch.setattr(
+        _gm_module,
+        "run_process",
+        _mock_run_process_factory("a.py\nb.py\n", _diff_content),
+    )
+
+    result = _gm_module.git_manage(action="diff", repo_path=str(tmp_path))
+
+    assert not result.get("truncated_files"), (
+        f"truncated_files must be absent for a small diff; got: {result.get('truncated_files')}"
+    )

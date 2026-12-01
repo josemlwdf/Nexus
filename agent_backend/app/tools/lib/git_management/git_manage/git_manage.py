@@ -1644,7 +1644,20 @@ def git_manage(
             if _staged_names:
                 from .review_ledger import get_review_ledger
                 _ledger = get_review_ledger(_session_id)
-                _unreviewed = _ledger.unreviewed_paths(_staged_names)
+                # Gather current blob SHAs so the ledger can detect post-review modifications.
+                _current_shas: dict[str, str] = {}
+                _shas_r = run_process(
+                    [git, "ls-files", "--stage", "--"] + _staged_names,
+                    cwd=selected_path,
+                )
+                if _shas_r.get("exit_code") == 0:
+                    for _sha_line in (_shas_r.get("stdout") or "").splitlines():
+                        _sha_parts_full = _sha_line.split("\t", 1)
+                        if len(_sha_parts_full) == 2:
+                            _sha_cols = _sha_parts_full[0].split()
+                            if len(_sha_cols) >= 2:
+                                _current_shas[_sha_parts_full[1].strip()] = _sha_cols[1]
+                _unreviewed = _ledger.unreviewed_paths(_staged_names, current_shas=_current_shas)
                 if _unreviewed:
                     return {
                         "supported": True,
@@ -2001,11 +2014,24 @@ def git_manage(
         if _absent:
             result["truncated_files"] = _absent
 
-        # Record visible paths in the per-session review ledger.
+        # Record visible paths in the per-session review ledger (with blob SHAs for
+        # staleness detection: if a file is modified after review the SHA changes).
         _session_id = str(support.SESSION_ID or "")
         if _session_id and _visible_paths:
             from .review_ledger import get_review_ledger
-            get_review_ledger(_session_id).record_diff(_visible_paths)
+            _path_shas: dict[str, str] = {}
+            _ls_r = run_process(
+                [git, "ls-files", "--stage", "--"] + sorted(_visible_paths),
+                cwd=selected_path,
+            )
+            if _ls_r.get("exit_code") == 0:
+                for _ls_line in (_ls_r.get("stdout") or "").splitlines():
+                    _ls_parts = _ls_line.split("\t", 1)
+                    if len(_ls_parts) == 2:
+                        _sha_parts = _ls_parts[0].split()
+                        if len(_sha_parts) >= 2:
+                            _path_shas[_ls_parts[1].strip()] = _sha_parts[1]
+            get_review_ledger(_session_id).record_diff(_visible_paths, shas=_path_shas)
 
         if result.get("stdout_truncated"):
             result["truncated_files_hint"] = (

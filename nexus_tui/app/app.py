@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -276,6 +277,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     async def on_mount(self) -> None:
         """Initialize HTTP client and periodic workers."""
         self._load_prompt_history_from_file()
+        self._cleanup_old_paste_files()
         self.client = httpx.AsyncClient(base_url=self.api_base_url, timeout=10.0)
         self.set_interval(self.settings.poll_seconds, self._poll_active_job)
         self.set_interval(0.45, self._animate_generating)
@@ -385,6 +387,27 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 return
         if text and not self._busy:
             asyncio.create_task(self._submit_text(text))
+
+    def create_paste_file(self, text: str) -> str:
+        """Write pasted text to a file under .nexus/pastes/ and return its path."""
+        pastes_dir = Path(self.startup_directory) / ".nexus" / "pastes"
+        pastes_dir.mkdir(parents=True, exist_ok=True)
+        file_path = pastes_dir / f"paste_{uuid.uuid4().hex[:8]}.txt"
+        file_path.write_text(text, encoding="utf-8")
+        return str(file_path)
+
+    def _cleanup_old_paste_files(self) -> None:
+        """Delete paste files older than 24 hours from .nexus/pastes/."""
+        pastes_dir = Path(self.startup_directory) / ".nexus" / "pastes"
+        if not pastes_dir.exists():
+            return
+        cutoff = time.time() - 86400
+        for f in pastes_dir.glob("paste_*.txt"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     async def _steer_active_job(self, job_id: str, text: str) -> None:
         """Send prompt text to the selected in-flight session."""

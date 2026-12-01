@@ -14,9 +14,12 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.events import Paste
 from textual.message import Message
 from textual.strip import Strip
 from textual.widgets import Button, Input, Label, ListItem, ListView, TextArea
+
+_LARGE_PASTE_THRESHOLD = 5
 
 from ..shared import (
     ERROR_COLOR,
@@ -471,6 +474,9 @@ class PromptTextArea(TextArea):
         Binding("ctrl+c", "clear_prompt", show=False, priority=True),
     ]
 
+    _paste_file: str | None = None
+    _paste_placeholder: str = ""
+
     def render_line(self, y: int) -> Strip:
         """Render the insertion cursor as a thin beam instead of a block."""
         strip = super().render_line(y)
@@ -494,11 +500,34 @@ class PromptTextArea(TextArea):
             (strip.crop(0, cursor_x), beam, strip.crop(cursor_x + 1, strip.cell_length))
         )
 
+    def on_paste(self, event: Paste) -> None:
+        """Redirect large pastes to a temp file and show a compact placeholder."""
+        pasted = event.text
+        line_count = pasted.count("\n") + 1
+        if line_count >= _LARGE_PASTE_THRESHOLD:
+            app = self.app
+            if hasattr(app, "create_paste_file"):
+                file_path = app.create_paste_file(pasted)
+                self._paste_file = file_path
+                self._paste_placeholder = f"[Pasted text: +{line_count} lines]"
+                self.insert(self._paste_placeholder)
+                return
+        self.insert(event.text)
+
     def action_submit_prompt(self) -> None:
         """Submit the current prompt text."""
         app = self.app
-        if hasattr(app, "submit_prompt_text"):
-            app.submit_prompt_text(self.text)
+        if not hasattr(app, "submit_prompt_text"):
+            return
+        text = self.text
+        if self._paste_file and self._paste_placeholder in text:
+            text = text.replace(
+                self._paste_placeholder,
+                f"[Pasted text file: {self._paste_file}]",
+            )
+            self._paste_file = None
+            self._paste_placeholder = ""
+        app.submit_prompt_text(text)
 
     def action_clear_prompt(self) -> None:
         """Clear prompt text if non-empty with no selection, otherwise quit."""
