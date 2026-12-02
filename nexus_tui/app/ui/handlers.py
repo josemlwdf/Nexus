@@ -16,9 +16,7 @@ from textual.widgets import Label, ListView
 
 from ..shared import (
     ERROR_COLOR,
-    GOLD_COLOR,
     STATUS_COLOR,
-    SYSTEM_MESSAGE_BACKGROUND_COLOR,
     JobState,
     format_model_display_name,
 )
@@ -31,6 +29,7 @@ from .widgets import (
     QuestionItem,
     QuestionPanel,
     SelectablePanel,
+    styled,
 )
 
 class NexusHandlersMixin:
@@ -174,8 +173,10 @@ class NexusHandlersMixin:
                 raise TypeError("invalid /llm/models payload")
             if not models:
                 log.write(
-                    f"[{STATUS_COLOR}]No models are currently available."
-                    f"[/{STATUS_COLOR}]",
+                    Text(
+                        "No models are currently available.",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 return
@@ -183,7 +184,7 @@ class NexusHandlersMixin:
             await self._show_model_picker(models=models, selected_model=selected_model)
         except Exception as exc:
             log.write(
-                f"[{ERROR_COLOR}]Failed to load model choices:[/{ERROR_COLOR}] {exc}",
+                styled("Failed to load model choices: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
 
@@ -320,28 +321,35 @@ class NexusHandlersMixin:
                     else "Model not found"
                 )
                 log.write(
-                    f"[{STATUS_COLOR}]{reason}, but endpoint returned no models."
-                    f"[/{STATUS_COLOR}]",
+                    Text(
+                        f"{reason}, but endpoint returned no models.",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 return
             await self._show_model_picker(models=models, selected_model=selected_model)
             if is_context_error:
                 log.write(
-                    f"[{STATUS_COLOR}]Context window limit exceeded. "
-                    f"Click a model with a larger context window below to switch and retry."
-                    f"[/{STATUS_COLOR}]",
+                    Text(
+                        "Context window limit exceeded. Click a model with a "
+                        "larger context window below to switch and retry.",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
             else:
                 log.write(
-                    f"[{STATUS_COLOR}]Configured model was not found. "
-                    f"Click a model below to switch.[/{STATUS_COLOR}]",
+                    Text(
+                        "Configured model was not found. "
+                        "Click a model below to switch.",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
         except Exception as exc:  # pragma: no cover - UI fallback path
             log.write(
-                f"[{ERROR_COLOR}]Failed to load model choices:[/{ERROR_COLOR}] {exc}",
+                styled("Failed to load model choices: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
 
@@ -366,13 +374,19 @@ class NexusHandlersMixin:
             response = await self.client.post(f"/jobs/{job_id}/retry")
             if response.status_code == 404:
                 log.write(
-                    f"[{ERROR_COLOR}]Cannot retry job {job_id}: job not found.[/{ERROR_COLOR}]",
+                    Text(
+                        f"Cannot retry job {job_id}: job not found.",
+                        style=ERROR_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 return
             if response.status_code == 409:
                 log.write(
-                    f"[{STATUS_COLOR}]Job {job_id} is not in a failed state.[/{STATUS_COLOR}]",
+                    Text(
+                        f"Job {job_id} is not in a failed state.",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 return
@@ -383,12 +397,12 @@ class NexusHandlersMixin:
             self._start_progress_listener(updated.id)
             self._render_job(updated)
             log.write(
-                f"[{STATUS_COLOR}]Retrying failed job...[/{STATUS_COLOR}]",
+                Text("Retrying failed job...", style=STATUS_COLOR),
                 scroll_end=False,
             )
         except Exception as exc:
             log.write(
-                f"[{ERROR_COLOR}]Failed to retry job:[/{ERROR_COLOR}] {exc}",
+                styled("Failed to retry job: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
         finally:
@@ -404,8 +418,10 @@ class NexusHandlersMixin:
 
         log = self.query_one("#log-output", ConversationLog)
         log.write(
-            f"[{STATUS_COLOR}]Retrying last failed prompt with updated model..."
-            f"[/{STATUS_COLOR}]",
+            Text(
+                "Retrying last failed prompt with updated model...",
+                style=STATUS_COLOR,
+            ),
             scroll_end=False,
         )
         asyncio.create_task(self._submit_text(prompt))
@@ -526,7 +542,7 @@ class NexusHandlersMixin:
                     self.query_one("#question-panel", QuestionPanel).display = False
             else:
                 self.query_one("#log-output", ConversationLog).write(
-                    f"[{ERROR_COLOR}]Question cancellation failed:[/{ERROR_COLOR}] {exc}",
+                    styled("Question cancellation failed: ", str(exc), ERROR_COLOR),
                     scroll_end=False,
                 )
                 self._focus_question_choices()
@@ -554,7 +570,7 @@ class NexusHandlersMixin:
         except Exception as exc:
             log = self.query_one("#log-output", ConversationLog)
             log.write(
-                f"[{ERROR_COLOR}]Question response failed:[/{ERROR_COLOR}] {exc}",
+                styled("Question response failed: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
             if self._custom_answer_job_id == job_id:
@@ -617,11 +633,6 @@ class NexusHandlersMixin:
     ) -> None:
         """Write one system-role message without changing stored conversation state."""
         log = self.query_one("#log-output", ConversationLog)
-        self._write_log_message(
-            log,
-            content,
-            scroll_end=scroll_to_bottom,
-            style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
-        )
+        self._write_log_message(log, content, scroll_end=scroll_to_bottom)
         if scroll_to_bottom:
             log.call_after_refresh(self._scroll_log_to_bottom, log)

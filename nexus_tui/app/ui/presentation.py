@@ -12,20 +12,18 @@ from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.widget import Widget
 from textual.widgets import Label, ListView
 
 from agent_backend.app.agent.tool_messages import format_tool_usage_system_message
 
 from ...goal_progress import goal_progress_lines
 from ..shared import (
-    CARD_BACKGROUND_COLOR,
     ERROR_COLOR,
     GOLD_COLOR,
     MUTED_COLOR,
     STATUS_COLOR,
-    SYSTEM_MESSAGE_BACKGROUND_COLOR,
     TEXT_COLOR,
-    USER_MESSAGE_BACKGROUND_COLOR,
     JobState,
     filter_slash_commands,
     format_model_display_name,
@@ -64,20 +62,16 @@ class NexusPresentation(App):
     def _write_log_message(
         self,
         log: ConversationLog,
-        message: str | Text,
+        message: Text | str,
         *,
         scroll_end: bool = False,
-        style: str | None = None,
     ) -> None:
-        """Write a styled message to the conversation log."""
+        """Write a styled message to the conversation log.
+
+        Colors are carried by the Text spans; strings are written literally.
+        """
         if isinstance(message, Text):
             log.write(message, scroll_end=scroll_end)
-        elif isinstance(message, str):
-            try:
-                rich_text = Text.from_markup(message)
-            except Exception:
-                rich_text = Text(message)
-            log.write(rich_text, scroll_end=scroll_end)
         else:
             log.write(Text(str(message)), scroll_end=scroll_end)
 
@@ -129,10 +123,12 @@ class NexusPresentation(App):
                     with Horizontal(id="prompt-input-region"):
                         yield PromptTextArea("", id="command-input")
                     yield Label(
-                        f"[bold {highlight}]Enter[/] [{TEXT_COLOR}]Submit[/] · "
-                        f"[{TEXT_COLOR}]↑/↓[/] [{TEXT_COLOR}]Prompt history[/] · "
-                        f"[bold {highlight}]Ctrl+Del[/] "
-                        f"[{TEXT_COLOR}]Delete selected session[/]",
+                        Text.assemble(
+                            ("Enter", f"bold {highlight}"),
+                            (" Submit · ↑/↓ Prompt history · ", None),
+                            ("Ctrl+Del", f"bold {highlight}"),
+                            (" Delete selected session", None),
+                        ),
                         id="prompt-hints",
                     )
                     with Horizontal(id="prompt-footer"):
@@ -173,13 +169,26 @@ class NexusPresentation(App):
 
         ordered_keys = sorted(groups.keys(), key=_group_sort_key)
 
-        # Clear and rebuild the list with group headers.
-        list_view.clear()
-        active_flat_index: int | None = None
-        flat_index = 0
+        # Build the desired flat row sequence: group headers interleaved with
+        # job items, each identified by a stable key so we can diff against the
+        # existing DOM children instead of clear+rebuilding (which flickers).
+        def _header_key(key: str) -> str:
+            return f"dir:{key}"
+
+        def _header_title(key: str) -> str:
+            from pathlib import Path as _Path
+            parts = _Path(key).parts
+            if len(parts) >= 2:
+                short = "/".join(parts[-2:])
+            elif parts:
+                short = parts[-1]
+            else:
+                short = key
+            return short
+
+        desired: list[tuple[str, str, str | None]] = []
         for key in ordered_keys:
-            list_view.append(WorkingDirHeaderItem(key))
-            flat_index += 1
+            desired.append((_header_key(key), _header_title(key), None))
             for job_id in groups[key]:
                 job = self.jobs.get(job_id)
                 if not job:
@@ -205,13 +214,92 @@ class NexusPresentation(App):
                     f"[{color}]● {escape(status)}[/]\n"
                     f"[dim]{summary}[/dim]"
                 )
-                item = JobItem(job_id, label)
-                if job_id == self.active_job_id:
-                    item.add_class("job-active")
-                    active_flat_index = flat_index
-                list_view.append(item)
-                flat_index += 1
+                desired.append((f"job:{job_id}", label, job_id))
 
+        # Diff against existing DOM children to avoid a full clear+rebuild
+        # flicker. Remove stale rows, reuse/relabel rows whose key still
+        # exists, and splice new rows in at widget-anchored positions.
+        # Widget.remove() prunes asynchronously, so rows pending removal are
+        # filtered via their _pruning flag rather than assumed absent.
+        def _row_key(child: Widget) -> str | None:
+            if isinstance(child, JobItem):
+                return f"job:{child.job_id}"
+            if isinstance(child, WorkingDirHeaderItem):
+                return _header_key(getattr(child, "working_dir", None) or "")
+            return None
+
+        desired_keys = {row_key for row_key, *_ in desired}
+        for child in list(list_view.children):
+            key = _row_key(child)
+            if key is None or key not in desired_keys:
+                child.remove()
+
+        existing_map: dict[str, Widget] = {
+            key: child
+            for child in list_view.children
+            if not child._pruning and (key := _row_key(child)) in desired_keys
+        }
+
+        # For each position, the next already-present row at a later position;
+        # used as the mount anchor for new rows with no in-place predecessor.
+        anchor_after: list[Widget | None] = [None] * (len(desired) + 1)
+        for position in range(len(desired) - 1, -1, -1):
+            found = existing_map.get(desired[position][0])
+            anchor_after[position] = (
+                found if found is not None else anchor_after[position + 1]
+            )
+
+        previous: Widget | None = None
+        resolved: dict[str, Widget] = {}
+        for position, (row_key, label, job_id) in enumerate(desired):
+            existing = existing_map.get(row_key)
+            if existing is not None:
+                if isinstance(existing, JobItem) and job_id is not None:
+                    existing._label.update(label)
+                    if job_id == self.active_job_id:
+                        existing.add_class("job-active")
+                    else:
+                        existing.remove_class("job-active")
+                resolved[row_key] = existing
+                previous = existing
+            else:
+                if row_key.startswith("dir:"):
+                    # Store the full working dir so row keys stay stable.
+                    item: Widget = WorkingDirHeaderItem(row_key[4:])
+                else:
+                    item = JobItem(job_id or "", label)
+                    if job_id == self.active_job_id:
+                        item.add_class("job-active")
+                if previous is not None:
+                    list_view.mount(item, after=previous)
+                elif (anchor := anchor_after[position + 1]) is not None:
+                    list_view.mount(item, before=anchor)
+                else:
+                    list_view.append(item)
+                resolved[row_key] = item
+                previous = item
+
+        # Reorder rows whose group position changed (e.g. the active job's
+        # directory moved to the top) without recreating them.
+        current: list[Widget] = [
+            child for child in list_view.children if not child._pruning
+        ]
+        for position, (row_key, *_rest) in enumerate(desired):
+            row = resolved[row_key]
+            if position >= len(current):
+                break
+            if current[position] is row:
+                continue
+            list_view.move_child(row, before=current[position])
+            current.remove(row)
+            current.insert(position, row)
+
+        # Ensure the active job row is selected without scrolling the pane.
+        active_flat_index: int | None = None
+        for index, child in enumerate(list_view.children):
+            if isinstance(child, JobItem) and child.job_id == self.active_job_id:
+                active_flat_index = index
+                break
         if active_flat_index is not None:
             list_view.index = active_flat_index
 
@@ -245,10 +333,10 @@ class NexusPresentation(App):
         model_label = self.query_one("#answer-model", Label)
         if model_name:
             model_label.update(
-                f"[{MUTED_COLOR}]model:[/] [{highlight}]{escape(model_name)}[/]"
+                Text.assemble(("model: ", MUTED_COLOR), (model_name, highlight))
             )
         else:
-            model_label.update(f"[{MUTED_COLOR}]model: —[/]")
+            model_label.update(Text("model: —", style=MUTED_COLOR))
         previous_scroll_y = log.scroll_y
         is_new_displayed_job = job.id != self._displayed_job_id
         scroll_messages: list = [
@@ -326,7 +414,7 @@ class NexusPresentation(App):
         if generating_label is not None:
             if job.status in {"queued", "running"}:
                 dots = "." * (self._generating_frame + 1)
-                generating_label.update(f"[{STATUS_COLOR}]Generating{dots}[/]")
+                generating_label.update(f"Generating{dots}")
                 generating_label.styles.display = "block"
             else:
                 generating_label.update("")
@@ -381,12 +469,7 @@ class NexusPresentation(App):
                 if index:
                     grouped.append("\n")
                 grouped.append_text(line)
-            self._write_log_message(
-                log,
-                grouped,
-                scroll_end=False,
-                style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
-            )
+            self._write_log_message(log, grouped, scroll_end=False)
             tool_group.clear()
 
         for item in history:
@@ -423,12 +506,7 @@ class NexusPresentation(App):
                     question_message = Text()
                     question_message.append("ask_question: ", style=f"{highlight} bold")
                     question_message.append(question_text, style=TEXT_COLOR)
-                    self._write_log_message(
-                        log,
-                        question_message,
-                        scroll_end=False,
-                        style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
-                    )
+                    self._write_log_message(log, question_message, scroll_end=False)
                 continue
 
             if role == "tool":
@@ -534,19 +612,7 @@ class NexusPresentation(App):
             else:
                 message.append(str(content), style=TEXT_COLOR)
 
-            panel_background = (
-                CARD_BACKGROUND_COLOR
-                if role == "assistant"
-                else USER_MESSAGE_BACKGROUND_COLOR
-                if role == "user"
-                else SYSTEM_MESSAGE_BACKGROUND_COLOR
-            )
-            self._write_log_message(
-                log,
-                message,
-                scroll_end=False,
-                style=f"on {panel_background}",
-            )
+            self._write_log_message(log, message, scroll_end=False)
         flush_tool_group()
         for system_message in getattr(self, "_system_messages", {}).get(job.id, []):
             try:
@@ -563,10 +629,11 @@ class NexusPresentation(App):
         if job.error:
             self._write_log_message(
                 log,
-                f"[{ERROR_COLOR}][bold]Error:[/bold] "
-                f"{escape(str(job.error))}[/{ERROR_COLOR}]",
+                Text.assemble(
+                    ("Error: ", f"bold {ERROR_COLOR}"),
+                    (str(job.error), ERROR_COLOR),
+                ),
                 scroll_end=False,
-                style=f"on {SYSTEM_MESSAGE_BACKGROUND_COLOR}",
             )
         log.end_batch()
         self._render_question_panel(job)

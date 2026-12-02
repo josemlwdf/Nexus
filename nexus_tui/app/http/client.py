@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 from rich.text import Text
-from ..ui.widgets import ConversationLog
+from ..ui.widgets import ConversationLog, styled
 
 from ..shared import (
     ERROR_COLOR,
@@ -66,7 +66,10 @@ class NexusHttpMixin:
             )
             if self._is_connected is not True:
                 log.write(
-                    f"[{HIGHLIGHT}]Connected[/{HIGHLIGHT}] to {self.api_base_url}",
+                    Text.assemble(
+                        ("Connected", f"bold {HIGHLIGHT}"),
+                        (f" to {self.api_base_url}", None),
+                    ),
                     scroll_end=False,
                 )
             self._is_connected = True
@@ -278,8 +281,11 @@ class NexusHttpMixin:
                     error = payload.get("error") if isinstance(payload, dict) else None
                 if error == "unknown model ID":
                     log.write(
-                        f"[{STATUS_COLOR}]That model is no longer configured. "
-                        f"Refreshing model choices.[/{STATUS_COLOR}]",
+                        Text(
+                            "That model is no longer configured. "
+                            "Refreshing model choices.",
+                            style=STATUS_COLOR,
+                        ),
                         scroll_end=False,
                     )
                     await self._show_available_models()
@@ -289,7 +295,7 @@ class NexusHttpMixin:
                 response.raise_for_status()
             except Exception as exc:
                 log.write(
-                    f"[{ERROR_COLOR}]Failed to update model:[/{ERROR_COLOR}] {exc}",
+                    styled("Failed to update model: ", str(exc), ERROR_COLOR),
                     scroll_end=False,
                 )
                 return
@@ -316,20 +322,25 @@ class NexusHttpMixin:
                     ),
                     None,
                 )
-                from rich.markup import escape
                 from textual.widgets import Label
 
                 label = self.query_one("#answer-model", Label)
                 if self._selected_model_name:
                     label.update(
-                        f"[{MUTED_COLOR}]model:[/] [{HIGHLIGHT}]{escape(self._selected_model_name)}[/]"
+                        Text.assemble(
+                            ("model: ", MUTED_COLOR),
+                            (self._selected_model_name, HIGHLIGHT),
+                        )
                     )
                 else:
-                    label.update(f"[{MUTED_COLOR}]model: —[/]")
+                    label.update(Text("model: —", style=MUTED_COLOR))
             except Exception:
                 self._selected_model_name = format_model_display_name(model_id)
             log.write(
-                f"[{HIGHLIGHT}]Model selection updated:[/{HIGHLIGHT}] {model_id}",
+                Text.assemble(
+                    ("Model selection updated: ", f"bold {HIGHLIGHT}"),
+                    (model_id, None),
+                ),
                 scroll_end=False,
             )
 
@@ -337,8 +348,10 @@ class NexusHttpMixin:
                 retry_job_id = self._last_context_window_error_job_id
                 self._last_context_window_error_job_id = None
                 log.write(
-                    f"[{STATUS_COLOR}]Retrying failed request with larger context window..."
-                    f"[/{STATUS_COLOR}]",
+                    Text(
+                        "Retrying failed request with larger context window...",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 await self._retry_failed_job(retry_job_id)
@@ -464,7 +477,10 @@ class NexusHttpMixin:
         self._consecutive_request_failures = 0
 
     def _report_connection_issue(self, prefix: str, exc: Exception) -> None:
-        """Log backend issues without crashing background polling."""
+        """Log backend issues without crashing background polling.
+
+        ``prefix`` is plain text; the log entry is colored here.
+        """
         self._consecutive_request_failures += 1
 
         threshold = self.settings.max_consecutive_failures_before_disconnect
@@ -475,12 +491,18 @@ class NexusHttpMixin:
             self._update_status_hints()
             return
 
-        self._set_connection_status(f"Disconnected [{ERROR_COLOR}]●[/{ERROR_COLOR}]")
+        self._set_connection_status(
+            f"Disconnected [{ERROR_COLOR}]●[/{ERROR_COLOR}]"
+        )
         if self._is_connected is not False:
             log = self.query_one("#log-output", ConversationLog)
             log.write(
-                f"[{ERROR_COLOR}]{prefix}:[/{ERROR_COLOR}] {exc} "
-                f"(consecutive failures: {self._consecutive_request_failures})",
+                styled(
+                    f"{prefix}: ",
+                    f"{exc} (consecutive failures: "
+                    f"{self._consecutive_request_failures})",
+                    ERROR_COLOR,
+                ),
                 scroll_end=False,
             )
         self._is_connected = False

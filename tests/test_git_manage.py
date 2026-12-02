@@ -43,11 +43,14 @@ def _write_and_stage(repo: Path, filename: str, content: str | bytes) -> None:
 # CRLF diff and commit safety gate
 # ---------------------------------------------------------------------------
 
-def test_diff_cap_is_256kb(git_repo):
-    """Diff subprocess cap must be 256 KB so large files are not silently truncated."""
+def test_diff_capture_budget_never_silently_truncates(git_repo):
+    """The diff subprocess capture budget must be comfortably larger than the
+    24 KB response budget so capture is never the truncation authority — every
+    file section reaches the structure-aware budgeter, which truncates per-file
+    with explicit markers (audit P0: no silent raw-string truncation)."""
     source = Path("agent_backend/app/tools/lib/git_management/git_manage/git_manage.py").read_text()
-    assert "256 * 1024" in source or "262144" in source, (
-        "_diff_max_bytes must be 256*1024 (262144)"
+    assert "_diff_max_bytes = 8 * 1024 * 1024" in source, (
+        "_diff_max_bytes must be 8 MB so capture never silently drops files"
     )
 
 

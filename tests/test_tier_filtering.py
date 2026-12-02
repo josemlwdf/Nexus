@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -311,3 +312,58 @@ def test_loop_promotes_git_manage_on_git_intent(monkeypatch) -> None:
     assert "git_manage" in tool_names, (
         "git_manage must be promoted to Tier-1 when prompt has git intent"
     )
+
+
+# ---------------------------------------------------------------------------
+# Integration: catalog-based deferred discovery + promotion (F3)
+# ---------------------------------------------------------------------------
+
+
+def test_deferred_index_lists_catalog_tools_absent_from_payload(monkeypatch) -> None:
+    """Available-on-demand must be built from the full registered catalog, so a
+    registered tool absent from the payload (skills_manage) remains discoverable
+    even though it was never a Tier-2 removal from the filtered schemas."""
+    captured_prompts: list[str] = []
+
+    def _fake_completion(*, model=None, messages, tools=None, **kwargs) -> dict:
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "system":
+                captured_prompts.append(str(msg.get("content", "")))
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    # skills_manage is registered on the MCP bridge but NOT present in the
+    # payload schemas passed here — exactly the audit's missing-discoverability case.
+    schemas = [_tier_schema("read_files"), _tier_schema("git_manage")]
+
+    run_agent_loop(
+        prompt="implement the feature described in the task",
+        history=[{"role": "user", "content": "implement the feature described in the task"}],
+        mcp_tool_schemas=schemas,
+        mode="agent",
+    )
+
+    combined = "\n".join(captured_prompts)
+    assert "AVAILABLE ON DEMAND" in combined
+    # skills_manage comes from NATIVE_TOOL_REGISTRY / runtime catalog.
+    if "skills_manage" in loop.NATIVE_TOOL_REGISTRY:
+        assert "skills_manage" in combined, (
+            "skills_manage must appear in the available-on-demand index"
+        )
+
+
+def test_promote_deferred_schema_builds_registered_tool() -> None:
+    """The promotion helper turns a registered deferred tool into a full litellm
+    schema, skipping tools already advertised and unknown tools."""
+    schema = loop._promote_deferred_schema("search_repository", [])
+    assert schema is not None
+    assert schema["type"] == "function"
+    assert schema["function"]["name"] == "search_repository"
+    assert "query" in schema["function"]["parameters"].get("properties", {})
+
+    # Already-advertised → no duplicate promotion.
+    existing = [{"type": "function", "function": {"name": "search_repository"}}]
+    assert loop._promote_deferred_schema("search_repository", existing) is None
+    # Unknown tool → cannot promote.
+    assert loop._promote_deferred_schema("not_a_registered_tool", []) is None

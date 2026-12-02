@@ -211,8 +211,8 @@ def test_completed_work_suppressed_after_commit_result(monkeypatch):
 # G. Auto-effort selection
 # ---------------------------------------------------------------------------
 
-def test_auto_effort_greeting_low(monkeypatch):
-    """Pure greeting with no prior tools must produce reasoning_effort='low'."""
+def test_auto_effort_greeting_none(monkeypatch):
+    """Pure greeting (agent mode, no goal) must produce reasoning_effort='none'."""
     captured: list[dict] = []
 
     def _fake_completion(**kwargs) -> dict:
@@ -224,11 +224,11 @@ def test_auto_effort_greeting_low(monkeypatch):
     run_agent_loop(
         prompt="hi",
         history=[{"role": "user", "content": "hi"}],
-        is_parent_agent=True,
+        is_parent_agent=False,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")
-    assert effort == "low", f"Expected 'low' for greeting, got {effort!r}"
+    assert effort == "none", f"Expected 'none' for greeting, got {effort!r}"
 
 
 def test_auto_effort_action_request_medium(monkeypatch):
@@ -277,3 +277,192 @@ def test_auto_effort_prior_tools_forces_medium(monkeypatch):
     assert captured
     effort = captured[-1].get("reasoning_effort")
     assert effort == "medium", f"Expected 'medium' when prior tools exist, got {effort!r}"
+
+
+# ---------------------------------------------------------------------------
+# H. Greeting gating: lean request, no session context, histories stripped
+# ---------------------------------------------------------------------------
+
+def test_greeting_request_omits_session_context(monkeypatch):
+    """Greeting turns must not receive the structured session-context message."""
+    captured: list[dict] = []
+
+    def _fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": "hi there"}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    run_agent_loop(
+        prompt="hi",
+        history=[{"role": "user", "content": "hi"}],
+        session_context={
+            "workspace": "D:/nexus",
+            "project_context": "x" * 4000,
+            "session_workspace": "D:/nexus/.nexus/sessions/j1",
+        },
+        is_parent_agent=False,
+    )
+    assert captured
+    blob = "\n".join(
+        str(m.get("content", "")) for m in captured[-1]["messages"]
+        if isinstance(m, dict) and m.get("role") == "system"
+    )
+    assert "Structured session context" not in blob
+    # Greeting request stays lean.
+    total = sum(len(str(m.get("content", ""))) for m in captured[-1]["messages"])
+    assert total < 1500, f"greeting request too large: {total} chars"
+
+
+def test_coding_turn_strips_leading_greeting_exchange(monkeypatch):
+    """A coding request that follows a greeting must not carry the greeting pair."""
+    captured: list[dict] = []
+
+    def _fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    history = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hi! I'm NEXUS, ready to help."},
+        {"role": "user", "content": "fix the parser bug"},
+    ]
+    run_agent_loop(
+        prompt="fix the parser bug",
+        history=history,
+        is_parent_agent=False,
+    )
+    assert captured
+    contents = [
+        str(m.get("content", "")) for m in captured[-1]["messages"]
+        if isinstance(m, dict) and m.get("role") == "user"
+    ]
+    assert "hi" not in contents, "leading greeting user message must be stripped"
+    assert any("fix the parser bug" in c for c in contents)
+
+
+def test_fast_path_appends_new_assistant_turn(monkeypatch):
+    """Fast-path completion keeps the tool-call message intact, appends a new
+    assistant message, and emits assistant_message + status_change events."""
+    captured: list[dict] = []
+    events: list[dict] = []
+
+    def _fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {
+            "content": "Committed the reviewed change.",
+            "tool_calls": [{
+                "id": "commit-9",
+                "type": "function",
+                "function": {
+                    "name": "git_manage",
+                    "arguments": json.dumps({
+                        "action": "commit", "stage_all": True,
+                        "diff_reviewed": True, "message": "m",
+                    }),
+                },
+            }],
+        }}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    result = run_agent_loop(
+        prompt="commit the reviewed changes",
+        history=[{"role": "user", "content": "commit the reviewed changes"}],
+        tool_executor=lambda name, args: {
+            "exit_code": 0, "sha": "deadbeef1234567", "files_committed": 3,
+        },
+        progress_publisher=events.append,
+        is_parent_agent=False,
+    )
+    assert result["status"] == "completed"
+    assert len(captured) == 1, "fast path must not make a second provider request"
+
+    hist = result["history"]
+    tc_msgs = [m for m in hist if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert tc_msgs, "expected the assistant tool-call message in history"
+    # Dispatch moves the narration out of the tool-call message; the fast path
+    # must not inject the summary back into it.
+    assert "Committed" not in str(tc_msgs[0].get("content") or "")
+    roles = [m.get("role") for m in hist]
+    last_tool = max(i for i, r in enumerate(roles) if r == "tool")
+    # A tool_usage system event may sit between the tool result and the summary;
+    # the fast-path summary is the final assistant turn after the tool result.
+    tail_assistants = [
+        m for m in hist[last_tool + 1:] if m.get("role") == "assistant"
+    ]
+    assert tail_assistants, "fast path must append an assistant message after the tool result"
+    assert "Committed" in str(tail_assistants[-1].get("content"))
+
+    types = [e.get("type") for e in events]
+    assert "assistant_message" in types
+    assert "status_change" in types
+
+
+# ---------------------------------------------------------------------------
+# H. Prefix cache stability (audit: byte-identical tools + messages[0..4])
+# ---------------------------------------------------------------------------
+
+def test_request_prefix_is_byte_identical_across_tool_turns(monkeypatch):
+    """The audited caching win: between consecutive requests of one turn the
+    provider payload's tool schemas and leading messages must be byte-identical
+    so the prefix KV cache is reused. Only the dynamic tail may change."""
+    from agent_backend.app.agent.toolset_tiers import TIER_1_TOOLS  # noqa: F401
+
+    captured: list[dict] = []
+    turn = {"n": 0}
+
+    def _fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        turn["n"] += 1
+        if turn["n"] == 1:
+            # First request: model asks for the diff (a git-intent turn keeps
+            # git_manage promoted, so tools[] is unchanged on the next request).
+            return {"choices": [{"message": {
+                "content": "",
+                "tool_calls": [{
+                    "id": "diff-1",
+                    "type": "function",
+                    "function": {
+                        "name": "git_manage",
+                        "arguments": json.dumps({"action": "diff", "mode": "both"}),
+                    },
+                }],
+            }}]}
+        # Second request: finish normally.
+        return {"choices": [{"message": {"content": "Reviewed the diff."}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    result = run_agent_loop(
+        prompt="commit all",
+        history=[{"role": "user", "content": "commit all"}],
+        tool_executor=lambda name, args: {
+            "exit_code": 0, "mode": "both", "stdout": "=== diff ===\n",
+            "response_budgeted": True, "truncated_files": [],
+        },
+        is_parent_agent=False,
+    )
+    assert result["status"] in ("completed", "needs_llm")
+    assert len(captured) >= 2, "expected at least two provider requests"
+
+    first, second = captured[0], captured[1]
+    # Tool schemas are sorted deterministically and must not shift between turns
+    # when no promotion/demotion happened.
+    assert json.dumps(first.get("tools"), sort_keys=True) == json.dumps(
+        second.get("tools"), sort_keys=True
+    ), "tool schemas must stay byte-identical across consecutive requests"
+
+    # The static system prompt (frozen per turn) is byte-identical. History is
+    # append-only, so request 2's messages extend request 1's on the tail only;
+    # the audited 4,960-token cacheable prefix is exactly this stable head.
+    fm, sm = first["messages"], second["messages"]
+    assert sm[: len(fm)] == fm or (
+        json.dumps(sm[0], sort_keys=True) == json.dumps(fm[0], sort_keys=True)
+        and len(sm) > len(fm)
+    ), "request 2 must extend request 1's messages without rewriting the head"
+    assert json.dumps(fm[0], sort_keys=True) == json.dumps(sm[0], sort_keys=True), (
+        "system prompt (static prefix) must be byte-identical across requests"
+    )

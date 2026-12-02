@@ -705,10 +705,10 @@ def test_prompt_submitted_to_queued_job_waits_then_steers_same_job(monkeypatch) 
 
     asyncio.run(run_test())
 
-def test_transcript_omits_sender_headers_and_applies_role_backgrounds(
+def test_transcript_omits_sender_headers_and_colors_role_markers(
     monkeypatch,
 ) -> None:
-    """Transcript omits sender/model headers and uses gray for user, black for assistant/system."""
+    """Transcript omits sender/model headers and colors the role markers."""
 
     async def run_test() -> None:
         """Run test function."""
@@ -735,17 +735,14 @@ def test_transcript_omits_sender_headers_and_applies_role_backgrounds(
         )
         app.active_job_id = job.id
         app.jobs[job.id] = job
-        rendered: list[tuple[str, str | None]] = []
+        rendered: list[str] = []
         rendered_messages: list[Text | str] = []
 
         def capture_message(_log, message, **kwargs) -> None:
             """Capture message function."""
             rendered_messages.append(message)
             rendered.append(
-                (
-                    message.plain if isinstance(message, Text) else str(message),
-                    kwargs.get("style"),
-                )
+                message.plain if isinstance(message, Text) else str(message)
             )
 
         monkeypatch.setattr(app, "_write_log_message", capture_message)
@@ -754,11 +751,19 @@ def test_transcript_omits_sender_headers_and_applies_role_backgrounds(
             app._render_job(job)
             await pilot.pause()
 
-            assert ("> User prompt", "on #292929") in rendered
-            assert ("● Legacy reply", "on #000000") in rendered
-            assert ("● Tagged reply", "on #000000") in rendered
-            assert ("System notice", "on #000000") in rendered
-            assert all("NEXUS" not in text and "SYSTEM" not in text and "claude-3" not in text for text, _ in rendered)
+            # No role/sender headers and no markup characters leak into the pane.
+            assert "> User prompt" in rendered
+            assert "● Legacy reply" in rendered
+            assert "● Tagged reply" in rendered
+            assert "System notice" in rendered
+            assert all(
+                "NEXUS" not in text
+                and "SYSTEM" not in text
+                and "claude-3" not in text
+                and "[#95EC00]" not in text
+                and "[/]" not in text
+                for text in rendered
+            )
 
             by_plain = {
                 msg.plain: msg

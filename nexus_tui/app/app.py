@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import httpx
-from rich.markup import escape
+from rich.text import Text
 from textual import on
 from textual.widgets import (
     Button,
@@ -31,6 +31,7 @@ from .shared import (
     HIGHLIGHT,
     MUTED_COLOR,
     STATUS_COLOR,
+    TEXT_COLOR,
     ConversationEntry,
     JobState,
     # Backward-compat re-exports consumed by existing tests
@@ -55,6 +56,7 @@ from .ui.widgets import (
     QuestionPanel,
     SelectablePanel,
     SlashCommandItem,
+    styled,
 )
 
 MODEL_NOT_FOUND_ERROR_PREFIX = "llm_model_not_found:"
@@ -327,10 +329,13 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             label = self.query_one("#answer-model", Label)
             if self._selected_model_name:
                 label.update(
-                    f"[{MUTED_COLOR}]model:[/] [{highlight}]{escape(self._selected_model_name)}[/]"
+                    Text.assemble(
+                        ("model: ", MUTED_COLOR),
+                        (format_model_display_name(self._selected_model_name), highlight),
+                    )
                 )
             else:
-                label.update(f"[{MUTED_COLOR}]model: —[/]")
+                label.update(Text("model: —", style=MUTED_COLOR))
         except Exception:
             pass
 
@@ -427,12 +432,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             self._render_job(updated)
             self._start_progress_listener(job_id)
             self.query_one("#log-output", ConversationLog).write(
-                f"[{STATUS_COLOR}]Steered the active session.[/{STATUS_COLOR}]",
+                Text("Steered the active session.", style=STATUS_COLOR),
                 scroll_end=False,
             )
         except Exception as exc:
             self.query_one("#log-output", ConversationLog).write(
-                f"[{ERROR_COLOR}]Could not steer active session:[/{ERROR_COLOR}] {exc}",
+                styled("Could not steer active session: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
 
@@ -660,7 +665,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 prompt = text.strip()
                 if not prompt:
                     log.write(
-                        f"[{ERROR_COLOR}]Enter a diagnostic prompt for Doctor.[/{ERROR_COLOR}]",
+                        Text(
+                            "Enter a diagnostic prompt for Doctor.",
+                            style=ERROR_COLOR,
+                        ),
                         scroll_end=False,
                     )
                     return
@@ -677,7 +685,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 parts = text.split()
                 if len(parts) != 2 or parts[1] not in {"agent", "multiagent", "plan"}:
                     log.write(
-                        f"[{ERROR_COLOR}]Usage: /mode agent|multiagent|plan[/{ERROR_COLOR}]",
+                        Text(
+                            "Usage: /mode agent|multiagent|plan",
+                            style=ERROR_COLOR,
+                        ),
                         scroll_end=False,
                     )
                     return
@@ -691,7 +702,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     self.pending_mode = mode
                 self._refresh_mode_label()
                 log.write(
-                    f"[{STATUS_COLOR}]Mode set to {mode}.[/{STATUS_COLOR}]",
+                    Text(f"Mode set to {mode}.", style=STATUS_COLOR),
                     scroll_end=False,
                 )
                 return
@@ -710,7 +721,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     if command_input is not None:
                         command_input.placeholder = "Describe the issue for Doctor..."
                     log.write(
-                        f"[{STATUS_COLOR}]Doctor ready. Enter your diagnostic prompt and press Enter.[/{STATUS_COLOR}]",
+                        Text(
+                            "Doctor ready. Enter your diagnostic prompt and press Enter.",
+                            style=STATUS_COLOR,
+                        ),
                         scroll_end=False,
                     )
                     return
@@ -734,18 +748,16 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     message = await asyncio.to_thread(self._manage_service, parts[1])
                 except (OSError, RuntimeError) as exc:
                     log.write(
-                        f"[{ERROR_COLOR}]Service command failed:[/{ERROR_COLOR}] {exc}",
+                        styled("Service command failed: ", str(exc), ERROR_COLOR),
                         scroll_end=False,
                     )
                     return
-                log.write(
-                    f"[{STATUS_COLOR}]{message}[/{STATUS_COLOR}]", scroll_end=False
-                )
+                log.write(Text(str(message), style=STATUS_COLOR), scroll_end=False)
                 return
             if text == "/refresh":
                 await self._refresh_known_jobs()
                 log.write(
-                    f"[{STATUS_COLOR}]Refreshed known sessions.[/{STATUS_COLOR}]",
+                    Text("Refreshed known sessions.", style=STATUS_COLOR),
                     scroll_end=False,
                 )
                 return
@@ -757,8 +769,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 self._system_messages.pop("__new_conversation__", None)
                 log.clear()
                 log.write(
-                    f"[{STATUS_COLOR}]New conversation started. TUI cleared."
-                    f"[/{STATUS_COLOR}]",
+                    Text("New conversation started. TUI cleared.", style=STATUS_COLOR),
                     scroll_end=False,
                 )
                 return
@@ -767,8 +778,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 return
             if is_slash_command(text):
                 log.write(
-                    f"[{STATUS_COLOR}]Unknown command:[/{STATUS_COLOR}] "
-                    f"{text} (try /help)",
+                    styled(
+                        "Unknown command: ",
+                        f"{text} (try /help)",
+                        STATUS_COLOR,
+                        body_color=TEXT_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 return
@@ -802,8 +817,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 self._start_progress_listener(reusable_active_job.id)
                 self._render_job(updated)
                 log.write(
-                    f"[{STATUS_COLOR}]Sent message in active session; "
-                    f"queued for the next LLM request.[/{STATUS_COLOR}]",
+                    Text(
+                        "Sent message in active session; "
+                        "queued for the next LLM request.",
+                        style=STATUS_COLOR,
+                    ),
                     scroll_end=False,
                 )
                 await self._maybe_prompt_model_selection(updated)
@@ -825,7 +843,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     pending_system_messages
                 )
             log.write(
-                f"[bold {HIGHLIGHT}]Started session[/bold {HIGHLIGHT}] {job_id}. You'll be redirected soon...",
+                Text.assemble(
+                    ("Started session", f"bold {HIGHLIGHT}"),
+                    (f" {job_id}. You'll be redirected soon...", None),
+                ),
                 scroll_end=False,
             )
             await self._fetch_and_store_job(job_id)
@@ -837,7 +858,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 await self._maybe_prompt_model_selection(completed_job)
         except Exception as exc:  # pragma: no cover - UI fallback path
             log.write(
-                f"[{ERROR_COLOR}]Submission failed:[/{ERROR_COLOR}] {exc}",
+                styled("Submission failed: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
         finally:
@@ -851,12 +872,15 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         try:
             payload = await self.doctor(prompt)
             log.write(
-                f"[{STATUS_COLOR}]Doctor:[/{STATUS_COLOR}] {payload['response']}",
+                Text.assemble(
+                    ("Doctor: ", f"bold {STATUS_COLOR}"),
+                    (str(payload["response"]), TEXT_COLOR),
+                ),
                 scroll_end=False,
             )
         except Exception as exc:
             log.write(
-                f"[{ERROR_COLOR}]Doctor request failed:[/{ERROR_COLOR}] {exc}",
+                styled("Doctor request failed: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
 
@@ -916,7 +940,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             await self._fetch_and_store_job(job_id)
         except Exception as exc:
             self.query_one("#log-output", ConversationLog).write(
-                f"[{ERROR_COLOR}]Could not stop session:[/{ERROR_COLOR}] {exc}",
+                styled("Could not stop session: ", str(exc), ERROR_COLOR),
                 scroll_end=False,
             )
 
@@ -1057,8 +1081,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     deleted.append(job_id)
             except Exception as exc:
                 log.write(
-                    f"[{ERROR_COLOR}]Could not delete session "
-                    f"{job_id[:8]}:[/{ERROR_COLOR}] {exc}",
+                    styled(
+                        f"Could not delete session {job_id[:8]}: ",
+                        str(exc),
+                        ERROR_COLOR,
+                    ),
                     scroll_end=False,
                 )
 
@@ -1076,8 +1103,10 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._render_job_list()
         self._update_status_hints()
         log.write(
-            f"[{HIGHLIGHT}]Deleted {len(deleted)} session(s) "
-            f"from backend.[/{HIGHLIGHT}]",
+            Text(
+                f"Deleted {len(deleted)} session(s) from backend.",
+                style=HIGHLIGHT,
+            ),
             scroll_end=False,
         )
         self._focus_prompt()

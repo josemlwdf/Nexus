@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json as _json
 from typing import ClassVar
 
 from rich.markup import escape
-from rich.padding import Padding
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
@@ -31,40 +29,30 @@ from ..shared import (
     highlight,
 )
 
-def _extract_plain(content: object) -> str:
-    """Convert Rich-compatible content to plain text, pretty-printing JSON when possible."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        try:
-            raw = Text.from_markup(content).plain
-        except Exception:
-            raw = content
-        return _maybe_pretty_json(raw) or raw
-    if isinstance(content, Text):
-        raw = content.plain
-        return _maybe_pretty_json(raw) or raw
-    if isinstance(content, Padding):
-        return _extract_plain(content.renderable)
-    return str(content)
+def styled(
+    prefix: str | None,
+    body: str,
+    color: str,
+    *,
+    bold_prefix: bool = False,
+    body_color: str | None = None,
+) -> Text:
+    """Build a colored Text for the conversation log (no Rich markup strings).
 
-
-def _maybe_pretty_json(text: str) -> str | None:
-    """Return pretty-printed JSON if text is valid JSON, else None."""
-    s = text.strip()
-    if not s or s[0] not in ("{", "["):
-        return None
-    try:
-        parsed = _json.loads(s)
-    except (ValueError, _json.JSONDecodeError):
-        return None
-    if not isinstance(parsed, (dict, list)):
-        return None
-    return _json.dumps(parsed, indent=2, ensure_ascii=False)
+    ``color`` must be a palette hex string (see ``shared.py``). When ``prefix``
+    is given it is rendered (bold when ``bold_prefix``) in ``color`` preceding
+    ``body``; ``body`` uses ``body_color`` when provided, else ``color``.
+    """
+    body_style = body_color or color
+    text = Text()
+    if prefix:
+        text.append(prefix, style=f"bold {color}" if bold_prefix else color)
+    text.append(body, style=body_style)
+    return text
 
 
 def _split_rich_to_lines(text: Text) -> list[Text]:
-    """Split a styled Rich Text into per-document-line Text objects preserving spans."""
+    """Split a styled Rich Text into per-document-line Text objects preserving styling."""
     plain = text.plain
     line_strings = plain.split("\n")
     result: list[Text] = []
@@ -72,6 +60,11 @@ def _split_rich_to_lines(text: Text) -> list[Text]:
     for line_str in line_strings:
         line_len = len(line_str)
         line_text = Text(line_str, no_wrap=True, end="")
+        # Apply the Text's base style as an explicit span: Text.render() ignores
+        # Text.style, so a base-styled line (Text("x", style=C)) would otherwise
+        # render uncolored inside the TextArea.
+        if text.style:
+            line_text.stylize(text.style, 0, line_len)
         for span in text._spans:
             s = max(0, span.start - char_offset)
             span_end = span.end if span.end is not None else len(plain)
@@ -95,10 +88,18 @@ class ConversationLog(TextArea):
         kwargs["read_only"] = True
         kwargs.setdefault("show_line_numbers", False)
         kwargs.setdefault("soft_wrap", True)
+        # The cursor line backgrounds over per-line colors, and the cursor block
+        # masks the first character; neither belongs on a read-only transcript.
+        kwargs.setdefault("highlight_cursor_line", False)
         super().__init__("", **kwargs)
         self._batch_lines: list[str] | None = None
         self._batch_styled: list[Text] | None = None
         self._styled_lines: list[Text] = []
+
+    @property
+    def _draw_cursor(self) -> bool:
+        """Never draw an insertion cursor: this pane is a read-only transcript."""
+        return False
 
     def get_line(self, line_index: int) -> Text:
         """Return the styled Rich Text for a document line."""
@@ -151,18 +152,18 @@ class ConversationLog(TextArea):
         self,
         content: object,
         *,
-        width: int | None = None,
-        expand: bool = False,
-        shrink: bool = True,
         scroll_end: bool = False,
-        animate: bool = False,
     ) -> None:
-        """Append styled content to the log. Accepts Rich Text or plain/markup strings."""
+        """Append content to the log. Accepts a styled Text or a plain string.
+
+        Strings are rendered literally (no Rich markup parsing): all coloring is
+        carried by the Text spans, which is the only styling the TextArea renders.
+        """
         if isinstance(content, Text):
             rich_text = content
             plain = content.plain.rstrip()
         else:
-            plain = _extract_plain(content).rstrip()
+            plain = ("" if content is None else str(content)).rstrip()
             rich_text = Text(plain)
 
         if not plain:
@@ -257,6 +258,7 @@ class WorkingDirHeaderItem(ListItem):
 
     def __init__(self, working_dir: str) -> None:
         """Init function."""
+        self.working_dir = working_dir
         from pathlib import Path as _Path
         parts = _Path(working_dir).parts
         if len(parts) >= 2:

@@ -22,7 +22,10 @@ def test_set_thinking_level_not_in_prompts_md():
     )
 
 
-def test_diff_mode_staged_in_registry_description():
+def test_git_manage_registry_description_uses_canonical_workflow():
+    """The registry description must align with the canonical pre-commit flow
+    (diff(mode='both') -> commit(stage_all=true, diff_reviewed=true)) and must
+    not instruct the contradictory diff(mode='staged') pre-commit review."""
     from agent_backend.app.agent.native_tool_registry import NATIVE_TOOL_REGISTRY
 
     git_manage_key = next(
@@ -31,8 +34,11 @@ def test_diff_mode_staged_in_registry_description():
     )
     assert git_manage_key is not None, "git_manage not found in NATIVE_TOOL_REGISTRY"
     description = NATIVE_TOOL_REGISTRY[git_manage_key].get("description", "")
-    assert "mode='staged'" in description, (
-        "git_manage description should instruct using mode='staged' for pre-commit review"
+    assert "diff(mode='both'" in description or 'diff(mode="both"' in description, (
+        "git_manage description should instruct using diff(mode='both') for pre-commit review"
+    )
+    assert "diff(mode='staged'" not in description and 'diff(mode="staged"' not in description, (
+        "git_manage description must not contradict CORE RULES with diff(mode='staged')"
     )
 
 

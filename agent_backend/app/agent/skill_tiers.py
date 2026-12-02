@@ -33,7 +33,55 @@ SKILL_TIER_3_HIDDEN: frozenset[str] = frozenset(
     {"grill-me", "handoff", "skill-authoring-optimizer"}
 )
 
-_SKILLS_HEADER = 'Load via skills_manage(action="retrieve", name="<skill>") when task demands it:\n'
+_SKILLS_HEADER = 'Load via skills_manage(action="get", name="<skill>") when task demands it:\n'
+
+# Stack detection is a directory scan. On a slow mount (WSL 9p, network FS) each
+# directory read costs tens of milliseconds, and this runs inside every request's
+# prompt build — so the scan is bounded AND cached per repo path. Skills rarely
+# change mid-session, so a small process-local cache is safe and keeps prompt
+# text stable (deterministic across requests for KV-cache prefix reuse).
+_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".venv", "venv", "node_modules", "__pycache__",
+    ".claude", ".nexus", "dist", "build", "out", "bin", "obj", "tmp", "logs",
+})
+_STACK_SCAN_MAX_DEPTH = 2
+_STACK_SCAN_MAX_DIRS = 40
+_STACK_CACHE_MAX = 64
+_stack_cache: dict[str, frozenset[str]] = {}
+
+
+def _scan_stacks(root: Path) -> frozenset[str]:
+    stacks: set[str] = set()
+    _found_dotnet = False
+    _dirs: list[tuple[Path, int]] = [(root, 0)]
+    _visited = 0
+    while _dirs and not _found_dotnet and _visited < _STACK_SCAN_MAX_DIRS:
+        current, _depth = _dirs.pop(0)
+        _visited += 1
+        try:
+            for child in current.iterdir():
+                if child.is_file() and child.suffix in {".csproj", ".sln"}:
+                    _found_dotnet = True
+                    break
+                if (
+                    child.is_dir()
+                    and child.name not in _SKIP_DIRS
+                    and _depth < _STACK_SCAN_MAX_DEPTH
+                ):
+                    _dirs.append((child, _depth + 1))
+        except OSError:
+            continue
+    if _found_dotnet:
+        stacks.add("dotnet")
+    # Only top-level Python indicators — nested helper scripts in a non-Python
+    # repo must not flag it as a Python project.
+    if (
+        any(root.glob("*.py"))
+        or (root / "pyproject.toml").exists()
+        or (root / "setup.py").exists()
+    ):
+        stacks.add("python")
+    return frozenset(stacks)
 
 
 def detect_active_stacks(repo_path: str | None = None) -> frozenset[str]:
@@ -43,17 +91,18 @@ def detect_active_stacks(repo_path: str | None = None) -> frozenset[str]:
     root = Path(repo_path)
     if not root.exists():
         return frozenset()
-    stacks: set[str] = set()
-    if any(root.glob("**/*.csproj")) or any(root.glob("**/*.sln")):
-        stacks.add("dotnet")
-    # Only check top-level indicators to avoid matching incidental Python files in non-Python repos.
-    if (
-        any(root.glob("*.py"))
-        or (root / "pyproject.toml").exists()
-        or (root / "setup.py").exists()
-    ):
-        stacks.add("python")
-    return frozenset(stacks)
+    try:
+        key = str(root.resolve())
+    except OSError:
+        key = str(root)
+    cached = _stack_cache.get(key)
+    if cached is not None:
+        return cached
+    stacks = _scan_stacks(root)
+    if len(_stack_cache) >= _STACK_CACHE_MAX:
+        _stack_cache.pop(next(iter(_stack_cache)))
+    _stack_cache[key] = stacks
+    return stacks
 
 
 def build_skills_index(repo_path: str | None = None) -> str:

@@ -2,9 +2,11 @@
 
 import json
 import logging
+import os
 import re
 from collections.abc import Callable
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 try:
@@ -61,6 +63,7 @@ from .native_tool_registry import (
 )
 from .toolset_tiers import build_deferred_tool_index, filter_to_tier1
 from .skill_tiers import build_skills_index
+from .tool_arg_coercion import coerce_bool_strings
 from .tool_names import (
     DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS,
 )
@@ -2694,6 +2697,93 @@ def _extract_commit_summary(messages: list[dict[str, Any]], call_id: str) -> str
     return " ".join(parts)
 
 
+def _git_state_summary(git_state: Any) -> str:
+    """Compact one-line git state summary for the dynamic task-context suffix.
+
+    The full git_state dict is suppressed from the suffix when the trailing
+    batch is a git_manage result (the tool message carried it), so this line
+    is the model's reliable source of current branch/HEAD/cleanliness state.
+    Returns "" for empty or non-dict git_state.
+    """
+    if not isinstance(git_state, dict) or not git_state:
+        return ""
+    parts: list[str] = ["git:"]
+    branch = git_state.get("branch")
+    if branch:
+        parts.append(f"branch={branch}")
+    head = git_state.get("head")
+    if head:
+        parts.append(f"head={str(head)[:7]}")
+    clean = git_state.get("working_tree_clean")
+    if clean is not None:
+        parts.append(f"clean={str(bool(clean)).lower()}")
+    modified = git_state.get("modified_files")
+    if isinstance(modified, list):
+        parts.append(f"modified={len(modified)}")
+    untracked = git_state.get("untracked_files")
+    if isinstance(untracked, list) and untracked:
+        parts.append(f"untracked={len(untracked)}")
+        shown = [str(p) for p in untracked[:10] if p]
+        if shown:
+            parts.append("[" + ", ".join(shown) + "]")
+    elif isinstance(untracked, list):
+        parts.append("untracked=0")
+    return " ".join(parts)
+
+
+def _resolve_repo_root(session_context: dict | None) -> str:
+    """Resolve the actual repository root from session context.
+
+    Prefer the explicit "workspace" key (repo root, written by the database
+    layer). Fall back to the repo root implied by a ".nexus/sessions/<id>"
+    session_workspace path. Final fallback: the current working directory
+    (subagents chdir to their workspace before run_agent_loop). Returns a
+    best-effort string even when no candidate exists — callers treat it as
+    the repo root for skill/stack detection.
+    """
+    sc = session_context or {}
+    ws = sc.get("workspace")
+    if isinstance(ws, str) and ws and Path(ws).is_dir():
+        return ws
+    sw = sc.get("session_workspace")
+    if isinstance(sw, str) and sw:
+        # <root>/.nexus/sessions/<job_id>/ → repo root is three levels up.
+        parts = Path(sw).resolve().parts
+        if ".nexus" in parts:
+            nexus_idx = len(parts) - 1 - parts[::-1].index(".nexus")
+            if nexus_idx >= 1:
+                candidate = Path(*parts[:nexus_idx])
+                if candidate.is_dir():
+                    return str(candidate)
+    return os.getcwd()
+
+
+def _promote_deferred_schema(
+    tool_name: str, current_tools: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Build a full litellm schema for a deferred tool being promoted.
+
+    Returns None when the tool is already advertised or has no registered
+    schema to promote.
+    """
+    _existing = {
+        t.get("function", {}).get("name") for t in current_tools if isinstance(t, dict)
+    }
+    if tool_name in _existing:
+        return None
+    entry = NATIVE_TOOL_REGISTRY.get(tool_name)
+    if entry is not None:
+        return {
+            "type": "function",
+            "function": {
+                "name": tool_name,
+                "description": entry.get("description", ""),
+                "parameters": deepcopy(entry.get("schema") or {}),
+            },
+        }
+    return None
+
+
 def _reconcile_available_tool_blockers(
     context: dict[str, Any],
     tool_name: str,
@@ -2751,6 +2841,43 @@ def _reconcile_available_tool_blockers(
     old = list(context.get("blockers") or [])
     kept: list = [str(item) for item in old if not contradicted(str(item))]
     return {"blockers": kept} if len(kept) != len(old) else None
+
+_MODULE_GREETING_TOKENS = frozenset({
+    "hi", "hello", "hey", "howdy", "yo", "sup", "hiya",
+    "thanks", "thank", "ok", "okay", "cool", "great", "good",
+})
+
+def _is_greeting_text(text: str) -> bool:
+    """Module-level greeting check (mirrors the in-loop _is_greeting closure)."""
+    _tokens = set(str(text).strip().lower().split())
+    return bool(_tokens) and _tokens.issubset(_MODULE_GREETING_TOKENS)
+
+def _strip_greeting_exchanges(messages: list[dict[str, Any]]) -> None:
+    """Drop leading pure-greeting user/assistant pairs from a coding-request history.
+
+    A greeting exchange is a user message whose tokens are all greeting tokens
+    followed by a short conversational assistant reply (no tool_calls, no
+    reasoning). Never drops the only exchange, never strips past a
+    non-conforming pair, and mutates `messages` in place so the caller's
+    reference stays valid.
+    """
+    while len(messages) > 2:
+        user_msg = messages[0] if isinstance(messages[0], dict) else None
+        if user_msg is None or user_msg.get("role") != "user":
+            return
+        if not _is_greeting_text(_message_content_to_text(user_msg.get("content"))):
+            return
+        if user_msg.get("tool_calls"):
+            return
+        reply = messages[1] if isinstance(messages[1], dict) else None
+        if reply is None or reply.get("role") != "assistant":
+            return
+        if reply.get("tool_calls") or reply.get("reasoning_content"):
+            return
+        reply_text = _message_content_to_text(reply.get("content"))
+        if len(reply_text) >= 200:
+            return
+        del messages[:2]
 
 def run_agent_loop(
     *,
@@ -2868,6 +2995,10 @@ def run_agent_loop(
         and mode == "agent"
     )
     has_spawned_subagents = _has_spawned_subagents(messages, active_context)
+    # A coding request following a pure greeting exchange should not carry the
+    # dead greeting pair in its history (wasted tokens, no task relevance).
+    if not _is_greeting_turn:
+        _strip_greeting_exchanges(messages)
     # Detect whether git_manage is available so TASK CONTEXT MANAGEMENT is kept
     # stable across all requests (not conditionally injected per turn).
     _has_git_manage: bool = bool(
@@ -3142,18 +3273,37 @@ def run_agent_loop(
         _tier1_names = {t.get("function", {}).get("name") for t in litellm_tools}
         litellm_tools = filter_to_tier1(litellm_tools, exceptions=_git_exceptions)
         _removed = _tier1_names - {t.get("function", {}).get("name") for t in litellm_tools}
-        for _removed_name in _removed:
-            tool_lookup.pop(_removed_name, None)
-        _actually_deferred = frozenset(_removed)
+        # Deferred discovery must come from the FULL registered catalog (native
+        # registry + MCP schemas), not just Tier-2 removals from the already
+        # filtered payload — otherwise registered tools that select_task_tools
+        # or the tier filter dropped (skills_manage, run_tests, search_text,
+        # read_files) are undiscoverable and get_tool_details promotion can't
+        # re-advertise them.
+        _registered_names: set[str] = set(NATIVE_TOOL_REGISTRY)
+        for _schema_item in (mcp_tool_schemas or []):
+            _reg_name = _schema_item.get("name") if isinstance(_schema_item, dict) else None
+            if isinstance(_reg_name, str) and _reg_name:
+                _registered_names.add(_reg_name)
+        _final_names = {t.get("function", {}).get("name") for t in litellm_tools}
+        _actually_deferred = frozenset(
+            n for n in (_registered_names | _tier1_names) - _final_names if n
+        )
+        # Keep tool_lookup entries for deferred tools: the dispatch gate
+        # requires raw_name in tool_lookup.values(), so popping here would make
+        # a get_tool_details-inspected tool permanently undispatchable.
+        _deferred_names: set[str] = set(_actually_deferred)
         _deferred_index = build_deferred_tool_index(_actually_deferred)
         if _deferred_index and not _is_greeting_turn:
             run_agent_prompt = run_agent_prompt + "\n\nAVAILABLE ON DEMAND\n" + _deferred_index
-        _repo_path = (session_context or {}).get("session_workspace")
+        _repo_path = _resolve_repo_root(session_context)
         _skills_index = build_skills_index(_repo_path)
         if _skills_index and not _is_greeting_turn:
             run_agent_prompt = run_agent_prompt + "\n\n" + _skills_index
 
     task_execution_outcome_seen = False
+    # Frozen per-turn tool surface (see INVARIANT at request_tools assembly):
+    # computed once so consecutive requests share a byte-identical tools[] prefix.
+    _frozen_request_tools: list[dict[str, Any]] | None = None
 
     def resolve_provider_tool_name(function_name: Any) -> Any:
         resolved = tool_lookup.get(function_name)
@@ -3329,24 +3479,23 @@ def run_agent_loop(
                     completion_kwargs: dict[str, Any] = {
                         "model": litellm_model,
                     }
-                    task_text = "\n".join(
-                        filter(
-                            None,
-                            [
-                                active_context.get("goal", ""),
-                                initial_user_text,
-                                " ".join(active_context.get("pending_work", [])),
-                            ],
-                        )
-                    )
+                    # INVARIANT: the tool surface is frozen for the turn (KV-cache
+                    # prefix stability). Re-running select_task_tools per request
+                    # widens the set once active_context (goal/pending_work) is
+                    # auto-updated after the first tool batch, breaking the byte-
+                    # identical prefix the audit requires. Only explicit
+                    # get_tool_details promotion (below) may extend it mid-turn.
                     if _is_greeting_turn:
                         request_tools = []
-                    elif mode == "agent":
-                        request_tools = select_task_tools(
-                            litellm_tools, task_text=initial_task_text
-                        )
+                    elif _frozen_request_tools is not None:
+                        request_tools = _frozen_request_tools
                     else:
-                        request_tools = litellm_tools
+                        if mode == "agent":
+                            request_tools = select_task_tools(
+                                litellm_tools, task_text=initial_task_text
+                            )
+                        else:
+                            request_tools = litellm_tools
                     # Compute stale-goal state once so both tool-gating and
                     # the system-prefix injection use the same value.
                     from .context import bound_structured_context, estimate_tokens, is_goal_likely_stale
@@ -3366,6 +3515,36 @@ def run_agent_loop(
                             active_context, len(messages), active_checkpoint
                         )
                     )
+                    # update_task_context stays in the stable litellm_tools list
+                    # (KV-cache contract) but is filtered OUT of the per-request
+                    # payload until the first task-execution tool result exists —
+                    # matching the TASK CONTEXT MANAGEMENT prompt rule.  Blocked
+                    # when: no outcome yet AND no blockers to persist AND the
+                    # goal is not stale (stale-goal turns need context updates).
+                    # Never strip below a minimal viable surface: a request with
+                    # zero tools is unusable (the model cannot discover or execute
+                    # anything), so keep the tool in that degenerate case.
+                    if (
+                        request_tools
+                        and not _is_greeting_turn
+                        and not (
+                            task_execution_outcome_seen
+                            or bool(active_context.get("blockers"))
+                            or _stale_goal_active
+                        )
+                        and len(request_tools) > 1
+                    ):
+                        request_tools = [
+                            item for item in request_tools
+                            if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
+                        ]
+                    # Freeze the FINAL per-turn tool surface so consecutive
+                    # requests share a byte-identical tools[] prefix. The gate
+                    # above is dynamic (widens after the first task outcome), so
+                    # freezing must happen here, after it — matching how the
+                    # prompt is frozen for Layer-1 cache stability.
+                    if not _is_greeting_turn and _frozen_request_tools is None:
+                        _frozen_request_tools = request_tools
                     # INVARIANT: `messages` is the persistent history list; append-only within this loop.
                     # `request_messages` is a per-request pruned VIEW (new list). Never assign back to `messages`.
                     # Message history is append-only between compaction checkpoints;
@@ -3393,7 +3572,7 @@ def run_agent_loop(
                         static_prefix.append(
                             {"role": "system", "content": request_agent_prompt}
                         )
-                    if session_context:
+                    if session_context and not _is_greeting_turn:
                         bounded_session = bound_structured_context(
                             session_context,
                             budget_tokens=session_context_budget_tokens,
@@ -3431,9 +3610,12 @@ def run_agent_loop(
                                         _last_msg_is_git_tool = True
                             break
 
+                    _git_summary_line = _git_state_summary(
+                        active_context.get("git_state")
+                    )
                     if active_checkpoint or any(
                         active_context.get(key) for key in active_context
-                    ):
+                    ) or _git_summary_line:
                         bounded_active = bound_structured_context(
                             active_context,
                             budget_tokens=task_context_budget_tokens,
@@ -3466,8 +3648,14 @@ def run_agent_loop(
                             and not (_has_recent_commit and k == "completed_work")
                         }
                         # Only inject context message when there is actual content.
-                        if bounded_active_sparse or _stale_goal_active:
+                        if bounded_active_sparse or _stale_goal_active or _git_summary_line:
                             task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active_sparse, ensure_ascii=False)
+                            # The full git_state may be suppressed above (the tool
+                            # message carried it); the compact summary is always
+                            # current and gives the model branch/HEAD/cleanliness
+                            # state for its next decision.
+                            if _git_summary_line:
+                                task_ctx_content += "\n" + _git_summary_line
                             if _stale_goal_active:
                                 task_ctx_content += "\nThe task goal may be stale. Check the latest user turn and update the task goal if its objective has changed."
                             dynamic_suffix.append({"role": "system", "content": task_ctx_content})
@@ -3545,7 +3733,11 @@ def run_agent_loop(
                         )
                         return "low" if _is_trivial else "medium"
 
-                    if thinking_level == "none":
+                    if _is_greeting_turn:
+                        # Greeting turns are one-shot conversational replies — no
+                        # reasoning overhead (audit target: ≤80-token greeting).
+                        completion_kwargs["reasoning_effort"] = "none"
+                    elif thinking_level == "none":
                         completion_kwargs["think"] = False
                     else:
                         completion_kwargs["reasoning_effort"] = thinking_level or _auto_effort()
@@ -4479,10 +4671,17 @@ def run_agent_loop(
                                 "error_code": "tool_removed",
                             }
                         elif (
-                            (raw_name in tool_lookup.values() or is_unwrapped_invoke_tool)
+                            (
+                                raw_name in tool_lookup.values()
+                                or raw_name in _deferred_names
+                                or is_unwrapped_invoke_tool
+                            )
                             and tool_executor is not None
                         ):
                             failure_stage: str = "dispatch"
+                            # Normalize "true"/"false" strings for boolean params
+                            # (open-weight models) before execution.
+                            args = coerce_bool_strings(raw_name or "", args)
                             result = tool_executor(raw_name, args)
                             if _is_target_validation_error(result):
                                 original_error = result
@@ -4638,13 +4837,27 @@ def run_agent_loop(
                             k: v for k, v in model_result.items() if k != "git_state"
                         }
                     _raw_tool_content = _message_content_to_text(_provider_model_result)
-                    _bounded_tool_content = _limit_tool_result_at_ingestion(
-                        _raw_tool_content,
-                        tool_name=effective_tool_name or raw_name or "",
-                        tool_arguments=nested_arguments if isinstance(nested_arguments, dict) else {},
-                        call_id=str(call.get("id") or ""),
-                        session_workspace=(session_context or {}).get("session_workspace"),
+                    # git_manage(action="diff") self-budgets its structured response
+                    # (response_budgeted sentinel, ~24 KB cap with per-file previews).
+                    # Never apply raw-string ingestion truncation to it — slicing
+                    # serialized JSON mid-structure corrupts the result and hides
+                    # changed/untracked paths from the model.
+                    _is_budgeted_git_diff = (
+                        (effective_tool_name or "").casefold()
+                        in {"git_manage", "mcp_nexus_native_git_manage"}
+                        and isinstance(model_result, dict)
+                        and model_result.get("response_budgeted") is True
                     )
+                    if _is_budgeted_git_diff:
+                        _bounded_tool_content = _raw_tool_content
+                    else:
+                        _bounded_tool_content = _limit_tool_result_at_ingestion(
+                            _raw_tool_content,
+                            tool_name=effective_tool_name or raw_name or "",
+                            tool_arguments=nested_arguments if isinstance(nested_arguments, dict) else {},
+                            call_id=str(call.get("id") or ""),
+                            session_workspace=(session_context or {}).get("session_workspace"),
+                        )
                     messages.append(
                         {
                             "role": "tool",
@@ -4697,9 +4910,38 @@ def run_agent_loop(
                         or (isinstance(result, dict) and isinstance(result.get("git_state"), dict))
                     ):
                         workspace_state_epoch += 1
+                    # Deferred-tool promotion: when the model inspects a deferred
+                    # tool via get_tool_details, add its schema to litellm_tools so
+                    # it appears in tools[] and is dispatchable on the next request.
+                    # (tools[] is byte-stable within a turn; promotion intentionally
+                    # changes it between turns.)
+                    if (
+                        (effective_tool_name or "").casefold() == "get_tool_details"
+                        and not failed
+                        and isinstance(result, dict)
+                    ):
+                        _inspected = str(result.get("tool_name") or "").strip()
+                        if _inspected in _deferred_names:
+                            _promoted_schema = _promote_deferred_schema(
+                                _inspected, litellm_tools
+                            )
+                            if _promoted_schema is not None:
+                                litellm_tools.append(_promoted_schema)
+                                litellm_tools.sort(
+                                    key=lambda t: t.get("function", {}).get("name", "")
+                                )
+                            _deferred_names.discard(_inspected)
                     # Post-get_capabilities schema merge removed: litellm_tools is
                     # already complete from the start (NativeToolClient.tool_schemas
                     # now returns the full set immediately), so no JIT merge needed.
+                # Refresh task context from the canonical store after every tool
+                # batch so the next model request never decides with stale
+                # runtime state (e.g., git_state updated by this batch). Mirrors
+                # the steering-branch refresh above.
+                if task_context_provider is not None:
+                    task_context, context_checkpoint = task_context_provider()
+                    active_context = normalize_context(task_context)
+                    active_checkpoint = context_checkpoint
                 if wait_for_result_pending and wait_for_result_pending():
                     record_progress()
                     return {
@@ -4721,14 +4963,24 @@ def run_agent_loop(
                     _term_call_id = str((message.get("tool_calls") or [{}])[0].get("id") or "")
                     _commit_summary = _extract_commit_summary(messages, _term_call_id)
                     final_content = _commit_summary or assistant_content
-                    for _tidx in range(len(messages) - 1, -1, -1):
-                        if (
-                            messages[_tidx].get("role") == "assistant"
-                            and messages[_tidx].get("tool_calls")
-                        ):
-                            messages[_tidx] = {**messages[_tidx], "content": final_content}
-                            break
-                    record_progress(None)
+                    # Never mutate the previous assistant tool-call message in
+                    # place — that rewrites history before its tool result and
+                    # corrupts message ordering. Append the fast-path summary as
+                    # a NEW assistant turn after the tool result instead. The
+                    # DB layer syncs it as an assistant_message event
+                    # (_event_type_for_message); status_change is written by
+                    # update_job on the real transition.
+                    messages.append({
+                        "role": "assistant",
+                        "content": final_content,
+                        **assistant_metadata,
+                    })
+                    record_progress({"type": "assistant_message", "content": final_content})
+                    record_progress({
+                        "type": "status_change",
+                        "new_status": "completed",
+                        "output": final_content,
+                    })
                     return {
                         "status": "completed",
                         "history": messages,

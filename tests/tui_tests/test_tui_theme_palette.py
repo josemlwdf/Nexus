@@ -133,7 +133,7 @@ def test_conversation_log_messages_write_rich_text() -> None:
     from rich.text import Text
     log = Mock(spec=ConversationLog)
 
-    NexusPresentation()._write_log_message(log, "Test message", style="on #292929")
+    NexusPresentation()._write_log_message(log, "Test message")
 
     assert log.write.called
     written = log.write.call_args.args[0]

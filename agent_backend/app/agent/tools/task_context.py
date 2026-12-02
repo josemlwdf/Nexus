@@ -8,16 +8,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 TASK_CONTEXT_TOOL_NAME = "update_task_context"
 TASK_CONTEXT_TOOL_DESCRIPTION = (
-    "Patch canonical task context after task execution has begun, at meaningful milestones, or to persist final blocker details. "
-    "Automatic facts are conservative; use explicit calls for decisions, plans, acceptance criteria, and nuanced verification. "
-    "Raw tool output belongs in audit history, not structured context. Standard fields: goal (str), plan (list or str), "
-    "acceptance_criteria, constraints, decisions, project_facts, files_changed, interfaces, completed_work, verification, "
-    "pending_work, blockers, subagents (each list or str), kwargs (arbitrary context or fallback notes). "
+    "Patch canonical task context after task execution has begun. "
+    "Patch semantics: set writable fields to null to clear them; lists replace that field. "
+    "Verification entries must be supported by successful tool results in conversation history; "
+    "unsupported entries are omitted with an explanation. "
     "git_state is application-managed from structured Git tool results; model patches to git_state are ignored. "
-    "do NOT write ephemeral Git status facts (ahead/behind counts, clean/dirty state, modified files) into project_facts; project_facts is for durable knowledge about the codebase. "
-    "Arbitrary custom keys and flexible JSON objects are also supported. "
-    "Verification entries must be supported by successful tool results in conversation history; unsupported entries are omitted with an explanation. "
-    "Set writable fields to null to clear them; lists replace that field. Do not copy raw tool output or repeat the transcript."
+    "Do not write ephemeral Git status facts into project_facts (durable codebase knowledge only). "
+    "Do not copy raw tool output or repeat the transcript. "
+    "Field types, update cadence, and usage policy: see TASK CONTEXT MANAGEMENT in the system prompt."
 )
 MAX_CONTEXT_PATCH_CHARS = 12_000
 
@@ -246,86 +244,85 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
                 "goal": {
                     "type": "string",
                     "default": None,
-                    "description": "Current primary objective or user goal",
+                    "description": "Current primary objective",
                 },
                 "plan": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Planned steps or approach to achieve the goal",
+                    "description": "Planned steps",
                 },
                 "acceptance_criteria": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Specific conditions required for completion",
+                    "description": "Conditions required for completion",
                 },
                 "constraints": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Technical, operational, or design boundaries",
+                    "description": "Boundaries",
                 },
                 "decisions": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Key architectural or implementation decisions",
+                    "description": "Key implementation decisions",
                 },
                 "project_facts": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
                     "description": (
-                        "Durable facts about the project/codebase. "
-                        "Do NOT include ephemeral Git status here."
+                        "Durable codebase facts; no ephemeral Git status."
                     ),
                 },
                 "files_changed": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Paths of files created, modified, or removed",
+                    "description": "Files created, modified, or removed",
                 },
                 "interfaces": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "API endpoints, CLI commands, or contracts added or changed",
+                    "description": "APIs, CLI commands, or contracts changed",
                 },
                 "completed_work": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Verified steps and milestones completed",
+                    "description": "Verified completed steps",
                 },
                 "verification": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Test results, checks performed, and verification evidence",
+                    "description": "Verification evidence (must cite real tool results)",
                 },
                 "pending_work": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Remaining tasks or next steps",
+                    "description": "Remaining tasks",
                 },
                 "blockers": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Current blockers, issues, or blockers resolved",
+                    "description": "Current blockers",
                 },
                 "subagents": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": "Subagent references, assignments, and summary results",
+                    "description": "Subagent assignments and results",
                 },
                 "kwargs": {
                     "default": None,
-                    "description": "Arbitrary additional context, unstructured notes, or fallback payload",
+                    "description": "Arbitrary additional context or fallback notes",
                 },
             },
         }

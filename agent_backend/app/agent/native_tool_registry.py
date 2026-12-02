@@ -300,8 +300,8 @@ NATIVE_TOOL_REGISTRY: dict[str, dict[str, Any]] = {
         "description": (
             "Run git operations: status, diff (staged/unstaged/both), log, add, commit (with stage_all), "
             "push, pull, merge, rebase, checkout, branch, stash, blame, init. "
-            "Before committing: run diff(mode='staged', include_status=True) to review all changes. "
-            "If truncated_files is non-empty, inspect each with diff_paths before committing. "
+            "Before committing: run diff(mode='both', include_status=True) to review all changes. "
+            "If truncated_files is non-empty, inspect ALL of them in ONE call with diff_paths before committing. "
             "Only pass diff_reviewed=True to commit after all semantic changes are visible."
         ),
         "schema": GIT_MANAGE_TOOL_SCHEMA,
