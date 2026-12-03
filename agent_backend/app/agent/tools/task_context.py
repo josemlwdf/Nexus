@@ -129,6 +129,16 @@ class TaskContextContent(BaseModel):
     goal: str | None = Field(
         default=None, description="Current primary objective or user goal"
     )
+    expected_outcome: str | None = Field(
+        default=None, description="Description of the expected end result"
+    )
+    context: list[str] | str | None = Field(
+        default=None, description="Relevant background extracted from the request"
+    )
+    unresolved_questions: list[str] | str | None = Field(
+        default=None,
+        description="Only genuinely missing information; remove entries once answered",
+    )
     plan: list[str] | str | None = Field(
         default=None, description="Planned steps or approach to achieve the goal"
     )
@@ -178,7 +188,7 @@ class TaskContextContent(BaseModel):
         description="Arbitrary additional context, unstructured notes, or fallback payload",
     )
 
-    @field_validator("goal", mode="before")
+    @field_validator("goal", "expected_outcome", mode="before")
     @classmethod
     def _coerce_str_fields(cls, v: Any) -> Any:
         """Coerce str fields function."""
@@ -191,6 +201,8 @@ class TaskContextContent(BaseModel):
         return v
 
     @field_validator(
+        "context",
+        "unresolved_questions",
         "plan",
         "acceptance_criteria",
         "constraints",
@@ -244,6 +256,23 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
                     "type": "string",
                     "default": None,
                     "description": "Current primary objective",
+                },
+                "expected_outcome": {
+                    "type": "string",
+                    "default": None,
+                    "description": "Expected end result",
+                },
+                "context": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Relevant background for the task",
+                },
+                "unresolved_questions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": None,
+                    "description": "Genuinely missing information; drop once answered",
                 },
                 "plan": {
                     "type": "array",
@@ -388,8 +417,11 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 SPECIFICATION_OWNED_FIELDS = frozenset(
-    {"goal", "acceptance_criteria", "constraints"}
+    {"goal", "expected_outcome", "acceptance_criteria", "constraints"}
 )
+
+# Compiler-seeded fields the execution agent may update as it learns more.
+_AGENT_LIST_EXTRAS = frozenset({"context", "unresolved_questions"})
 
 
 def apply_task_context_patch(
@@ -423,6 +455,17 @@ def apply_task_context_patch(
             if application_managed and isinstance(value, dict):
                 updated[key] = value
             continue
+        elif key in _AGENT_LIST_EXTRAS or key == "expected_outcome":
+            if value is None or value == [] or value == "":
+                updated.pop(key, None)
+            elif key == "expected_outcome":
+                updated[key] = value if isinstance(value, str) else str(value)
+            else:
+                updated[key] = (
+                    [str(item) for item in value]
+                    if isinstance(value, list)
+                    else [str(value)]
+                )
         elif value is None:
             if key == "goal":
                 updated[key] = ""

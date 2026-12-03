@@ -3,6 +3,7 @@
 import codecs
 import concurrent.futures
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -606,6 +607,174 @@ def _parse_numstat_records_z(stdout: str) -> list[tuple[str, str, str]]:
     return out
 
 
+# Untracked files above this size are not line-counted (stat left empty).
+_UNTRACKED_STAT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _count_untracked_lines(file_path: Path) -> tuple[int, int] | None:
+    """Return (additions, 0) for an untracked text file, ``None`` if binary.
+
+    Counts newline bytes (+1 for an unterminated last line) in streamed chunks;
+    a NUL byte in the first chunk marks the file binary. Oversized, unreadable
+    and non-regular files return ``(0, 0)`` so they never break a digest.
+    """
+    try:
+        if file_path.is_symlink() or not file_path.is_file():
+            return (0, 0)
+        if file_path.stat().st_size > _UNTRACKED_STAT_MAX_BYTES:
+            return (0, 0)
+        newlines = 0
+        last = b""
+        first = True
+        with open(file_path, "rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                if first and b"\0" in chunk[:8000]:
+                    return None
+                first = False
+                newlines += chunk.count(b"\n")
+                last = chunk[-1:]
+        return (newlines + (1 if last and last != b"\n" else 0), 0)
+    except OSError:
+        return (0, 0)
+
+
+def _numstat_with_crlf(
+    command: list[str], *, cwd: Path
+) -> tuple[dict[str, tuple[int | None, int | None]], list[str]] | None:
+    """Run a ``--numstat -z`` command with CR-at-EOL ignored; also report CRLF churn.
+
+    Returns ``(per_path, crlf_normalized)`` or ``None`` on git failure.
+    ``per_path`` maps a path to ``(added, deleted)`` with ``None`` for binary
+    files. ``crlf_normalized`` lists paths whose counts differ once CR-at-EOL
+    changes are ignored, i.e. line-ending-only (or line-ending-inflated) churn.
+    """
+    ignored = _run_git_parsed([*command, "--ignore-cr-at-eol"], cwd=cwd)
+    if ignored.get("exit_code") != 0:
+        return None
+    raw = _run_git_parsed(command, cwd=cwd)
+
+    def _parse(blob: str) -> dict[str, tuple[int | None, int | None]]:
+        parsed: dict[str, tuple[int | None, int | None]] = {}
+        for added, deleted, path in _parse_numstat_records_z(blob):
+            if added == "-" or deleted == "-":
+                parsed[path] = (None, None)
+            elif added.isdigit() and deleted.isdigit():
+                parsed[path] = (int(added), int(deleted))
+        return parsed
+
+    per_path = _parse(ignored.get("stdout") or "")
+    crlf: list[str] = []
+    if raw.get("exit_code") == 0:
+        for path, counts in _parse(raw.get("stdout") or "").items():
+            if counts != per_path.get(path, (0, 0)):
+                crlf.append(path)
+    return per_path, sorted(crlf)
+
+
+def _parse_numstat_counts(blob: str) -> dict[str, tuple[int | None, int | None]]:
+    """``--numstat -z`` output -> ``{path: (added, deleted)}`` (None = binary)."""
+    parsed: dict[str, tuple[int | None, int | None]] = {}
+    for added, deleted, path in _parse_numstat_records_z(blob):
+        if added == "-" or deleted == "-":
+            parsed[path] = (None, None)
+        elif added.isdigit() and deleted.isdigit():
+            parsed[path] = (int(added), int(deleted))
+    return parsed
+
+
+def _commit_facts(git: str, repo_root: Path) -> dict[str, Any]:
+    """Everything the post-commit result needs about HEAD, in two ``git show`` calls.
+
+    ``paths`` lists every committed path (CRLF-only and mode-only changes
+    included, as ``--name-only`` did); ``ignored_counts`` carries the +/- counts
+    with CR-at-EOL ignored, ``None`` when that second call failed.
+    """
+    sep = "\x1f"
+    raw = _run_git_parsed(
+        [git, "show", "-z", "--numstat", f"--format=%H{sep}%s{sep}", "HEAD"],
+        cwd=repo_root,
+    )
+    if raw.get("exit_code") != 0:
+        raise RuntimeError(str(raw.get("error") or raw.get("stderr") or "git show failed"))
+    head_hash, _, rest = (raw.get("stdout") or "").partition(sep)
+    subject, _, rest = rest.partition(sep)
+    raw_counts = _parse_numstat_counts(rest.lstrip("\0\n"))
+    ignored = _run_git_parsed(
+        [git, "show", "-z", "--numstat", "--format=", "--ignore-cr-at-eol", "HEAD"],
+        cwd=repo_root,
+    )
+    ignored_counts = (
+        _parse_numstat_counts(ignored.get("stdout") or "")
+        if ignored.get("exit_code") == 0
+        else None
+    )
+    crlf = (
+        sorted(
+            path
+            for path, counts in raw_counts.items()
+            if counts != ignored_counts.get(path, (0, 0))
+        )
+        if ignored_counts is not None
+        else []
+    )
+    return {
+        "hash": head_hash.strip(),
+        "subject": subject.strip(),
+        "paths": list(raw_counts),
+        "ignored_counts": ignored_counts,
+        "crlf_normalized": crlf,
+    }
+
+
+def _change_stats(
+    git: str,
+    repo_root: Path,
+    *,
+    mode: str = "both",
+    untracked: list[str] | None = None,
+) -> dict[str, Any]:
+    """Single source of +/- counting for digest, diff and commit statistics.
+
+    Tracked changes are measured against ``HEAD`` (``both``), the index
+    (``staged``: ``--cached``) or the worktree (``unstaged``), so a partially
+    staged path is counted once with its full change. Untracked text files
+    (``both``/``unstaged`` only) count their lines as additions. Counts ignore
+    CR-at-EOL changes; paths where that matters are returned in
+    ``crlf_normalized``.
+    """
+    if mode == "staged":
+        command = [git, "diff", "--cached", "--numstat", "-z"]
+    elif mode == "unstaged":
+        command = [git, "diff", "--numstat", "-z"]
+    else:
+        command = [git, "diff", "HEAD", "--numstat", "-z"]
+    tracked = _numstat_with_crlf(command, cwd=repo_root)
+    if tracked is None and mode == "both":
+        # No HEAD yet (initial commit): everything staged/unstaged is new.
+        tracked = _numstat_with_crlf([git, "diff", "--cached", "--numstat", "-z"], cwd=repo_root)
+    per_path, crlf = tracked if tracked is not None else ({}, [])
+    if mode != "staged":
+        for rel in untracked or []:
+            if rel not in per_path:
+                per_path[rel] = _count_untracked_lines(repo_root / rel) or (None, None)
+    return {
+        "per_path": per_path,
+        "additions": sum(a or 0 for a, _d in per_path.values()),
+        "deletions": sum(d or 0 for _a, d in per_path.values()),
+        "crlf_normalized": crlf,
+    }
+
+
+def _format_stat(counts: tuple[int | None, int | None] | None) -> str:
+    if counts is None:
+        return ""
+    added, deleted = counts
+    return "binary" if added is None or deleted is None else f"+{added}/-{deleted}"
+
+
 # Per-file arrays beyond this size are replaced by counts so large change sets
 # are never serialised more than once in a tool result.
 _MAX_INLINE_FILES: int = 15
@@ -883,6 +1052,81 @@ def _status_snapshot(git: str, cwd: Path) -> dict[str, Any] | None:
     }
 
 
+def _worktree_snapshot_key(
+    git: str, repo_root: Path, policy_override: Any = None
+) -> tuple[str, str, str] | None:
+    """Fingerprint the worktree for the review snapshot: (repo, HEAD oid, digest).
+
+    One ``status --porcelain=v2 -z`` call. The digest covers every status record
+    (ignoring the volatile ahead/behind header) plus the size and mtime of each
+    changed path: v2 records carry no worktree blob id, so without the stat
+    signature a second edit to an already-modified file would look identical.
+    Any difference, including a bare ``touch``, yields a new key (fail-safe).
+    """
+    status_r = _run_git_parsed(
+        [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
+        cwd=repo_root,
+    )
+    if status_r.get("exit_code") != 0:
+        return None
+    stdout = status_r.get("stdout") or ""
+    parsed = _parse_status_v2_z(stdout)
+    digest = hashlib.sha256()
+    for record in stdout.split("\0"):
+        if record and not record.startswith("# "):
+            digest.update(record.encode("utf-8", "surrogateescape") + b"\0")
+    changed = (
+        set(parsed["staged"]) | set(parsed["unstaged"]) | set(parsed["deleted"])
+        | set(parsed["untracked"])
+    )
+    for rel in sorted(changed):
+        try:
+            info = os.lstat(repo_root / rel)
+            signature = f"{info.st_size}:{info.st_mtime_ns}"
+        except OSError:
+            signature = "gone"
+        digest.update(f"{rel}\0{signature}\0".encode("utf-8", "surrogateescape"))
+    digest.update(repr(policy_override).encode("utf-8", "replace"))
+    return (str(repo_root.resolve()), parsed.get("head") or "", digest.hexdigest())
+
+
+def _prime_review_snapshot(
+    git: str, repo_root: Path, ledger: Any, status: dict[str, Any]
+) -> None:
+    """Classify the changed set once so the following commit can reuse it.
+
+    Never raises: any failure just leaves the ledger without a snapshot and the
+    commit classifies as it always did.
+    """
+    try:
+        override = PolicyManager.load_override(repo_root)
+        key = _worktree_snapshot_key(git, repo_root, override)
+        if key is None:
+            return
+        untracked = list(status.get("untracked") or [])
+        tracked = sorted(
+            (
+                set(status.get("staged") or ()) | set(status.get("modified") or ())
+                | set(status.get("unstaged") or ()) | set(status.get("deleted") or ())
+                | {dest for _src, dest in (status.get("renamed") or [])}
+            )
+            - set(untracked)
+        )
+        candidates = [(p, "M") for p in tracked] + [(p, "??") for p in untracked]
+        if not candidates:
+            return
+        classifier = FileClassifier(repo_root, policy_override=override)
+        ledger.store_snapshot(
+            key,
+            {
+                path: (not code.startswith("?"), fc)
+                for (path, code), fc in zip(candidates, classifier.classify_batch(candidates))
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("review snapshot priming skipped: %s", exc)
+
+
 def _section_hunk_headers(section_text: str, limit: int = 3) -> list[str]:
     """Return up to *limit* unique hunk context symbols, in diff order."""
     headers: list[str] = []
@@ -1154,21 +1398,10 @@ def _build_diff_digest(
     if _current is not None:
         _sections[_current] = "".join(_buf)
 
-    _stat_info: dict[str, str] = {}
-    _numstat_cmds: list[list[str]] = []
-    if mode in ("staged", "both"):
-        _numstat_cmds.append([git, "diff", "--cached", "--numstat", "-z", "--ignore-cr-at-eol"])
-    if mode in ("unstaged", "both"):
-        _numstat_cmds.append([git, "diff", "--numstat", "-z", "--ignore-cr-at-eol"])
-    for _cmd in _numstat_cmds:
-        _numstat_r = _run_git_parsed(_cmd, cwd=repo_root)
-        if _numstat_r.get("exit_code") != 0:
-            continue
-        for added, deleted_n, path in _parse_numstat_records_z(_numstat_r.get("stdout") or ""):
-            _stat_info[path] = (
-                "binary" if added == "-" or deleted_n == "-"
-                else f"+{added}/-{deleted_n}"
-            )
+    _change = _change_stats(git, repo_root, mode=mode, untracked=_untracked)
+    _stat_info: dict[str, str] = {
+        path: _format_stat(counts) for path, counts in _change["per_path"].items()
+    }
 
     _changed = sorted(
         set(_order)
@@ -1202,26 +1435,17 @@ def _build_diff_digest(
     _risky_files_set = set(_risky_files)
     _blocking_set = set(_blocking_files)
 
-    _additions = 0
-    _deletions = 0
-    for _stat in _stat_info.values():
-        _m = re.fullmatch(r"\+(\d+)/-(\d+)", _stat)
-        if _m:
-            _additions += int(_m.group(1))
-            _deletions += int(_m.group(2))
+    _additions = _change["additions"]
+    _deletions = _change["deletions"]
 
-    _digest_lines: list[str] = [
+    _digest_header = (
         f"=== change digest: {len(_changed)} files, +{_additions}/-{_deletions} "
         f"(mode={mode}; files grouped under their directory; [state] only when "
         "not tracked; ! = risky, see `risk`) ==="
-    ]
-    _current_dir: str | None = None
+    )
+    _digest_entries: list[dict[str, Any]] = []
     for path in _changed:
         _dir, _, _name = path.rpartition("/")
-        _dir = f"{_dir}/" if _dir else "./"
-        if _dir != _current_dir:
-            _digest_lines.append(_dir)
-            _current_dir = _dir
         if path in _untracked:
             state = "untracked"
         elif path in _crlf_only:
@@ -1232,18 +1456,23 @@ def _build_diff_digest(
             state = "renamed"
         else:
             state = "tracked"
-        stat = _stat_info.get(path, "")
-        headers = _section_hunk_headers(_sections.get(path, ""))
-        extra = f" | {', '.join(headers)}" if headers else ""
-        # Exact risky lines live only in `risk`; the digest just flags the path.
-        _risk_tag = " !" if path in _risks else ""
-        _state_tag = "" if state == "tracked" else f" [{state}]"
-        _digest_lines.append(f" {_name}{_state_tag} {stat}{_risk_tag}{extra}")
-    digest_text = "\n".join(_digest_lines)
+        _counts = _change["per_path"].get(path)
+        _churn = (_counts[0] or 0) + (_counts[1] or 0) if _counts else 0
+        _digest_entries.append(
+            {
+                "dir": f"{_dir}/" if _dir else "./",
+                "name": _name,
+                "state": state,
+                "stat": _stat_info.get(path, ""),
+                "risky": path in _risks,
+                "headers": _section_hunk_headers(_sections.get(path, "")),
+                "churn": _churn,
+            }
+        )
 
     result: dict[str, Any] = {
         "mode": mode,
-        "stdout": digest_text,
+        "stdout": "",
         "stderr": "",
         "exit_code": 0,
         "review_mode": "digest_complete",
@@ -1256,29 +1485,10 @@ def _build_diff_digest(
         "file_count": len(_changed),
         "additions": _additions,
         "deletions": _deletions,
+        "crlf_normalized": _change["crlf_normalized"],
         # `stdout` is the one per-file digest (every path grouped by directory,
-        # non-default state, stat, unique hunk symbols, a `!` marker for risky files). `files` lists ONLY the exceptions that need
-        # attention (non-default state or a review verdict other than "digest"),
-        # so no path is serialised twice just to say "tracked / digest".
-        "files": [
-            entry
-            for entry in (
-                {
-                    "path": path,
-                    "state": (
-                        "untracked" if path in _untracked
-                        else "crlf_only" if path in _crlf_only
-                        else "deleted" if path in _deleted
-                        else "renamed" if path in _rename_dest
-                        else "tracked"
-                    ),
-                    "stat": _stat_info.get(path, ""),
-                    "review_status": "omitted" if path in _blocking_set else "digest",
-                }
-                for path in _changed
-            )
-            if entry["state"] != "tracked" or entry["review_status"] != "digest"
-        ],
+        # non-default state, stat, hunk symbols, a `!` marker for risky files);
+        # no per-file list is serialised a second time.
         "next_diff_paths": [],
         "diff_cursor": None,
         "review_complete": not _blocking_files,
@@ -1347,6 +1557,9 @@ def _build_diff_digest(
             _ledger.record_omitted(_blocking_files, "truncated")
         _ledger.set_digest_risky(_blocking_files)
         _ledger.set_pending_page([], None)
+        # The digest just inspected the whole change set; classify it once here so
+        # a commit on the same worktree skips the repeated classification scans.
+        _prime_review_snapshot(git, repo_root, _ledger, _status)
     if _blocking_files:
         result["hint"] = (
             f"Digest complete for {len(_changed)} files. {len(_blocking_files)} file(s) need "
@@ -1365,7 +1578,90 @@ def _build_diff_digest(
             )
             + ". Commit with diff_reviewed=True."
         )
+    # Everything except the per-file digest is fixed; the digest gets what is
+    # left of the serialized-response budget.
+    result["stdout"] = _fit_digest_text(
+        _digest_header,
+        _digest_entries,
+        budget=_DIGEST_RESPONSE_MAX_CHARS - len(json.dumps(result, ensure_ascii=True)),
+    )
     return result
+
+
+_DIGEST_RESPONSE_MAX_CHARS = 9600
+
+# (files that keep full previews, symbols for those, symbols for the rest,
+# per-symbol char cap). Tried in order; the first level that fits wins.
+_DIGEST_PREVIEW_LEVELS: tuple[tuple[int, int, int, int], ...] = (
+    (10**9, 3, 3, 80),
+    (30, 3, 1, 60),
+    (15, 3, 0, 48),
+    (8, 2, 0, 40),
+    (4, 1, 0, 32),
+    (0, 0, 0, 0),
+)
+
+
+def _render_digest(
+    header: str,
+    entries: list[dict[str, Any]],
+    *,
+    top: int,
+    top_k: int,
+    rest_k: int,
+    cap: int,
+    omit_from: int | None = None,
+) -> str:
+    """Render the grouped digest; entries from ``omit_from`` on are summarized."""
+    by_churn = sorted(range(len(entries)), key=lambda i: (-entries[i]["churn"], i))
+    detailed = set(by_churn[:top])
+    lines = [header]
+    current_dir: str | None = None
+    shown = entries if omit_from is None else entries[:omit_from]
+    for index, entry in enumerate(shown):
+        if entry["dir"] != current_dir:
+            lines.append(entry["dir"])
+            current_dir = entry["dir"]
+        limit = top_k if index in detailed else rest_k
+        headers = [h[:cap] for h in entry["headers"][:limit]]
+        extra = f" | {', '.join(headers)}" if headers else ""
+        state_tag = "" if entry["state"] == "tracked" else f" [{entry['state']}]"
+        risk_tag = " !" if entry["risky"] else ""
+        lines.append(f" {entry['name']}{state_tag} {entry['stat']}{risk_tag}{extra}")
+    if omit_from is not None and omit_from < len(entries):
+        hidden = entries[omit_from:]
+        risky_hidden = [e for e in hidden if e["risky"]]
+        lines.append(
+            f"+{len(hidden)} more files not listed (budget); "
+            f"{len(risky_hidden)} of them risky, see `risk`"
+        )
+    return "\n".join(lines)
+
+
+def _fit_digest_text(header: str, entries: list[dict[str, Any]], *, budget: int) -> str:
+    """Shrink previews, then drop tail files, until the digest fits ``budget`` chars."""
+    # json.dumps escapes newlines/quotes, so measure the escaped length.
+    def cost(text: str) -> int:
+        return len(json.dumps(text, ensure_ascii=True)) - 2
+
+    for top, top_k, rest_k, cap in _DIGEST_PREVIEW_LEVELS:
+        text = _render_digest(header, entries, top=top, top_k=top_k, rest_k=rest_k, cap=cap)
+        if cost(text) <= budget:
+            return text
+    # Last resort: drop trailing files (path order) behind a "+N more" line.
+    # Risky paths stay fully described in `risk`, which is outside this budget.
+    # Binary search the number of leading entries that still fit.
+    lo, hi = 0, len(entries)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        text = _render_digest(
+            header, entries, top=0, top_k=0, rest_k=0, cap=0, omit_from=mid
+        )
+        if cost(text) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return _render_digest(header, entries, top=0, top_k=0, rest_k=0, cap=0, omit_from=lo)
 
 
 def _parse_name_status_z(blob: str) -> list[tuple[str, str]]:
@@ -2860,6 +3156,17 @@ def git_manage(
                 classifier=_classifier,
                 policy=_policy,
             )
+            # Reuse the diff review's classification when the worktree is
+            # provably unchanged since (same HEAD, status and file stats); any
+            # mismatch means a full re-classification, exactly as before.
+            _sa_cached = None
+            if _session_id:
+                from .review_ledger import get_review_ledger as _grl
+                _sa_key = _worktree_snapshot_key(
+                    git, selected_path, _policy_override
+                )
+                if _sa_key is not None:
+                    _sa_cached = _grl(_session_id).snapshot_classifications(_sa_key)
             try:
                 _sa_result = _sa_orchestrator.prepare_staging(
                     preview_only=False,
@@ -2867,6 +3174,7 @@ def git_manage(
                     allow_risky=list(allow_risky) if allow_risky else None,
                     include_paths=None,
                     authorized_paths=_authorized_risky,
+                    cached_classifications=_sa_cached,
                 )
             except ValidationError as exc:
                 # execute_staging raises when the outcome is blocked; surface the
@@ -3195,6 +3503,36 @@ def git_manage(
             for _p, _s in stat_map[_group].items():
                 if _s and _p in _names_all_r_combined:
                     _stat_info_map[_p] = _s
+        if not _path_scoped:
+            # Same counting as the digest and the commit result, reusing the
+            # captures above: a path both staged and modified again is measured
+            # against HEAD (one extra git call only then); untracked text files
+            # are line-counted from disk (no git call).
+            _both_paths = sorted(set(stat_map["staged"]) & set(stat_map["unstaged"]))
+            _head_counts: dict[str, tuple[int | None, int | None]] = {}
+            if _both_paths:
+                _head_r = _run_git_parsed(
+                    [git, "diff", "HEAD", "--numstat", "-z", "--ignore-cr-at-eol", "--", *_both_paths],
+                    cwd=selected_path,
+                )
+                for _a, _d, _p in _parse_numstat_records_z(_head_r.get("stdout") or ""):
+                    _head_counts[_p] = (
+                        (None, None) if "-" in (_a, _d) else (int(_a), int(_d))
+                    )
+            _totals: dict[str, tuple[int | None, int | None]] = {}
+            for _p, _s in _stat_info_map.items():
+                _m = re.fullmatch(r"\+(\d+)/-(\d+)", _s)
+                _totals[_p] = (int(_m.group(1)), int(_m.group(2))) if _m else (None, None)
+            _totals.update(_head_counts)
+            if mode in ("both", "unstaged"):
+                for _p in _untracked_all:
+                    _totals[_p] = _count_untracked_lines(selected_path / _p) or (None, None)
+            for _p, _counts in _totals.items():
+                _fmt = _format_stat(_counts)
+                if _fmt:
+                    _stat_info_map[_p] = _fmt
+            result["additions"] = sum(a or 0 for a, _d in _totals.values())
+            result["deletions"] = sum(d or 0 for _a, d in _totals.values())
 
         # Build section map from the diff output (which suppressed CRLF-only hunks via
         # --ignore-cr-at-eol). Files absent from the diff but present in the name-only
@@ -4071,9 +4409,20 @@ def git_manage(
                 _post_status = _parse_status_v2_z(_post_status_r.get("stdout") or "")
         except Exception as _post_status_err:  # noqa: BLE001
             logger.warning("post-commit status snapshot failed: %s", _post_status_err)
-        result["uncommitted_changes"] = _uncommitted_changes_summary(
-            git, selected_path, status=_post_status or None
-        )
+        if _post_status and not (
+            _post_status.get("staged")
+            or _post_status.get("unstaged")
+            or _post_status.get("untracked")
+        ):
+            # Clean tree per the snapshot just read: the numstat diffs cannot
+            # list anything, so skip their two subprocesses.
+            result["uncommitted_changes"] = {
+                "staged": [], "unstaged": [], "untracked_files": [],
+            }
+        else:
+            result["uncommitted_changes"] = _uncommitted_changes_summary(
+                git, selected_path, status=_post_status or None
+            )
         result.pop("hint", None)
         # Return a fresh snapshot after the commit so callers do not have to
         # infer whether the index is now clean or what HEAD points to.
@@ -4102,17 +4451,19 @@ def git_manage(
             )
         except Exception as _state_error:  # noqa: BLE001
             logger.warning("post-commit Git state refresh failed: %s", _state_error)
-        # --- Post-commit verification (Task 4.7) ---
+        # --- Post-commit verification (Task 4.7) + commit identity/diffstat ---
+        # Two `git show` calls in total: the first yields hash, subject and EVERY
+        # committed path with raw counts; the second repeats the counts with
+        # CR-at-EOL ignored (same semantics as diff/digest) so CRLF churn is
+        # reported separately.
         try:
-            _verify_result = _run_git_parsed(
-                [git, "show", "--name-only", "--format=", "HEAD"],
-                cwd=selected_path,
-            )
-            _committed_files: list = [
-                line.strip()
-                for line in _verify_result.get("stdout", "").splitlines()
-                if line.strip()
-            ]
+            _facts = _commit_facts(git, selected_path)
+        except Exception as _ve:  # noqa: BLE001
+            logger.warning("post-commit verification failed: %s", _ve)
+            _facts = None
+            result["verification"] = {"status": "skipped", "reason": str(_ve)}
+        if _facts is not None:
+            _committed_files = _facts["paths"]
             _verification: dict = {
                 "status": "passed",
                 "committed_files_count": len(_committed_files),
@@ -4120,41 +4471,20 @@ def git_manage(
             if len(_committed_files) <= 20:
                 _verification["committed_files"] = _committed_files
             result["verification"] = _verification
-        except Exception as _ve:  # noqa: BLE001
-            logger.warning("post-commit verification failed: %s", _ve)
-            result["verification"] = {"status": "skipped", "reason": str(_ve)}
-        # Commit identity + diffstat metadata for deterministic completion. Only
-        # emitted on a verified successful commit (exit_code == 0 above).
-        try:
-            _meta_r = run_process(
-                [git, "show", "-s", "--format=%H%n%s", "HEAD"], cwd=selected_path
-            )
-            _meta_lines = (_meta_r.get("stdout") or "").splitlines()
-            if _meta_r.get("exit_code") == 0 and _meta_lines:
+            if _facts["hash"]:
                 result["head"] = {
-                    "hash": _meta_lines[0].strip(),
-                    "subject": _meta_lines[1].strip() if len(_meta_lines) > 1 else "",
+                    "hash": _facts["hash"],
+                    "subject": _facts["subject"],
                     "branch": result.get("git_state", {}).get("branch"),
                 }
-            _stat_r = _run_git_parsed(
-                [git, "show", "--numstat", "--format=", "HEAD"], cwd=selected_path
-            )
-            if _stat_r.get("exit_code") == 0:
-                _add = _del = _fc = 0
-                for _sl in (_stat_r.get("stdout") or "").splitlines():
-                    _sp = _sl.split("\t", 2)
-                    if len(_sp) != 3:
-                        continue
-                    _fc += 1
-                    if _sp[0].isdigit():
-                        _add += int(_sp[0])
-                    if _sp[1].isdigit():
-                        _del += int(_sp[1])
+            _commit_paths = _facts["ignored_counts"]
+            if _commit_paths is not None:
                 result["commit_stat"] = {
-                    "files": _fc, "additions": _add, "deletions": _del
+                    "files": len(_commit_paths),
+                    "additions": sum(a or 0 for a, _d in _commit_paths.values()),
+                    "deletions": sum(d or 0 for _a, d in _commit_paths.values()),
+                    "crlf_normalized": _facts["crlf_normalized"],
                 }
-        except Exception:  # noqa: BLE001
-            pass
         if _used_auth:
             result["authorized_risky"] = sorted(_used_auth)
         # Clear the review ledger after a successful commit.

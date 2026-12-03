@@ -111,6 +111,43 @@ def test_agent_loop_aborts_blocking_completion(monkeypatch) -> None:
     assert time.monotonic() - begin < 3.0
     assert result_box["result"]["status"] == "cancelled"
 
+
+def test_cancelled_model_request_is_marked_without_usage(monkeypatch) -> None:
+    """A stop during the provider call marks the row cancelled; no usage is invented."""
+    invoked = threading.Event()
+
+    def slow_completion(**_kwargs):
+        invoked.set()
+        time.sleep(10.0)
+        return {"choices": [{"message": {"content": "late"}}], "usage": {"prompt_tokens": 5}}
+
+    monkeypatch.setattr(loop_module, "completion", slow_completion)
+    stop = threading.Event()
+    usage_calls: list[tuple] = []
+    result_box: dict = {}
+
+    def run() -> None:
+        result_box["result"] = loop_module.run_agent_loop(
+            prompt="do something long",
+            history=[{"role": "user", "content": "do something long"}],
+            mode="agent",
+            agent_prompt="ROLE\nAgent",
+            mcp_tool_schemas=[],
+            tool_executor=lambda *_args: {},
+            cancellation_checker=stop.is_set,
+            model_request_recorder=lambda _request: 41,
+            model_usage_recorder=lambda *values: usage_calls.append(values),
+        )
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert invoked.wait(5.0)
+    stop.set()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert result_box["result"]["status"] == "cancelled"
+    assert usage_calls == [(41, None, None, {"status": "cancelled"})]
+
 def test_stopped_session_accepts_a_new_turn(tmp_path) -> None:
     """Stopping must not leave the session unusable: the next turn re-queues it."""
     db_path, job_id = _make_job(tmp_path)

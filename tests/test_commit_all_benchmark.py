@@ -3,14 +3,19 @@
 Reproduces the audited failure shape (session e88fd5da): a large dirty worktree
 that includes a tracked file whose line endings were rewritten (CRLF) and that
 holds a secret-shaped fixture on an UNCHANGED line. The loop must finish in
-three model requests (diff -> commit -> final answer) with bounded tokens.
+two model requests (diff -> commit) with bounded tokens.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import tempfile
+import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -19,7 +24,13 @@ from agent_backend.app.agent.context import estimate_tokens
 from agent_backend.app.agent.native_tool_client import NativeToolClient
 
 REAL_KEY = "AKIAJ5QWERTYUIOPASDF"
-FILES = 150
+FILES = 150  # + test_goals.py + 16 untracked files = the audited 167-file worktree
+UNTRACKED = 16
+# Set NEXUS_BENCH_ROOT to a directory on the filesystem under test (for example
+# /mnt/d/... on WSL2) to time the real, slow mount instead of the default tmp dir.
+BENCH_ROOT = os.environ.get("NEXUS_BENCH_ROOT")
+STAGING_BUDGET_S = 5.0
+COMMIT_ALL_BUDGET_S = 20.0
 
 
 def _git(repo, *args) -> str:
@@ -31,6 +42,9 @@ def _git(repo, *args) -> str:
 @pytest.fixture()
 def dirty_repo(tmp_path, monkeypatch):
     import agent_backend.app.tools.lib.utils.support as support
+
+    if BENCH_ROOT:
+        tmp_path = Path(tempfile.mkdtemp(prefix="bench-", dir=BENCH_ROOT))
 
     monkeypatch.setattr(support, "ROOT", tmp_path)
     monkeypatch.setattr(support, "SESSION_ID", f"bench-{uuid.uuid4().hex[:8]}")
@@ -55,7 +69,12 @@ def dirty_repo(tmp_path, monkeypatch):
         p.write_text(p.read_text() + "".join(f"added {j}\n" for j in range(12)))
     changed = fixture.replace("assert 1", "assert 2").replace("\n", "\r\n")
     (tmp_path / "tests" / "test_goals.py").write_bytes(changed.encode())  # CRLF rewrite
-    return tmp_path
+    (tmp_path / "newpkg").mkdir()
+    for i in range(UNTRACKED):
+        (tmp_path / "newpkg" / f"added_{i}.py").write_text(f"VALUE = {i}\n" * 5)
+    yield tmp_path
+    if BENCH_ROOT:
+        shutil.rmtree(tmp_path, ignore_errors=True)
 
 
 def _call(call_id: str, args: dict) -> dict:
@@ -65,9 +84,29 @@ def _call(call_id: str, args: dict) -> dict:
     }]}}]}
 
 
-def test_commit_all_on_150_files_finishes_in_three_requests(monkeypatch, dirty_repo):
+def test_commit_all_on_167_files_finishes_in_two_requests_within_budget(monkeypatch, dirty_repo):
     import agent_backend.app.tools.lib.utils.support as support
     from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+    from agent_backend.app.tools.lib.utils.staging_validation import StagingOrchestrator
+
+    timings: dict[str, float] = {}
+    real_execute = StagingOrchestrator.execute_staging
+
+    def timed_execute(self, staging_result):
+        started = time.perf_counter()
+        try:
+            return real_execute(self, staging_result)
+        finally:
+            timings["staging"] = time.perf_counter() - started
+
+    monkeypatch.setattr(StagingOrchestrator, "execute_staging", timed_execute)
+
+    def timed_tool(name, args):
+        started = time.perf_counter()
+        try:
+            return git_manage(**args)
+        finally:
+            timings[args["action"]] = time.perf_counter() - started
 
     # NativeToolClient(<workspace>) re-roots the tool layer: it MUST be built on
     # the temp repo, never on "." (which is the real checkout).
@@ -79,7 +118,6 @@ def test_commit_all_on_150_files_finishes_in_three_requests(monkeypatch, dirty_r
         _call("c1", {"action": "diff", "mode": "both", "include_status": True}),
         _call("c2", {"action": "commit", "stage_all": True, "diff_reviewed": True,
                      "message": "feat: extend modules and tweak goals test"}),
-        {"choices": [{"message": {"role": "assistant", "content": "Committed all changes."}}]},
     ]
     requests: list[dict] = []
 
@@ -96,11 +134,17 @@ def test_commit_all_on_150_files_finishes_in_three_requests(monkeypatch, dirty_r
         history=[{"role": "user", "content": "commit all"}],
         mode="agent",
         mcp_tool_schemas=schemas,
-        tool_executor=lambda name, args: git_manage(**args),
+        tool_executor=timed_tool,
     )
 
     assert result["status"] == "completed"
-    assert len(requests) == 3
+    assert len(requests) == 2  # diff digest -> commit; the verified summary is the answer
+    print(
+        f"\ncommit-all timings ({FILES + 1 + UNTRACKED} files, root={BENCH_ROOT or 'tmp'}): "
+        + ", ".join(f"{k}={v:.2f}s" for k, v in sorted(timings.items()))
+    )
+    assert timings["staging"] <= STAGING_BUDGET_S, timings
+    assert timings["commit"] < COMMIT_ALL_BUDGET_S, timings
     tool_payloads = [json.loads(m["content"]) for m in result["history"] if m.get("role") == "tool"]
     codes = [p.get("error_code") for p in tool_payloads if isinstance(p, dict)]
     assert "duplicate_failed_call" not in codes and "staging_blocked" not in codes, codes

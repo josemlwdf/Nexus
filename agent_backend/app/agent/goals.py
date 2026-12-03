@@ -9,6 +9,7 @@ from typing import Any
 
 from .tool_names import DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS
 from .tool_names import normalize_tool_name
+from .usage import extract_usage
 from ..llm import normalize_litellm_api_base
 
 _GENERIC_CRITERIA_PHRASES = frozenset(
@@ -1821,6 +1822,8 @@ def evaluate_goal(
                 lambda: completion(**completion_request), cancellation_checker
             )
     except Cancelled:
+        if usage_recorder is not None:
+            usage_recorder(request_id, None, None, {"status": "cancelled"})
         return {"status": "cancelled", "output": "Stopped by user.", "criteria": []}
     except Exception as exc:
         # LiteLLM/provider errors vary in shape; require both the expected error
@@ -1864,6 +1867,8 @@ def evaluate_goal(
                     lambda: completion(**retry_request), cancellation_checker
                 )
         except Cancelled:
+            if usage_recorder is not None:
+                usage_recorder(request_id, None, None, {"status": "cancelled"})
             return {"status": "cancelled", "output": "Stopped by user.", "criteria": []}
         except Exception as retry_exc:
             MODEL_LOG.error(
@@ -1876,24 +1881,10 @@ def evaluate_goal(
             )
             raise
     if usage_recorder is not None:
-        usage = (
-            response.get("usage", {})
-            if isinstance(response, dict)
-            else getattr(response, "usage", {})
+        usage = extract_usage(response)
+        usage_recorder(
+            request_id, usage["prompt_tokens"], usage["completion_tokens"], usage
         )
-        if hasattr(usage, "model_dump"):
-            usage = usage.model_dump()
-        prompt_tokens = (
-            usage.get("prompt_tokens", usage.get("input_tokens"))
-            if isinstance(usage, dict)
-            else None
-        )
-        completion_tokens = (
-            usage.get("completion_tokens", usage.get("output_tokens"))
-            if isinstance(usage, dict)
-            else None
-        )
-        usage_recorder(request_id, prompt_tokens, completion_tokens)
     if isinstance(response, dict):
         message = response.get("choices", [{}])[0].get("message", {})
         content = message.get("content") if isinstance(message, dict) else None

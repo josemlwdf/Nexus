@@ -100,6 +100,10 @@ class StagingOrchestrator:
         # the subset that was actually used by the last prepare_staging() call.
         self._authorized_paths: set[str] = set()
         self.authorized_risky: list[str] = []
+        # {path: (is_tracked, FileClassification)} from the last prepare_staging(),
+        # for storing in the review snapshot; hits = classifications reused.
+        self.last_classifications: dict[str, tuple[bool, FileClassification]] = {}
+        self.classification_cache_hits: int = 0
 
         if not (self.repo_root / ".git").exists():
             raise ValueError(
@@ -110,7 +114,9 @@ class StagingOrchestrator:
     # Git helpers
     # ------------------------------------------------------------------
 
-    def _run_git(self, args: list[str], timeout: int = 30) -> str:
+    def _run_git(
+        self, args: list[str], timeout: int = 30, input_text: str | None = None
+    ) -> str:
         """Run a git command and return stdout, raising on failure."""
         result = subprocess.run(
             [self.git_binary, *args],
@@ -118,6 +124,7 @@ class StagingOrchestrator:
             capture_output=True,
             text=True,
             timeout=timeout,
+            input=input_text,
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -305,6 +312,38 @@ class StagingOrchestrator:
     # Staging execution
     # ------------------------------------------------------------------
 
+    def _verify_index_within(
+        self, approved: list[str], previously_staged: list[str]
+    ) -> None:
+        """Fail closed if the index holds anything outside the approved set.
+
+        Entries that were already staged before this run are tolerated (staging
+        never un-stages them); anything else means an unapproved path slipped
+        in, so it is removed from the index again and staging is rejected.
+        """
+        allowed = {normalize_rel_path(p) for p in (*approved, *previously_staged)}
+        offenders = [
+            path
+            for path in self._read_staged_files()
+            if normalize_rel_path(path) not in allowed
+        ]
+        if not offenders:
+            return
+        try:
+            self._run_git(
+                ["--literal-pathspecs", "restore", "--staged", "--pathspec-from-file=-"],
+                input_text="\n".join(offenders) + "\n",
+            )
+        except RuntimeError:  # unborn HEAD: restore needs a commit
+            self._run_git(
+                ["--literal-pathspecs", "rm", "--cached", "-r", "-q", "--pathspec-from-file=-"],
+                input_text="\n".join(offenders) + "\n",
+            )
+        raise RuntimeError(
+            f"staging verification failed: unapproved paths reached the index "
+            f"and were unstaged: {offenders}"
+        )
+
     def execute_staging(self, staging_result: StagingResult) -> StagingToken:
         """Execute ``git add`` for all files in ``staging_result.safe_staging_set``.
 
@@ -329,14 +368,22 @@ class StagingOrchestrator:
                 ],
             )
 
-        # Stage files one by one for granular error reporting
-        staged_ok: list[str] = []
-        for path in staging_result.safe_staging_set:
-            try:
-                self._run_git(["add", "--", path])
-                staged_ok.append(path)
-            except RuntimeError as exc:
-                logger.warning("Failed to stage %r: %s", path, exc)
+        # One ``git add -A`` for the whole approved set. Exclusions are applied by
+        # construction: only approved paths are handed to git (one per line via
+        # --pathspec-from-file, which also understands the C-quoted names that
+        # ``git status --porcelain=v1`` prints), and --literal-pathspecs stops
+        # glob characters in a filename from widening the set.
+        staged_ok: list[str] = list(dict.fromkeys(staging_result.safe_staging_set))
+        if staged_ok:
+            self._run_git(
+                [
+                    "--literal-pathspecs", "add", "-A",
+                    "--pathspec-from-file=-",
+                ],
+                timeout=120,
+                input_text="\n".join(staged_ok) + "\n",
+            )
+            self._verify_index_within(staged_ok, staging_result.already_staged)
 
         # Build token
         tree_hash = compute_tree_hash(self.git_binary, self.repo_root)
@@ -367,6 +414,7 @@ class StagingOrchestrator:
         allow_risky: list[str] | None = None,
         include_paths: list[str] | None = None,
         authorized_paths: list[str] | None = None,
+        cached_classifications: dict[str, tuple[bool, FileClassification]] | None = None,
     ) -> StagingResult:
         """Prepare and optionally execute staged file selection.
 
@@ -381,6 +429,8 @@ class StagingOrchestrator:
                 When omitted, all changed and untracked paths are considered.
             authorized_paths: Repository-relative paths whose content-based
                 sensitive finding was reviewed and explicitly authorized.
+            cached_classifications: Optional ``{path: (is_tracked, classification)}``
+                from a review snapshot whose worktree fingerprint still matches.
 
         Returns:
             ``StagingResult`` describing what was (or would be) staged.
@@ -459,8 +509,34 @@ class StagingOrchestrator:
             else:
                 remaining_already_staged.append(path)
 
-        # Classify remaining candidate files
-        classifications = self.classifier.classify_batch(candidate_files)
+        # Classify remaining candidate files, reusing a still-valid review
+        # snapshot where one exists. Paths whose content-risk authorization is in
+        # play are always re-classified so an authorized finding is judged on the
+        # current content, never on a cached verdict.
+        cache = cached_classifications or {}
+        classified: dict[int, FileClassification] = {}
+        misses: list[tuple[int, tuple[str, str]]] = []
+        for idx, (path, status_code) in enumerate(candidate_files):
+            entry = cache.get(path)
+            if (
+                entry is not None
+                and entry[0] == (not status_code.startswith("?"))
+                and normalize_rel_path(path) not in self._authorized_paths
+            ):
+                classified[idx] = entry[1]
+            else:
+                misses.append((idx, (path, status_code)))
+        if misses:
+            for (idx, _item), fc in zip(
+                misses, self.classifier.classify_batch([item for _i, item in misses])
+            ):
+                classified[idx] = fc
+        classifications = [classified[i] for i in range(len(candidate_files))]
+        self.last_classifications = {
+            path: (not status_code.startswith("?"), classified[idx])
+            for idx, (path, status_code) in enumerate(candidate_files)
+        }
+        self.classification_cache_hits = len(candidate_files) - len(misses)
 
         # Apply risk policy
         result = self._apply_policy(

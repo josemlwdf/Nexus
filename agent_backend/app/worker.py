@@ -676,24 +676,33 @@ class JobWorkerManager:
         from .agent.context import normalize_context
 
         task_context = normalize_context(raw_task_context)
-        if not task_context["goal"] and not raw_task_context:
+        from .agent.task_intake import apply_spec_extras, is_greeting
+
+        _conversational_start = (
+            not (isinstance(compiled_state, dict) and compiled_state)
+            and is_greeting(str(job.get("prompt") or ""))
+        )
+        # A freshly created job stores the canonical empty context (all fields
+        # present but blank), so "no prior context" means every field is blank.
+        _context_is_blank = not any(
+            value for key, value in raw_task_context.items() if key != "workspace"
+        )
+        if not task_context["goal"] and _context_is_blank and not _conversational_start:
             # Only seed goal from prompt on brand-new tasks with no prior context.
             # If raw_task_context was non-empty, the model previously set (or cleared)
-            # the goal and we must not overwrite it.
+            # the goal and we must not overwrite it.  Greetings carry no task, so
+            # they never seed a goal or write context.
             if isinstance(compiled_state, dict) and compiled_state:
+                # The compiled (intent-rewritten) goal becomes the context goal so
+                # the raw prompt is not re-sent as the goal on later turns.
+                # Criteria stay in the compiled specification: seeding them here
+                # would change when the evaluator short-circuits conversational turns.
                 task_context["goal"] = str(
-                    compiled_state.get("objective")
-                    or compiled_state.get("goal")
+                    compiled_state.get("goal")
+                    or compiled_state.get("objective")
                     or job.get("prompt", "")
                 )
-                task_context["acceptance_criteria"] = [
-                    str(item.get("description") or "")
-                    for item in (compiled_state.get("criteria") or [])
-                    if isinstance(item, dict) and item.get("description")
-                ]
-                task_context["constraints"] = list(
-                    compiled_state.get("constraints") or []
-                )
+                apply_spec_extras(task_context, compiled_state)
             else:
                 task_context["goal"] = job.get("prompt", "")
             update_task_context(
@@ -871,12 +880,13 @@ class JobWorkerManager:
                         ),
                         request_type=request.get("request_type"),
                     ),
-                    model_usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                    model_usage_recorder=lambda request_id, input_tokens, output_tokens, usage: (
                         update_model_request_usage(
                             self.db_path,
                             request_id,
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
+                            usage=usage,
                         )
                     ),
                     history_updater=lambda current: update_job(
@@ -1062,12 +1072,13 @@ class JobWorkerManager:
                                         ),
                                         request_type="goal_evaluator",
                                     ),
-                                    usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                                    usage_recorder=lambda request_id, input_tokens, output_tokens, usage: (
                                         update_model_request_usage(
                                             self.db_path,
                                             request_id,
                                             input_tokens=input_tokens,
                                             output_tokens=output_tokens,
+                                            usage=usage,
                                         )
                                     ),
                                     api_key=evaluation_api_key,

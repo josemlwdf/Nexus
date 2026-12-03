@@ -127,6 +127,17 @@ def test_non_git_large_result_still_truncated_at_ingestion(monkeypatch):
 # 1b. Post-commit history compaction (Workstream 4)
 # ---------------------------------------------------------------------------
 
+def test_compacted_diff_paths_use_risk_fields_for_digest_results():
+    """Digest results carry no `files` array; receipts keep the risky paths."""
+    digest = {
+        "review_mode": "digest_complete",
+        "risky_files": ["blob.bin"],
+        "risk": {"src/secret.py": {"reasons": ["sensitive_content"]}, "blob.bin": {}},
+        "file_count": 167,
+    }
+    assert loop._compacted_diff_paths(digest) == ["blob.bin", "src/secret.py"]
+
+
 def test_committed_diff_history_is_compacted_to_receipt(monkeypatch):
     """A successful commit replaces the EARLIER git_manage diff tool result with
     a compact receipt (sha + file count), while the commit result itself and

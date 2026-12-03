@@ -137,12 +137,11 @@ def test_large_diff_returns_complete_digest(review_session):
     assert result.get("digest_complete") is True
     assert result.get("review_complete") is True
     assert not result.get("next_diff_paths") and not result.get("diff_cursor")
-    files = result.get("files", [])
+    assert "files" not in result
     paths = _digest_paths(result)
     assert {f"f{n:02d}.txt" for n in range(12)} <= paths
     assert {"untracked_a.txt", "untracked_b.txt", "untracked_c.txt"} <= paths
-    by_path = {entry["path"]: entry for entry in files}
-    assert by_path["untracked_a.txt"]["state"] == "untracked"
+    assert "untracked_a.txt [untracked]" in (result.get("stdout") or "")
     assert "=== change digest:" in (result.get("stdout") or "")
     # Risk audit runs across the whole (benign) change set: nothing risky.
     assert result.get("risky_files") == []
@@ -153,9 +152,9 @@ def test_large_diff_returns_complete_digest(review_session):
 
 
 def test_diff_response_exposes_canonical_files_array(review_session):
-    """Every diff response carries one canonical `files` list with a per-file
-    {path, state, stat, review_status} record; targeted diff_paths follow-ups
-    keep it scoped to the requested paths without re-enumerating the change set."""
+    """Digest responses list each file once, in `stdout`, and carry no `files`
+    array; targeted diff_paths follow-ups return a canonical `files` list with a
+    per-file {path, state, stat, review_status} record scoped to the request."""
     repo = review_session["repo"]
     for n in range(12):
         _write_large(repo, f"f{n:02d}.txt", 600, "original")
@@ -167,20 +166,9 @@ def test_diff_response_exposes_canonical_files_array(review_session):
 
     result = git_manage(action="diff", mode="both", include_status=True, repo_path=str(repo))
 
-    files = result.get("files")
-    assert isinstance(files, list) and files, "diff must expose a canonical files array"
-    for entry in files:
-        assert set(entry) >= {"path", "state", "stat", "review_status"}
-        assert entry["state"] in {
-            "tracked", "untracked", "crlf_only", "renamed", "deleted",
-        }
-        assert entry["review_status"] in {
-            "complete", "partial", "omitted", "not_requested", "digest",
-        }
-        assert isinstance(entry["path"], str) and entry["path"]
-    by_path = {entry["path"]: entry for entry in files}
-    assert by_path["brand_new.txt"]["state"] == "untracked"
-    # Redundant bulk arrays were removed: `files` is the single source of truth.
+    assert result.get("review_mode") == "digest_complete"
+    assert "files" not in result
+    assert "brand_new.txt [untracked]" in (result.get("stdout") or "")
     assert "tracked_files" not in result
     assert "stat_summary" not in result
 
@@ -200,7 +188,6 @@ def test_diff_response_exposes_canonical_files_array(review_session):
         }
     final = _paginate_to_completion(repo, result)
     assert final.get("review_complete")
-    assert isinstance(final.get("files"), list)
 
 
 # ---------------------------------------------------------------------------
@@ -257,10 +244,9 @@ def test_risky_lines_shown_make_content_risk_reviewable(review_session):
     # an unrelated policy layer, so this test stops at the review verdict.)
     assert diff1.get("risky_files") == []
     assert diff1.get("review_complete") is True
-    # Digest-reviewed files are the default and appear only in the digest text;
-    # `files` lists exceptions, so f03 must be covered and not an exception.
+    # The digest text is the only per-file listing; f03 must be covered there.
     assert "f03.txt" in _digest_paths(diff1)
-    assert all(e["path"] != "f03.txt" for e in diff1["files"])
+    assert "files" not in diff1
     assert diff1["risk"]["f03.txt"]["reasons"] == ["sensitive_content"]
 
 def test_whole_file_risk_blocks_until_inspected(review_session):
@@ -281,8 +267,8 @@ def test_whole_file_risk_blocks_until_inspected(review_session):
     assert diff.get("review_mode") == "digest_complete"
     assert "credentials.json" in (diff.get("risky_files") or [])
     assert diff.get("review_complete") is False
-    blob = next(e for e in diff["files"] if e["path"] == "credentials.json")
-    assert blob["review_status"] == "omitted"
+    assert "files" not in diff
+    assert "credentials.json" in _digest_paths(diff)
 
     # A whole-file risk blocks the REVIEW gate until it is inspected.
     commit1 = git_manage(
@@ -470,7 +456,7 @@ def test_digest_with_shown_secret_still_commits(review_session):
     assert diff.get("risky_files") == []
     assert diff.get("review_complete") is True
     assert "f02.txt" in _digest_paths(diff)
-    assert all(e["path"] != "f02.txt" for e in diff["files"])
+    assert "files" not in diff
     # The review ledger proves the file was covered — the commit is not blocked
     # by the REVIEW gate. (The separate staging safety gate may still refuse a
     # real secret; that is out of scope for the review-gate guarantee.)
@@ -498,7 +484,7 @@ def test_single_huge_file_via_targeted_digest(review_session):
     assert diff.get("review_mode") == "digest_complete"
     assert diff.get("review_complete") is True
     assert "huge.txt" in _digest_paths(diff)
-    assert all(e["path"] != "huge.txt" for e in diff.get("files", []))
+    assert "files" not in diff
 
     # Targeted inspection pages the file with diff_cursor if requested.
     targeted = git_manage(

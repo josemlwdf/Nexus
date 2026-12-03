@@ -7,6 +7,7 @@ from typing import Any
 
 from ..llm import normalize_litellm_api_base
 from .loop import _resolve_litellm_model
+from .usage import extract_usage
 
 try:
     from litellm import completion, token_counter
@@ -355,6 +356,7 @@ def compact_if_needed(
     history: list[dict[str, Any]],
     budget: int = 8000,
     recorder=None,
+    usage_recorder=None,
     thinking_level: str | None = None,
     agent_prompt: str = "",
     tool_result_preview_chars: int = 8000,
@@ -537,8 +539,9 @@ def compact_if_needed(
                     kwargs["api_base"] = normalize_litellm_api_base(
                         provider=entry["provider"], base_url=entry["base_url"]
                     )
+                request_id = None
                 if recorder:
-                    recorder(
+                    request_id = recorder(
                         {
                             **{
                                 key: value
@@ -550,6 +553,17 @@ def compact_if_needed(
                         }
                     )
                 response = completion(**kwargs)
+                if usage_recorder is not None and request_id is not None:
+                    measured = extract_usage(response)
+                    try:
+                        usage_recorder(
+                            request_id,
+                            measured["prompt_tokens"],
+                            measured["completion_tokens"],
+                            measured,
+                        )
+                    except Exception:
+                        _COMPACT_LOG.exception("failed to record compaction usage")
                 raw = response["choices"][0]["message"].get("content", "")
                 updated = json.loads(raw)
                 if not _valid_context(updated):

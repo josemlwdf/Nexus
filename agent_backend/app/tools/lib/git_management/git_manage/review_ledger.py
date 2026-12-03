@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -41,6 +42,9 @@ STATUS_STALE = "stale"
 _SATISFYING_STATUSES = frozenset({STATUS_COMPLETE, STATUS_DIGEST})
 
 _LEDGER_FILE = "review_ledger.v1.json"
+
+# How long a worktree review snapshot may be reused (seconds).
+SNAPSHOT_TTL_SECONDS = 120.0
 _Progress = Literal["truncated", "untracked", "partial"]
 
 
@@ -70,6 +74,8 @@ class ReviewLedger:
         # (bound to blob SHA + HEAD via the fingerprint); the only thing that
         # can make ``allow_risky_paths`` authorization valid.
         self._risks: dict[str, dict[str, str]] = {}
+        # {"key": (repo_path, head_oid, worktree_digest), "classifications": ..., "at": monotonic}
+        self._snapshot: dict[str, Any] | None = None
         self._lock = threading.Lock()
         self._storage_path = storage_path
         self._unreadable = False
@@ -508,8 +514,34 @@ class ReviewLedger:
             return False
         return not self.has_activity()
 
+    # -- worktree review snapshot ---------------------------------------
+    # A short-lived, in-memory-only cache of per-file classification results,
+    # valid only for the exact worktree it was computed on. It is NOT review
+    # state: it never counts as activity, is never persisted, and any key
+    # mismatch (HEAD moved, status changed, a changed file was touched) or TTL
+    # expiry drops it, so a stale entry can only ever cause a recompute.
+    def store_snapshot(self, key: tuple[str, str, str], classifications: dict[str, Any]) -> None:
+        with self._lock:
+            self._snapshot = {
+                "key": key,
+                "classifications": dict(classifications),
+                "at": time.monotonic(),
+            }
+
+    def snapshot_classifications(self, key: tuple[str, str, str]) -> dict[str, Any] | None:
+        """Return the cached classifications when *key* still matches, else None."""
+        with self._lock:
+            snap = self._snapshot
+            if snap is None:
+                return None
+            if snap["key"] != key or time.monotonic() - snap["at"] > SNAPSHOT_TTL_SECONDS:
+                self._snapshot = None
+                return None
+            return dict(snap["classifications"])
+
     def clear(self) -> None:
         with self._lock:
+            self._snapshot = None
             self._records.clear()
             self._omitted.clear()
             self._partial.clear()

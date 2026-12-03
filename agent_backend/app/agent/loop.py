@@ -153,7 +153,8 @@ from .execution_context import (
     select_tool_instruction_modules,
 )
 from .context_selection import select_history_for_request
-from .task_intake import is_greeting
+from .task_intake import is_greeting, is_simple_task
+from .usage import extract_usage
 from .native_tool_registry import (
     GENERATE_PLAN_TOOL_NAME,
     NATIVE_TOOL_REGISTRY,
@@ -1242,7 +1243,36 @@ def _provider_messages(
             key: value for key, value in provider_message.items() if value is not None
         }
         provider_messages.append(provider_message)
-    return provider_messages
+    return _merge_adjacent_user_messages(provider_messages)
+
+
+def _merge_adjacent_user_messages(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collapse consecutive plain-text user messages into one.
+
+    Synthetic ``[System]`` turns and queued steering would otherwise produce
+    back-to-back user messages, which strict providers reject and which wastes
+    tokens. Assistant/tool messages are never merged, so tool-call pairing is
+    untouched.
+    """
+    merged: list[dict[str, Any]] = []
+    for message in messages:
+        previous = merged[-1] if merged else None
+        if (
+            previous is not None
+            and message.get("role") == "user"
+            and previous.get("role") == "user"
+            and isinstance(message.get("content"), str)
+            and isinstance(previous.get("content"), str)
+        ):
+            merged[-1] = {
+                **previous,
+                "content": f"{previous['content']}\n\n{message['content']}",
+            }
+            continue
+        merged.append(message)
+    return merged
 
 def validate_conversation_history(
     messages: list[dict[str, Any]],
@@ -1323,6 +1353,9 @@ COMPILED_TASK_MESSAGE_PREFIX = "Compiled task specification (task-intake)."
 
 _CONTEXT_TO_SPEC_KEYS = {
     "goal": "goal",
+    "expected_outcome": "expected_outcome",
+    "context": "context",
+    "unresolved_questions": "unresolved_questions",
     "acceptance_criteria": "criteria",
     "constraints": "constraints",
     "decisions": "decisions",
@@ -1377,6 +1410,9 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
 
 _SPEC_KEYS = (
     "goal",
+    "expected_outcome",
+    "context",
+    "unresolved_questions",
     "criteria",
     "constraints",
     "decisions",
@@ -1411,7 +1447,11 @@ def _compiled_spec_line(
     if (
         user_text
         and isinstance(criteria, list)
-        and [str(item).strip() for item in criteria] == [user_text]
+        and [
+            str(item.get("description") if isinstance(item, dict) else item).strip()
+            for item in criteria
+        ]
+        == [user_text]
     ):
         spec_view.pop("criteria")
     if not spec_view:
@@ -3320,8 +3360,15 @@ def _compact_committed_diff_history(
 
 
 def _compacted_diff_paths(parsed: dict[str, Any]) -> list[str]:
-    """Return a bounded, deduplicated path list from any git_manage diff result."""
-    paths: list[str] = []
+    """Return a bounded, deduplicated path list from any git_manage diff result.
+
+    Paged/full diffs list `files`; digest results carry no per-file list, so the
+    paths needing attention come from `risky_files` and `risk`.
+    """
+    paths: list[str] = [str(p) for p in parsed.get("risky_files") or [] if p]
+    risk = parsed.get("risk")
+    if isinstance(risk, dict):
+        paths.extend(str(p) for p in risk if p)
     for entry in parsed.get("files") or []:
         if isinstance(entry, dict) and entry.get("path"):
             paths.append(str(entry["path"]))
@@ -3532,9 +3579,16 @@ def _maybe_auto_record_context(
 
 
 def _is_terminal_tool_batch(
-    message: dict[str, Any], messages: list[dict[str, Any]]
+    message: dict[str, Any],
+    messages: list[dict[str, Any]],
+    *,
+    allow_empty_content: bool = False,
 ) -> bool:
     """Whether a tool turn can safely carry the user's final response.
+
+    ``allow_empty_content`` admits a turn with no narration; the caller sets it
+    only when the whole request is a simple git task, so the deterministic
+    summary built from the verified result is the complete answer.
 
     This intentionally accepts only a single successful state-changing task
     operation.  Reads, discovery, task-context writes, and mixed batches may
@@ -3547,7 +3601,9 @@ def _is_terminal_tool_batch(
     """
     content = message.get("content")
     calls = message.get("tool_calls") or []
-    if not isinstance(content, str) or not content.strip() or len(calls) != 1:
+    if len(calls) != 1:
+        return False
+    if not allow_empty_content and (not isinstance(content, str) or not content.strip()):
         return False
     call = calls[0]
     if not isinstance(call, dict) or not call.get("id"):
@@ -3933,7 +3989,8 @@ def run_agent_loop(
     steering_message_consumer: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
     | None = None,
     model_request_recorder: Callable[[dict[str, Any]], None] | None = None,
-    model_usage_recorder: Callable[[Any, int | None, int | None], None] | None = None,
+    model_usage_recorder: Callable[[Any, int | None, int | None, dict[str, Any]], None]
+    | None = None,
     history_updater: Callable[[list[dict[str, Any]]], None] | None = None,
     progress_publisher: Callable[[dict[str, Any]], None] | None = None,
     task_context: dict[str, Any] | None = None,
@@ -4455,6 +4512,9 @@ def run_agent_loop(
                 else None
             )
 
+            _context_before = (
+                (deepcopy(active_context), active_checkpoint) if _is_greeting_turn else None
+            )
             active_context, active_checkpoint = compact_if_needed(
                 model_entry=providers[0],
                 providers=providers,
@@ -4471,11 +4531,17 @@ def run_agent_loop(
                 )
                 if model_request_recorder
                 else None,
+                usage_recorder=model_usage_recorder,
                 tool_result_preview_chars=tool_result_preview_chars,
                 effective_request_limit=effective_limit_for_compaction,
                 compaction_trigger_ratio=compaction_trigger_ratio,
             )
-            if context_updater is not None:
+            # A greeting carries no task state: persist only when compaction
+            # actually changed something, never an unchanged empty context.
+            if context_updater is not None and (
+                _context_before is None
+                or _context_before != (active_context, active_checkpoint)
+            ):
                 context_updater(active_context, active_checkpoint)
             last_error: Exception | None = None
             # (model_id, sanitized error) for every failed provider, in attempt
@@ -4727,24 +4793,19 @@ def run_agent_loop(
                                 "content": "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed.",
                             }
                         )
-                    # One task-state block per request: the compiled specification
-                    # rides in the same tail message as the structured context
-                    # instead of a second synthetic message.
-                    _spec_line = _compiled_spec_line(
-                        compiled_state, _last_user_text(messages)
+                    # The compiled specification is the task's primary
+                    # representation. It rides once in the static system prefix
+                    # (byte-stable until compiled_state.version changes) and is
+                    # never re-sent as a trailing synthetic user message.
+                    _spec_line = (
+                        None
+                        if _is_greeting_turn
+                        else _compiled_spec_line(
+                            compiled_state, _last_user_text(messages)
+                        )
                     )
                     if _spec_line:
-                        if dynamic_suffix:
-                            dynamic_suffix[-1] = {
-                                **dynamic_suffix[-1],
-                                "content": str(dynamic_suffix[-1]["content"])
-                                + "\n"
-                                + _spec_line,
-                            }
-                        else:
-                            dynamic_suffix.append(
-                                {"role": "system", "content": _spec_line}
-                            )
+                        static_prefix.append({"role": "system", "content": _spec_line})
                     # When steering messages arrived this iteration, place them
                     # after the task-context suffix so the user's latest
                     # instruction is the last thing the model sees.
@@ -4892,6 +4953,15 @@ def run_agent_loop(
                                 )
                                 break
                             except Cancelled:
+                                if model_usage_recorder is not None:
+                                    try:
+                                        model_usage_recorder(
+                                            request_id, None, None, {"status": "cancelled"}
+                                        )
+                                    except Exception:
+                                        MODEL_LOG.exception(
+                                            "failed to mark cancelled model request"
+                                        )
                                 return {
                                     "status": "cancelled",
                                     "history": messages,
@@ -4944,6 +5014,7 @@ def run_agent_loop(
                                             )
                                             if model_request_recorder
                                             else None,
+                                            usage_recorder=model_usage_recorder,
                                             tool_result_preview_chars=tool_result_preview_chars,
                                             effective_request_limit=_retry_limit,
                                             compaction_trigger_ratio=compaction_trigger_ratio,
@@ -5031,23 +5102,7 @@ def run_agent_loop(
                                 else:
                                     raise
                     if model_usage_recorder is not None:
-                        usage = (
-                            response.get("usage", {})
-                            if isinstance(response, dict)
-                            else getattr(response, "usage", {})
-                        )
-                        if hasattr(usage, "model_dump"):
-                            usage = usage.model_dump()
-                        prompt_count = (
-                            usage.get("prompt_tokens", usage.get("input_tokens"))
-                            if isinstance(usage, dict)
-                            else None
-                        )
-                        completion_count = (
-                            usage.get("completion_tokens", usage.get("output_tokens"))
-                            if isinstance(usage, dict)
-                            else None
-                        )
+                        usage = extract_usage(response)
                         try:
                             response_message = _to_plain_data(
                                 response["choices"][0]["message"]
@@ -5058,12 +5113,13 @@ def run_agent_loop(
                             1,
                             len(json.dumps(response_message, ensure_ascii=False)) // 4,
                         )
+                        # The payload-size estimate is passed separately and is
+                        # stored as an estimate; it never replaces a measurement.
                         model_usage_recorder(
                             request_id,
-                            int(prompt_count) if prompt_count is not None else None,
-                            int(completion_count)
-                            if completion_count is not None
-                            else estimated_output,
+                            usage["prompt_tokens"],
+                            usage["completion_tokens"],
+                            {**usage, "estimated_output_tokens": estimated_output},
                         )
                     if cancellation_checker is not None and cancellation_checker():
                         return {
@@ -5998,7 +6054,42 @@ def run_agent_loop(
                 # because _is_terminal_tool_batch only fires when the tool
                 # already succeeded (result is in `messages`) and the assistant
                 # already wrote the final sentence.
-                if assistant_content and _is_terminal_tool_batch(message, messages):
+                # Without narration the same exit is taken only for a lone
+                # successful git commit answering a simple git request ("commit
+                # all"): the verified summary is then the whole answer.
+                _bare_commit_turn = False
+                if not assistant_content and len(message.get("tool_calls") or []) == 1:
+                    _bare_call = (message.get("tool_calls") or [{}])[0]
+                    _bare_name, _bare_args, _ = _extract_tool_call_info(_bare_call)
+                    _bare_action = str(
+                        (_bare_args or {}).get("action")
+                        or (_bare_args or {}).get("operation")
+                        or ""
+                    ).casefold()
+                    _last_user = next(
+                        (
+                            m.get("content")
+                            for m in reversed(messages)
+                            if m.get("role") == "user" and isinstance(m.get("content"), str)
+                            and not m["content"].startswith("[System]")
+                        ),
+                        "",
+                    )
+                    _bare_commit_turn = (
+                        _bare_name.casefold().endswith("git_manage")
+                        and _bare_action in {"commit", "create_commit"}
+                        and is_simple_task(_last_user)
+                        and _is_terminal_tool_batch(
+                            message, messages, allow_empty_content=True
+                        )
+                        and _extract_commit_summary(
+                            messages, str(_bare_call.get("id") or "")
+                        )
+                        is not None
+                    )
+                if (
+                    assistant_content and _is_terminal_tool_batch(message, messages)
+                ) or _bare_commit_turn:
                     _term_call = (message.get("tool_calls") or [{}])[0]
                     _term_call_id = str(_term_call.get("id") or "")
                     _term_name, _term_args, _ = _extract_tool_call_info(_term_call)

@@ -16,6 +16,7 @@ Categories
 
 from __future__ import annotations
 
+import codecs
 import logging
 import subprocess
 import threading
@@ -162,6 +163,9 @@ class FileClassifier:
             if policy_override and policy_override.large_binary_threshold_mb
             else _DEFAULT_LARGE_BINARY_THRESHOLD
         )
+        # path -> newly added diff lines, filled once per ``classify_batch`` by a
+        # single repository-wide ``git diff HEAD`` and dropped when it returns.
+        self._added_cache: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -249,10 +253,73 @@ class FileClassifier:
                 added.append(line[1:])
         return added
 
+    @staticmethod
+    def _diff_target_path(line: str) -> str | None:
+        """Return the destination path of a ``+++ b/<path>`` header line.
+
+        ``None`` for ``/dev/null`` (deletion) or an unparseable header.
+        """
+        target = line[4:].split("\t", 1)[0].rstrip("\n")
+        if target.startswith('"') and target.endswith('"') and len(target) >= 2:
+            try:
+                target = codecs.escape_decode(target[1:-1].encode("latin-1"))[0].decode(
+                    "utf-8", errors="replace"
+                )
+            except (ValueError, UnicodeEncodeError):
+                return None
+        if not target.startswith("b/"):
+            return None
+        return target[2:] or None
+
+    def _prefetch_added_lines(self, paths: list[str]) -> None:
+        """Fill ``_added_cache`` for tracked *paths* with ONE repository diff.
+
+        Renames are disabled so a moved file shows all its lines as added, exactly
+        like the per-file ``git diff HEAD -- <path>`` it replaces. A path that is
+        absent from the batch output is NOT cached: it falls back to the per-file
+        diff, so an unparseable header can never turn into a skipped secret scan.
+        """
+        self._added_cache = {}
+        wanted = {p for p in paths if p and not Path(p).is_absolute()}
+        if not wanted or not (self.repo_root / ".git").exists():
+            return
+        try:
+            proc = subprocess.run(
+                ["git", "diff", "HEAD", "--unified=0", "--no-renames", *_EOL_NORMALIZE],
+                cwd=str(self.repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+            logger.debug("Batched added-lines diff unavailable: %s", exc)
+            return
+        if proc.returncode != 0:
+            return  # e.g. no HEAD yet: per-file fallback handles it.
+        sections: dict[str, list[str]] = {}
+        current: list[str] | None = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("diff --git "):
+                current = None
+            elif line.startswith("+++ "):
+                target = self._diff_target_path(line)
+                current = sections.setdefault(target, []) if target else None
+            elif current is not None and line.startswith("+"):
+                current.append(line[1:])
+        self._added_cache = {
+            path: "\n".join(lines) for path, lines in sections.items() if path in wanted
+        }
+
     def _read_added_diff_lines(self, file_path: str) -> str | None:
         """Return newly added diff lines for a tracked file, or None if unavailable."""
         if not (self.repo_root / ".git").exists():
             return None
+
+        cached = self._added_cache.get(file_path)
+        if cached is not None:
+            return cached
 
         rel_path = file_path
         p = Path(file_path)
@@ -528,33 +595,40 @@ class FileClassifier:
         start = _time.monotonic()
         results: dict[int, FileClassification] = {}
 
-        with ThreadPoolExecutor(max_workers=min(_MAX_BATCH_WORKERS, len(files) or 1)) as pool:
-            future_to_idx = {
-                pool.submit(self.classify_file, fp, st): idx
-                for idx, (fp, st) in enumerate(files)
-            }
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                try:
-                    results[idx] = future.result()
-                except Exception as exc:  # noqa: BLE001
-                    fp, st = files[idx]
-                    logger.warning("classify_batch error for %r: %s", fp, exc)
-                    # Fallback: classify as unknown so batch continues
-                    signals = ClassificationSignals(
-                        extension=Path(fp).suffix.lower() or None,
-                        size_bytes=0,
-                        path=fp,
-                        is_tracked=not st.startswith("?"),
-                        matched_path_patterns=[],
-                        matched_content_patterns=[],
-                    )
-                    results[idx] = FileClassification(
-                        path=fp,
-                        category="unknown",
-                        signals=signals,
-                        reason=f"Classification error: {exc}",
-                    )
+        tracked = [fp for fp, st in files if not st.startswith("?")]
+        if len(tracked) > 1:
+            # One diff for the whole batch instead of one subprocess per file.
+            self._prefetch_added_lines(tracked)
+        try:
+            with ThreadPoolExecutor(max_workers=min(_MAX_BATCH_WORKERS, len(files) or 1)) as pool:
+                future_to_idx = {
+                    pool.submit(self.classify_file, fp, st): idx
+                    for idx, (fp, st) in enumerate(files)
+                }
+                for future in as_completed(future_to_idx):
+                    idx = future_to_idx[future]
+                    try:
+                        results[idx] = future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        fp, st = files[idx]
+                        logger.warning("classify_batch error for %r: %s", fp, exc)
+                        # Fallback: classify as unknown so batch continues
+                        signals = ClassificationSignals(
+                            extension=Path(fp).suffix.lower() or None,
+                            size_bytes=0,
+                            path=fp,
+                            is_tracked=not st.startswith("?"),
+                            matched_path_patterns=[],
+                            matched_content_patterns=[],
+                        )
+                        results[idx] = FileClassification(
+                            path=fp,
+                            category="unknown",
+                            signals=signals,
+                            reason=f"Classification error: {exc}",
+                        )
+        finally:
+            self._added_cache = {}
 
         elapsed = _time.monotonic() - start
         logger.debug(

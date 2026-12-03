@@ -406,7 +406,9 @@ def test_model_evaluator_records_request_usage_and_uses_configured_endpoint(
     assert "api_key" not in recorded[0]
     payload = json.loads(recorded[0]["messages"][1]["content"])
     assert payload["task_context"]["verification"] == ["pytest passed"]
-    assert usages == [(73, 40, 12)]
+    assert [values[:3] for values in usages] == [(73, 40, 12)]
+    assert usages[0][3]["cached_tokens"] is None
+    assert usages[0][3]["prompt_tokens"] == 40
 
 def test_evaluator_retries_response_format_rejection_once(monkeypatch):
     """Test evaluator retries response format rejection once function."""

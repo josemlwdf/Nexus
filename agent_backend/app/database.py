@@ -850,6 +850,13 @@ def init_db(db_path: str) -> None:
             ("total_tokens", "INTEGER"),
             ("input_estimated", "INTEGER NOT NULL DEFAULT 1"),
             ("output_estimated", "INTEGER NOT NULL DEFAULT 1"),
+            # Provider-reported usage; NULL means the provider did not send it.
+            ("prompt_tokens", "INTEGER"),
+            ("completion_tokens", "INTEGER"),
+            ("cached_tokens", "INTEGER"),
+            ("reasoning_tokens", "INTEGER"),
+            ("provider_total_tokens", "INTEGER"),
+            ("status", "TEXT NOT NULL DEFAULT 'pending'"),
         ):
             if name not in request_columns:
                 conn.execute(
@@ -926,7 +933,12 @@ def create_job(
     job_id = str(uuid.uuid4())
     history: list = [{"role": "user", "content": prompt}]
     initial_thinking_level = thinking_level
-    if mode != "agent":
+    from .agent.task_intake import is_greeting
+
+    # A conversational greeting has no task: it gets no goal contract and no
+    # compiled specification, so nothing is injected, evaluated or persisted for it.
+    conversational = compiled_state is None and mode == "agent" and is_greeting(prompt)
+    if mode != "agent" or conversational:
         goal_contract = {}
     elif compiled_state is not None:
         goal_contract = contract_from_state(compiled_state)
@@ -964,6 +976,7 @@ def create_job(
                 else prompt.strip()
             )
             or prompt.strip(),
+            "source_prompt": prompt,
             "goal_contract": goal_contract,
             "task_context": task_context,
             "turn_history": [],
@@ -971,6 +984,8 @@ def create_job(
         }
         if compiled_state is not None:
             active_task["compiled_state"] = compiled_state
+        elif conversational:
+            active_task["compiled_state"] = {}
         else:
             active_task["compiled_state"] = _initial_compiled_state(
                 prompt, goal_contract, task_context
@@ -1369,24 +1384,53 @@ def update_model_request_usage(
     *,
     input_tokens: int | None,
     output_tokens: int | None,
+    usage: dict[str, Any] | None = None,
 ) -> None:
-    """Update model request usage function."""
+    """Record the outcome of a model request.
+
+    ``input_tokens``/``output_tokens`` are provider-measured values (None when
+    the provider sent none).  ``usage`` may carry the extra measured counters
+    (``cached_tokens``, ``reasoning_tokens``, ``total_tokens``), an
+    ``estimated_output_tokens`` fallback that is stored as an estimate only, and
+    ``status="cancelled"`` for a request abandoned before any usage arrived; a
+    cancelled request never receives token values.
+    """
     if request_id is None:
         return
+    usage = usage or {}
+    if usage.get("status") == "cancelled":
+        with _DB_LOCK, db_connection(db_path) as conn:
+            conn.execute(
+                "UPDATE model_requests SET status='cancelled' WHERE id=?",
+                (request_id,),
+            )
+        return
+    estimate = usage.get("estimated_output_tokens")
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute(
             """UPDATE model_requests SET
-            input_tokens=COALESCE(?, input_tokens), output_tokens=COALESCE(?, output_tokens),
-            total_tokens=COALESCE(?, input_tokens, 0) + COALESCE(?, output_tokens, 0),
+            input_tokens=COALESCE(?, input_tokens),
+            output_tokens=COALESCE(?, ?, output_tokens),
+            total_tokens=COALESCE(?, input_tokens, 0) + COALESCE(?, ?, output_tokens, 0),
             input_estimated=CASE WHEN ? IS NULL THEN input_estimated ELSE 0 END,
-            output_estimated=CASE WHEN ? IS NULL THEN output_estimated ELSE 0 END WHERE id=?""",
+            output_estimated=CASE WHEN ? IS NULL THEN output_estimated ELSE 0 END,
+            prompt_tokens=?, completion_tokens=?, cached_tokens=?,
+            reasoning_tokens=?, provider_total_tokens=?, status='completed'
+            WHERE id=?""",
             (
                 input_tokens,
                 output_tokens,
+                estimate,
+                input_tokens,
+                output_tokens,
+                estimate,
                 input_tokens,
                 output_tokens,
                 input_tokens,
                 output_tokens,
+                usage.get("cached_tokens"),
+                usage.get("reasoning_tokens"),
+                usage.get("total_tokens"),
                 request_id,
             ),
         )
@@ -1404,6 +1448,21 @@ def job_token_usage(db_path: str, job_id: str) -> dict[str, Any]:
             "SELECT input_tokens,input_estimated FROM model_requests WHERE job_id=? AND input_tokens IS NOT NULL ORDER BY id DESC LIMIT 1",
             (job_id,),
         ).fetchone()
+        split = conn.execute(
+            """SELECT
+            COUNT(CASE WHEN prompt_tokens IS NOT NULL OR completion_tokens IS NOT NULL
+                       THEN 1 END) measured_requests,
+            SUM(prompt_tokens) prompt, SUM(completion_tokens) completion,
+            SUM(cached_tokens) cached, SUM(reasoning_tokens) reasoning,
+            SUM(provider_total_tokens) provider_total,
+            COUNT(CASE WHEN input_estimated=1 AND input_tokens IS NOT NULL
+                       THEN 1 END) estimated_requests,
+            SUM(CASE WHEN input_estimated=1 THEN input_tokens END) est_input,
+            SUM(CASE WHEN output_estimated=1 THEN output_tokens END) est_output,
+            COUNT(CASE WHEN status='cancelled' THEN 1 END) cancelled
+            FROM model_requests WHERE job_id=?""",
+            (job_id,),
+        ).fetchone()
     count = row["count"] or 0
     return {
         "latest_request_tokens": latest["input_tokens"] if latest else None,
@@ -1411,6 +1470,24 @@ def job_token_usage(db_path: str, job_id: str) -> dict[str, Any]:
         "total_tokens": (row["input"] or 0) if count else None,
         "input_tokens": (row["input"] or 0) if count else None,
         "usage_estimated": bool(row["input_estimated"] or 0) if count else None,
+        # Provider-reported counters and payload-size estimates, kept apart so
+        # reports never mix a measurement with a guess.  NULL sums stay None.
+        "token_usage": {
+            "measured": {
+                "requests": split["measured_requests"] or 0,
+                "prompt_tokens": split["prompt"],
+                "completion_tokens": split["completion"],
+                "cached_tokens": split["cached"],
+                "reasoning_tokens": split["reasoning"],
+                "total_tokens": split["provider_total"],
+            },
+            "estimated": {
+                "requests": split["estimated_requests"] or 0,
+                "input_tokens": split["est_input"],
+                "output_tokens": split["est_output"],
+            },
+            "cancelled_requests": split["cancelled"] or 0,
+        },
     }
 
 def list_model_requests(db_path: str, job_id: str) -> list[dict[str, Any]]:
@@ -1713,7 +1790,7 @@ def start_task_episode(
     output/error so the next run begins cleanly.
     """
     if compiled_state is not None:
-        from .agent.task_intake import contract_from_state, normalize_compiled_state
+        from .agent.task_intake import apply_spec_extras, contract_from_state, normalize_compiled_state
 
         compiled_state = normalize_compiled_state(compiled_state)
     now = _utc_now_iso()
@@ -1749,6 +1826,7 @@ def start_task_episode(
         if compiled_state is not None:
             context["constraints"] = list(compiled_state.get("constraints") or [])
             context["decisions"] = list(compiled_state.get("decisions") or [])
+            apply_spec_extras(context, compiled_state)
         active: dict = {
             "id": str(uuid.uuid4()),
             "objective": objective,
@@ -1795,7 +1873,7 @@ def apply_compiled_state(
     or ``"missing"`` when the job does not exist.  The compiler never gains a
     second chance to overwrite a newer specification.
     """
-    from .agent.task_intake import contract_from_state, normalize_compiled_state
+    from .agent.task_intake import apply_spec_extras, contract_from_state, normalize_compiled_state
 
     compiled_state = normalize_compiled_state(compiled_state)
     is_new_task = new_episode_objective is not None
@@ -1837,6 +1915,7 @@ def apply_compiled_state(
             if isinstance(item, dict) and item.get("description")
         ]
         context["constraints"] = list(compiled_state.get("constraints") or [])
+        apply_spec_extras(context, compiled_state)
         if compiled_state.get("decisions"):
             # Decisions are agent-owned once execution starts; the compiler only
             # carries the ones it was shown, so an empty spec must not erase them.
@@ -2358,7 +2437,7 @@ def consume_steering_messages(
     version is strictly newer than the run's compiled version, so a late
     compile can never overwrite a newer specification.
     """
-    from .agent.task_intake import contract_from_state, normalize_compiled_state
+    from .agent.task_intake import apply_spec_extras, contract_from_state, normalize_compiled_state
 
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -2408,6 +2487,7 @@ def consume_steering_messages(
             ]
             context["constraints"] = list(applied.get("constraints") or [])
             context["decisions"] = list(applied.get("decisions") or [])
+            apply_spec_extras(context, applied)
             if applied.get("intent") == "new_task":
                 context["completed_work"] = []
                 context["pending_work"] = []
@@ -2522,7 +2602,7 @@ def finalize_job_or_continue(
                         break
         if rows:
             # Apply any compiled specification queued beside the late steering.
-            from .agent.task_intake import contract_from_state, normalize_compiled_state
+            from .agent.task_intake import apply_spec_extras, contract_from_state, normalize_compiled_state
 
             context = json.loads(job["task_context"] or "{}")
             new_contract = json.loads(
@@ -2556,6 +2636,7 @@ def finalize_job_or_continue(
                 ]
                 context["constraints"] = list(applied.get("constraints") or [])
                 context["decisions"] = list(applied.get("decisions") or [])
+                apply_spec_extras(context, applied)
                 active_task["compiled_state"] = applied
                 active_task["objective"] = str(
                     applied.get("objective") or active_task.get("objective") or ""

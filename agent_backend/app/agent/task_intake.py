@@ -25,6 +25,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .usage import extract_usage
+
 _INTAKE_LOG = logging.getLogger("nexus.models")
 
 INTENTS = frozenset(
@@ -98,6 +100,9 @@ class TaskSpec:
     pending_work: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
     verification: list[str] = field(default_factory=list)
+    context: list[str] = field(default_factory=list)
+    expected_outcome: str = ""
+    unresolved_questions: list[str] = field(default_factory=list)
 
     def to_state(self, version: int, *, objective: str | None = None) -> dict[str, Any]:
         """Return the full structured state dictionary for persistence."""
@@ -106,6 +111,9 @@ class TaskSpec:
             "intent": self.intent,
             "objective": (objective or self.goal).strip(),
             "goal": self.goal,
+            "expected_outcome": self.expected_outcome,
+            "context": list(self.context),
+            "unresolved_questions": list(self.unresolved_questions),
             "criteria": [dict(item) for item in self.criteria],
             "constraints": list(self.constraints),
             "decisions": list(self.decisions),
@@ -231,12 +239,19 @@ _COMPILER_SYSTEM_PROMPT = (
     "You are NEXUS's task intent compiler. Translate the latest user instruction "
     "into a structured task specification for an execution agent. You never execute work. "
     "Return JSON only with exactly these keys: "
-    '{"intent", "goal", "acceptance_criteria", "constraints", "decisions", '
+    '{"intent", "goal", "expected_outcome", "context", "unresolved_questions", '
+    '"acceptance_criteria", "constraints", "decisions", '
     '"project_facts", "completed_work", "pending_work", "blockers", "verification"}.\n'
     "intent must be one of: new_task, modify_task, continue_task, clarification, "
     "cancel_task, chat.\n"
     "Rules:\n"
-    "1. goal is one sentence describing the concrete outcome.\n"
+    "1. goal is one sentence describing the concrete outcome the user wants. "
+    "Rewrite it in your own words from the user's intent; never copy the user's "
+    "message verbatim. expected_outcome is one sentence describing what the finished "
+    "result looks like. context is a list of concise facts from the request that the "
+    "agent needs (scope, targets, background). unresolved_questions lists ONLY "
+    "information that is genuinely missing and blocks the work; otherwise return an "
+    "empty list.\n"
     "2. acceptance_criteria is a list of objects "
     '{"id", "description", "status", "evidence"}. Use short stable ids such as '
     "ac_1, ac_2. status must be \"pending\" and evidence null; you cannot verify work.\n"
@@ -262,6 +277,9 @@ def _state_for_prompt(
     state = current_state or {}
     return {
         "goal": str(state.get("goal") or ""),
+        "expected_outcome": str(state.get("expected_outcome") or ""),
+        "context": list(state.get("context") or [])[:20],
+        "unresolved_questions": list(state.get("unresolved_questions") or []),
         "acceptance_criteria": [
             item
             for item in (state.get("acceptance_criteria") or state.get("criteria") or [])
@@ -525,7 +543,17 @@ def normalize_spec(raw: Any) -> TaskSpec:
         pending_work=_clean_list(raw.get("pending_work")),
         blockers=_clean_list(raw.get("blockers")),
         verification=_clean_list(raw.get("verification")),
+        context=_clean_list(raw.get("context")),
+        expected_outcome=_clean_string(raw.get("expected_outcome")),
+        unresolved_questions=_clean_list(raw.get("unresolved_questions")),
     )
+
+
+def _goal_is_verbatim(goal: str, message: str) -> bool:
+    """True when the compiled goal is a long, unmodified copy of the user text."""
+    norm_goal = re.sub(r"\s+", " ", str(goal or "")).strip().casefold().rstrip(".!?")
+    norm_message = re.sub(r"\s+", " ", str(message or "")).strip().casefold().rstrip(".!?")
+    return bool(norm_goal) and norm_goal == norm_message and len(norm_goal.split()) > 12
 
 
 # ---------------------------------------------------------------------------
@@ -630,12 +658,23 @@ def merge_spec(
         if item not in facts:
             facts.append(item)
 
+    context = list(previous.get("context") or [])
+    for item in spec.context:
+        if item not in context:
+            context.append(item)
+
+    # The persisted objective is the user's original intent source; a later
+    # modification only replaces it when the compiler supplies a new goal.
     objective = spec.goal or str(previous.get("objective") or previous.get("goal") or "")
     return {
         "version": next_version,
         "intent": spec.intent,
         "objective": objective.strip(),
         "goal": spec.goal or str(previous.get("goal") or ""),
+        "expected_outcome": spec.expected_outcome or str(previous.get("expected_outcome") or ""),
+        "context": context,
+        # Open questions describe the current turn; answered ones must not linger.
+        "unresolved_questions": list(spec.unresolved_questions),
         "criteria": merged_criteria,
         "constraints": constraints,
         "decisions": decisions,
@@ -648,6 +687,8 @@ def merge_spec(
 
 
 _STATE_LIST_FIELDS = (
+    "context",
+    "unresolved_questions",
     "constraints",
     "decisions",
     "project_facts",
@@ -681,11 +722,30 @@ def normalize_compiled_state(value: Any) -> dict[str, Any]:
         "intent": str(state.get("intent") or "").strip().casefold() or "continue_task",
         "objective": objective,
         "goal": goal,
+        "expected_outcome": _clean_string(state.get("expected_outcome")),
         "criteria": criteria,
     }
     for key in _STATE_LIST_FIELDS:
         normalized[key] = _clean_list(state.get(key))
     return normalized
+
+
+SPEC_EXTRA_KEYS = ("expected_outcome", "context", "unresolved_questions")
+
+
+def apply_spec_extras(context: dict[str, Any], state: dict[str, Any] | None) -> dict[str, Any]:
+    """Mirror the compiled expected_outcome/context/unresolved_questions into task context.
+
+    Empty values are removed so the structured context stays sparse.
+    """
+    source = state or {}
+    for key in SPEC_EXTRA_KEYS:
+        value = source.get(key)
+        if value:
+            context[key] = list(value) if isinstance(value, list) else str(value)
+        else:
+            context.pop(key, None)
+    return context
 
 
 def criteria_are_consistent(state: dict[str, Any], contract: dict[str, Any]) -> bool:
@@ -719,6 +779,7 @@ def contract_from_state(state: dict[str, Any], previous_contract: dict[str, Any]
     ]
     contract["objective"] = objective
     contract["criteria"] = criteria
+    contract["expected_outcome"] = str(state.get("expected_outcome") or "")
     contract["constraints"] = list(state.get("constraints") or [])
     contract["blockers"] = [
         str(item) for item in (state.get("blockers") or [])
@@ -840,25 +901,32 @@ def compile_intake(
                 retry.pop("response_format", None)
                 response = completion_fn(**retry)
             if usage_recorder is not None:
-                usage = (
-                    response.get("usage", {})
-                    if isinstance(response, dict)
-                    else getattr(response, "usage", {})
+                usage = extract_usage(response)
+                usage_recorder(
+                    request_id, usage["prompt_tokens"], usage["completion_tokens"], usage
                 )
-                if hasattr(usage, "model_dump"):
-                    usage = usage.model_dump()
-                prompt_tokens = (
-                    usage.get("prompt_tokens", usage.get("input_tokens"))
-                    if isinstance(usage, dict)
-                    else None
+            spec = normalize_spec(_extract_json(_completion_content(response)))
+            if spec.intent in _MUTATING_INTENTS and _goal_is_verbatim(spec.goal, message):
+                # The goal must express intent, not echo the prompt: one corrective retry.
+                retry_payload = dict(payload)
+                retry_payload["correction"] = (
+                    "goal repeated latest_user_message verbatim. Rewrite goal as a concise "
+                    "statement of the user's intended outcome."
                 )
-                completion_tokens = (
-                    usage.get("completion_tokens", usage.get("output_tokens"))
-                    if isinstance(usage, dict)
-                    else None
-                )
-                usage_recorder(request_id, prompt_tokens, completion_tokens)
-            return normalize_spec(_extract_json(_completion_content(response)))
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["messages"] = [
+                    request["messages"][0],
+                    {"role": "user", "content": json.dumps(retry_payload, ensure_ascii=False)},
+                ]
+                try:
+                    retried = normalize_spec(
+                        _extract_json(_completion_content(completion_fn(**retry_kwargs)))
+                    )
+                except Exception:
+                    retried = None
+                if retried is not None and not _goal_is_verbatim(retried.goal, message):
+                    spec = retried
+            return spec
         except IntakeError as exc:
             last_error = exc
             _INTAKE_LOG.warning(
