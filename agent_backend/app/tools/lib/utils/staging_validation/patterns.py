@@ -321,23 +321,77 @@ def is_sensitive_filename(filename: str) -> tuple[bool, list[str]]:
             matched.append(pattern)
     return bool(matched), matched
 
+# ---------------------------------------------------------------------------
+# Documented dummy credentials
+# ---------------------------------------------------------------------------
+# A content match is a documented dummy (not a live secret) only when the
+# MATCHED TEXT itself carries an explicit placeholder marker (e.g. the AWS
+# documentation key ``AKIAIOSFODNN7EXAMPLE`` or ``password = "dummy-password"``)
+# or the line carries the explicit ``nexus:allow-secret`` annotation. Directory
+# names such as ``tests/`` are never trusted: a genuine credential in a test
+# file stays sensitive.
+_DUMMY_MARKER_RE: re.Pattern[str] = re.compile(
+    r"(?i)(example|dummy|fake|mock|placeholder|changeme|change-me|redacted|"
+    r"your[-_ ]?(api|key|token|secret|password)|"
+    r"<[^>]*(key|token|secret|password)[^>]*>|"
+    r"x{6,}|\*{4,}|not[-_ ]?a[-_ ]?(real|secret))"
+)
+_ALLOW_SECRET_ANNOTATION: str = "nexus:allow-secret"
+
+
+def _line_of(text: str, start: int, end: int) -> str:
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    return text[line_start : line_end if line_end != -1 else len(text)]
+
+
+def _is_dummy_match(matched_text: str, line_text: str) -> bool:
+    """Whether a pattern match is an explicitly documented dummy credential."""
+    return bool(
+        _DUMMY_MARKER_RE.search(matched_text) or _ALLOW_SECRET_ANNOTATION in line_text
+    )
+
+
+def find_sensitive_lines(text: str, limit: int = 20) -> list[dict[str, object]]:
+    """Return genuine sensitive-content hits as ``[{"line", "pattern", "text"}]``.
+
+    Line numbers are 1-based within ``text``. Documented dummy credentials are
+    skipped. This is the single content-risk rule shared by ``diff`` (risk
+    audit), ``add`` and ``commit`` (classifier).
+    """
+    hits: dict[int, dict[str, object]] = {}
+    for pattern, compiled in zip(SENSITIVE_CONTENT_PATTERNS, _SENSITIVE_CONTENT_RE):
+        for m in compiled.finditer(text):
+            line_text = _line_of(text, m.start(), m.end())
+            if _is_dummy_match(m.group(0), line_text):
+                continue
+            lineno = text.count("\n", 0, m.start()) + 1
+            if lineno not in hits:
+                hits[lineno] = {
+                    "line": lineno,
+                    "pattern": pattern,
+                    "text": line_text.strip()[:240],
+                }
+            if len(hits) >= limit:
+                break
+        if len(hits) >= limit:
+            break
+    return [hits[k] for k in sorted(hits)]
+
+
 def find_sensitive_content(text: str) -> tuple[bool, list[str]]:
-    """Scan text content for sensitive patterns.
+    """Scan text for genuine (non-dummy) sensitive patterns.
 
-    Stops at the first matching pattern for efficiency.
-
-    Args:
-        text: File content to scan.
+    Stops at the first genuine match for efficiency.
 
     Returns:
         Tuple of (found: bool, matched_pattern_strings: list[str]).
     """
-    matched: list[str] = []
     for pattern, compiled in zip(SENSITIVE_CONTENT_PATTERNS, _SENSITIVE_CONTENT_RE):
-        if compiled.search(text):
-            matched.append(pattern)
-            break  # stop on first match for performance
-    return bool(matched), matched
+        for m in compiled.finditer(text):
+            if not _is_dummy_match(m.group(0), _line_of(text, m.start(), m.end())):
+                return True, [pattern]
+    return False, []
 
 
 def _normalize_rel_path(path: str) -> str:

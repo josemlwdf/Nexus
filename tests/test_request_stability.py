@@ -15,7 +15,11 @@ import pytest
 
 import agent_backend.app.agent.loop as loop
 from agent_backend.app.agent.execution_context import select_task_tools, _CORE_TOOLS
-from agent_backend.app.agent.loop import _to_litellm_tool_schemas, run_agent_loop
+from agent_backend.app.agent.loop import (
+    _to_litellm_tool_schemas,
+    reset_session_stability,
+    run_agent_loop,
+)
 from agent_backend.app.tools.lib.utils.tool_router import _ROUTER_ONLY_GUIDANCE
 
 
@@ -41,8 +45,8 @@ def _tool_names(schemas: list[dict]) -> set[str]:
 # A. get_tool_schema excluded from model-facing tool list
 # ---------------------------------------------------------------------------
 
-def test_router_only_tool_excluded_from_model_schemas():
-    """Tools with _ROUTER_ONLY_GUIDANCE prefix must not appear in provider schemas."""
+def test_router_alias_excluded_from_model_schemas():
+    """The legacy router alias get_tool_schema must not appear in provider schemas."""
     hidden = _make_mcp_tool(
         "get_tool_schema",
         _ROUTER_ONLY_GUIDANCE + " Returns schema for a named tool.",
@@ -56,15 +60,20 @@ def test_router_only_tool_excluded_from_model_schemas():
     assert "read_files" in names
 
 
-def test_router_only_prefix_exclusion_does_not_strip_and_keep():
-    """The old behaviour stripped the prefix but kept the tool. New behaviour removes it."""
-    hidden_tool = _make_mcp_tool(
-        "internal_helper",
-        _ROUTER_ONLY_GUIDANCE + " internal routing helper",
+def test_router_guidance_prefix_is_stripped_not_dropped():
+    """A real native tool whose published description carries the router-guidance
+    prefix (as _published_description adds for every non-public tool) must be
+    kept with the prefix stripped — dropping it silently removed the tool and
+    caused the P0 Tier-1 availability regression."""
+    tool = _make_mcp_tool(
+        "read_files",
+        _ROUTER_ONLY_GUIDANCE + " Read project files.",
     )
-    schemas, _ = _to_litellm_tool_schemas([hidden_tool])
+    schemas, _ = _to_litellm_tool_schemas([tool])
     names = _tool_names(schemas)
-    assert "internal_helper" not in names
+    assert "read_files" in names
+    desc = next(s["function"]["description"] for s in schemas if s["function"]["name"] == "read_files")
+    assert not desc.startswith(_ROUTER_ONLY_GUIDANCE)
 
 
 def test_native_bare_and_mcp_qualified_names_resolve() -> None:
@@ -224,7 +233,6 @@ def test_auto_effort_greeting_none(monkeypatch):
     run_agent_loop(
         prompt="hi",
         history=[{"role": "user", "content": "hi"}],
-        is_parent_agent=False,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")
@@ -244,7 +252,6 @@ def test_auto_effort_action_request_medium(monkeypatch):
     run_agent_loop(
         prompt="commit all",
         history=[{"role": "user", "content": "commit all"}],
-        is_parent_agent=True,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")
@@ -262,7 +269,7 @@ def test_auto_effort_prior_tools_forces_medium(monkeypatch):
     monkeypatch.setattr(loop, "completion", _fake_completion)
 
     run_agent_loop(
-        prompt="ok",
+        prompt="proceed",
         history=[
             {"role": "user", "content": "do something"},
             {"role": "assistant", "tool_calls": [
@@ -270,9 +277,8 @@ def test_auto_effort_prior_tools_forces_medium(monkeypatch):
                  "function": {"name": "read_files", "arguments": "{}"}}
             ]},
             {"role": "tool", "tool_call_id": "t1", "content": "{}"},
-            {"role": "user", "content": "ok"},
+            {"role": "user", "content": "proceed"},
         ],
-        is_parent_agent=True,
     )
     assert captured
     effort = captured[-1].get("reasoning_effort")
@@ -301,7 +307,6 @@ def test_greeting_request_omits_session_context(monkeypatch):
             "project_context": "x" * 4000,
             "session_workspace": "D:/nexus/.nexus/sessions/j1",
         },
-        is_parent_agent=False,
     )
     assert captured
     blob = "\n".join(
@@ -332,7 +337,6 @@ def test_coding_turn_strips_leading_greeting_exchange(monkeypatch):
     run_agent_loop(
         prompt="fix the parser bug",
         history=history,
-        is_parent_agent=False,
     )
     assert captured
     contents = [
@@ -375,7 +379,6 @@ def test_fast_path_appends_new_assistant_turn(monkeypatch):
             "exit_code": 0, "sha": "deadbeef1234567", "files_committed": 3,
         },
         progress_publisher=events.append,
-        is_parent_agent=False,
     )
     assert result["status"] == "completed"
     assert len(captured) == 1, "fast path must not make a second provider request"
@@ -443,7 +446,6 @@ def test_request_prefix_is_byte_identical_across_tool_turns(monkeypatch):
             "exit_code": 0, "mode": "both", "stdout": "=== diff ===\n",
             "response_budgeted": True, "truncated_files": [],
         },
-        is_parent_agent=False,
     )
     assert result["status"] in ("completed", "needs_llm")
     assert len(captured) >= 2, "expected at least two provider requests"
@@ -466,3 +468,79 @@ def test_request_prefix_is_byte_identical_across_tool_turns(monkeypatch):
     assert json.dumps(fm[0], sort_keys=True) == json.dumps(sm[0], sort_keys=True), (
         "system prompt (static prefix) must be byte-identical across requests"
     )
+
+
+# ---------------------------------------------------------------------------
+# H. Cross-turn prefix cache stability (Workstream 3)
+# ---------------------------------------------------------------------------
+
+def _stability_schema(name: str) -> dict:
+    return {
+        "server": "nexus-native",
+        "name": name,
+        "tool_id": name,
+        "inputSchema": {"type": "object", "properties": {}},
+        "description": f"{name} tool",
+    }
+
+
+def test_cross_turn_prefix_is_byte_identical_after_git_promotion(monkeypatch):
+    """Three user turns (commit all → summarize → push) must send the same
+    tools[] and messages[0]. git_manage is promoted by the git intent on turn 1
+    and must NEVER be demoted when later prompts lack git keywords; the
+    AVAILABLE ON DEMAND membership and instruction modules stay frozen too."""
+    reset_session_stability()
+    captured: list[dict] = []
+
+    def _fake_completion(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    monkeypatch.setattr(loop, "completion", _fake_completion)
+
+    schemas = [
+        _stability_schema(name)
+        for name in (
+            "read_files", "apply_edits", "terminal_exec",
+            "git_manage", "web_search", "code_intel",
+        )
+    ]
+    # Conversation identity is job_id/session_workspace — never the shared
+    # repository workspace path (which would leak state between conversations).
+    session_context = {"job_id": "job-prefix-stability", "workspace": "D:/nexus"}
+
+    history: list[dict] = []
+    for prompt in ("commit all", "summarize the work", "push the changes"):
+        history = history + [{"role": "user", "content": prompt}]
+        result = run_agent_loop(
+            prompt=prompt,
+            history=history,
+            mcp_tool_schemas=schemas,
+            session_context=session_context,
+        )
+        assert result["status"] == "completed"
+        history = result["history"]
+
+    assert len(captured) == 3, f"expected one request per turn, got {len(captured)}"
+
+    tools_blobs = [json.dumps(c.get("tools"), sort_keys=True) for c in captured]
+    assert tools_blobs[0] == tools_blobs[1] == tools_blobs[2], (
+        "tools[] must stay byte-identical across all turns of a session"
+    )
+
+    system_blobs = [
+        json.dumps(c["messages"][0], sort_keys=True) for c in captured
+    ]
+    assert system_blobs[0] == system_blobs[1] == system_blobs[2], (
+        "messages[0] (system prefix) must stay byte-identical across turns"
+    )
+
+    for index, c in enumerate(captured):
+        names = {t["function"]["name"] for t in c.get("tools") or []}
+        assert "git_manage" in names, (
+            f"git_manage was demoted on turn {index + 1} after being promoted"
+        )
+
+    # The promotion is sticky for the rest of the session, not just this run.
+    assert "git_manage" in loop._sticky_promoted_for("job:job-prefix-stability")
+    reset_session_stability()

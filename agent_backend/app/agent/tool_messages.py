@@ -37,7 +37,6 @@ NEXUS_CORE_TOOLS = {
     "get_capabilities",
     "get_tool_details",
     "skills_manage",
-    "orchestrator",
     "web_fetch_docs",
 }
 

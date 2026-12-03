@@ -138,6 +138,34 @@ def _parse_porcelain_v2(
 # Porcelain v1 fallback parser (for raw stdout paths)
 # ---------------------------------------------------------------------------
 
+def _unquote_c_path(path: str) -> str:
+    """Strip git's C-style quoting from a porcelain path (best effort)."""
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        try:
+            return (
+                path[1:-1]
+                .encode("latin-1", "backslashreplace")
+                .decode("unicode_escape")
+                .encode("latin-1")
+                .decode("utf-8")
+            )
+        except (UnicodeError, ValueError):
+            return path[1:-1]
+    return path
+
+
+# Maximum number of file paths serialised inline in a git_state snapshot.
+# Above this, only counts are kept so large dirty repositories do not flood
+# every model request with the same path list.
+MAX_INLINE_GIT_STATE_PATHS = 15
+
+
+def _cap_paths(paths: list[str]) -> tuple[list[str], int]:
+    """Return (inline_paths, total_count); the inline list is empty above the cap."""
+    total = len(paths)
+    return (paths if total <= MAX_INLINE_GIT_STATE_PATHS else []), total
+
+
 def _parse_porcelain_v1_entries(
     stdout: str,
 ) -> tuple[list[dict], list[dict], list[str]]:
@@ -155,6 +183,10 @@ def _parse_porcelain_v1_entries(
         worktree_char = raw_line[1]
         path = raw_line[3:]
         is_untracked = raw_line[:2] == "??"
+        if (index_char in "RC" or worktree_char in "RC") and " -> " in path:
+            # Display form "old -> new": the canonical path is the destination.
+            path = path.split(" -> ", 1)[1]
+        path = _unquote_c_path(path)
         entry: dict = {
             "index": index_char,
             "worktree": worktree_char,
@@ -259,8 +291,8 @@ def _derive_unchecked(payload: dict[str, Any], now_iso: str, action: str = "stat
     for p in untracked:
         if isinstance(p, str) and p:
             paths.add(p)
-    modified_files = sorted(paths)
-    deleted_files = sorted(deleted_paths)
+    modified_files, modified_count = _cap_paths(sorted(paths))
+    deleted_files, deleted_count = _cap_paths(sorted(deleted_paths))
 
     # --- Branch / head / ahead / behind
     branch, head, ahead, behind = parse_branch_head_ab(payload)
@@ -277,6 +309,10 @@ def _derive_unchecked(payload: dict[str, Any], now_iso: str, action: str = "stat
         "stale": False,
         "source_action": action,
     }
+    if modified_count > MAX_INLINE_GIT_STATE_PATHS:
+        state["modified_count"] = modified_count
+    if deleted_count > MAX_INLINE_GIT_STATE_PATHS:
+        state["deleted_count"] = deleted_count
     _log_update(action, state)
     _inc("git_state_refresh_success")
     return state

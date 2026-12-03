@@ -18,6 +18,7 @@ from .widgets import (
     ModelItem,
     PromptTextArea,
     QuestionItem,
+    SafeListView,
     SelectablePanel,
     SlashCommandItem,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "ModelItem",
     "PromptTextArea",
     "QuestionItem",
+    "SafeListView",
     "SelectablePanel",
     "SlashCommandItem",
 ]

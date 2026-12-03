@@ -21,8 +21,8 @@ def _native_schemas(names: list[str] | None = None) -> list[dict]:
     ]
 
 
-def test_provider_sees_only_get_capabilities_by_default(monkeypatch) -> None:
-    """Only get_capabilities is exposed before discovery."""
+def test_tier2_get_capabilities_is_deferred_by_default(monkeypatch) -> None:
+    """get_capabilities is Tier-2: withheld from tools[] and advertised on demand."""
     observed: dict = {}
 
     def fake_completion(**kwargs):
@@ -33,12 +33,14 @@ def test_provider_sees_only_get_capabilities_by_default(monkeypatch) -> None:
     loop.run_agent_loop(
         prompt="inspect",
         history=[{"role": "user", "content": "inspect"}],
-        mcp_tool_schemas=_native_schemas(["get_capabilities"]),
-        is_parent_agent=False,
+        mcp_tool_schemas=_native_schemas(["get_capabilities", "get_tool_details"]),
     )
 
     names = [item["function"]["name"] for item in observed["tools"]]
-    assert "get_capabilities" in names
+    assert "get_tool_details" in names
+    assert "get_capabilities" not in names
+    system = observed["messages"][0]["content"]
+    assert "get_capabilities" in system
 
 
 def test_native_tool_direct_call_dispatches_to_executor(monkeypatch) -> None:
@@ -70,7 +72,6 @@ def test_native_tool_direct_call_dispatches_to_executor(monkeypatch) -> None:
         history=[{"role": "user", "content": "read file"}],
         mcp_tool_schemas=_native_schemas(["get_capabilities", "read_files"]),
         tool_executor=execute,
-        is_parent_agent=False,
     )
 
     assert result["status"] == "completed"

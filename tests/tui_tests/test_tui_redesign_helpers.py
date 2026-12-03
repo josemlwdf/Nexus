@@ -14,6 +14,7 @@ from nexus_tui.app.shared import (
     is_slash_command,
 )
 from nexus_tui.app.config import TUISettings
+from nexus_tui.app.ui.widgets import JobItem
 
 
 def _settings() -> TUISettings:
@@ -35,7 +36,6 @@ def test_filter_slash_commands_returns_all_for_bare_slash() -> None:
         ("/mcp", "Show configured MCP servers and tools"),
         ("/conversations", "Open local conversation browser"),
         ("/clear", "Clear TUI and start a new conversation"),
-        ("/new", "Alias for /clear"),
     ]
 
     result = filter_slash_commands(commands, "/")
@@ -61,7 +61,6 @@ def test_filter_slash_commands_matches_command_and_description() -> None:
         ("/conversations", "Open local conversation browser"),
         ("/help", "Show command help"),
         ("/clear", "Clear TUI and start a new conversation"),
-        ("/new", "Alias for /clear"),
     ]
 
     by_name = filter_slash_commands(commands, "/m")
@@ -76,7 +75,6 @@ def test_filter_slash_commands_matches_clear_and_new_alias() -> None:
     commands: list = [
         ("/mcp", "Show configured MCP servers and tools"),
         ("/clear", "Clear TUI and start a new conversation"),
-        ("/new", "Alias for /clear"),
     ]
 
     clear_by_name = filter_slash_commands(commands, "/cl")
@@ -85,7 +83,7 @@ def test_filter_slash_commands_matches_clear_and_new_alias() -> None:
 
     assert clear_by_name == [("/clear", "Clear TUI and start a new conversation")]
     assert clear_by_desc == [("/clear", "Clear TUI and start a new conversation")]
-    assert new_by_name == [("/new", "Alias for /clear")]
+    assert new_by_name == [("/clear", "Clear TUI and start a new conversation")]
 
 
 def test_filter_conversation_entries_respects_tab_and_query() -> None:
@@ -399,3 +397,102 @@ def test_question_item_recommended_highlight_color() -> None:
     item_not_recommended = QuestionItem("Deploy later", recommended=False)
     not_rec_label = item_not_recommended._pending_children[0]
     assert "(Recommended)" not in not_rec_label.render().plain
+
+
+def test_model_picker_is_not_rebuilt_when_content_is_unchanged() -> None:
+    """Re-prompting with identical content must not churn (and prune) list rows.
+
+    A context-window failure re-prompts the picker on every poll; rebuilding
+    identical content let a click land on an already-pruned row and crashed
+    the list view.
+    """
+    import asyncio
+
+    from textual.widgets import ListView
+
+    models_payload = [
+        {"id": "m1", "provider": "openai", "model": "gpt-5.3-codex", "label": "", "available": True},
+        {"id": "m2", "provider": "anthropic", "model": "claude-sonnet", "label": "", "available": True},
+    ]
+
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+
+        async def check_health() -> None:
+            return None
+
+        async def fetch_available_models() -> dict:
+            return {"selected_model": "m1", "models": models_payload}
+
+        app._check_health = check_health  # type: ignore
+        app._fetch_available_models = fetch_available_models  # type: ignore
+        app.settings.poll_seconds = 3600
+        app.settings.refresh_seconds = 3600
+        app.settings.healthcheck_seconds = 3600
+
+        async with app.run_test() as pilot:
+            await app._show_model_picker(models=models_payload, selected_model="m1")
+            await pilot.pause()
+            model_list = app.query_one("#model-list", ListView)
+            first_rows = list(model_list.children)
+
+            await app._show_model_picker(models=models_payload, selected_model="m1")
+            await pilot.pause()
+            assert list(model_list.children) == first_rows
+
+            # Availability is refreshed in place, so a flip must not rebuild rows.
+            flipped = [dict(model, available=False) for model in models_payload]
+            await app._show_model_picker(models=flipped, selected_model="m1")
+            await pilot.pause()
+            assert list(model_list.children) == first_rows
+
+            # Added models do change the content, so the picker must rebuild.
+            grown = models_payload + [
+                {"id": "m3", "provider": "ollama", "model": "qwen", "label": "", "available": True}
+            ]
+            await app._show_model_picker(models=grown, selected_model="m1")
+            await pilot.pause()
+            assert len(model_list.children) == 3
+            app.client = None
+
+    asyncio.run(run_test())
+
+
+def test_list_view_ignores_click_on_pruned_row() -> None:
+    """A click landing on a row removed by a rebuild must not crash the list."""
+    import asyncio
+
+    from textual.widgets import ListView
+    from textual.widgets._list_item import ListItem
+
+    async def run_test() -> None:
+        app = NexusTUI(_settings())
+
+        async def check_health() -> None:
+            return None
+
+        async def fetch_available_models() -> dict:
+            return {"selected_model": None, "models": []}
+
+        app._check_health = check_health  # type: ignore
+        app._fetch_available_models = fetch_available_models  # type: ignore
+        app.settings.poll_seconds = 3600
+        app.settings.refresh_seconds = 3600
+        app.settings.healthcheck_seconds = 3600
+
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            job_list = app.query_one("#job-list", ListView)
+            job_list.append(JobItem("pruned-job", "old row"))
+            await pilot.pause()
+            stale = job_list.children[0]
+            await stale.remove()
+            await pilot.pause()
+
+            # This used to raise ValueError: <item> is not in list.
+            job_list._on_list_item__child_clicked(ListItem._ChildClicked(stale))
+            await pilot.pause()
+            assert app._exception is None
+            app.client = None
+
+    asyncio.run(run_test())

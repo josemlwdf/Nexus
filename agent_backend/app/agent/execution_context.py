@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .task_intake import is_simple_task
+
 _CORE_INSTRUCTION_SECTIONS = {
     "ROLE",
     "TASK",
@@ -15,17 +17,17 @@ _CORE_INSTRUCTION_SECTIONS = {
 }
 _OPTIONAL_INSTRUCTION_SECTIONS = {
     "TASK CONTEXT MANAGEMENT",
-    "SUBAGENT RULES",
-    "ASYNC EXECUTION",
+    "SESSION WORKSPACE",
 }
+
+# Tools whose instruction module is delivered as a separate system message once
+# the tool is discovered or promoted. Fixed order keeps the request bytes
+# deterministic across turns.
+TOOL_INSTRUCTION_MODULE_ORDER: tuple[str, ...] = ("git_manage", "subagent_manage")
 _CORE_TOOLS = {
     "ask_question",
     "update_task_context",
-    "get_capabilities",
     "get_tool_details",
-    "change_mode",
-    "manage_execution_registry",
-    "mcp_nexus_native_get_capabilities",
     "mcp_nexus_native_get_tool_details",
     "read_files",
     "create_file",
@@ -89,8 +91,8 @@ _STOP_WORDS = {
     "goal",
 }
 
-def _tokens(value: str) -> set[str]:
-    """Tokens function."""
+def task_tokens(value: str) -> set[str]:
+    """Content tokens used for lexical task/tool relevance scoring."""
     return {
         token
         for token in re.findall(r"[a-z0-9]+", value.casefold())
@@ -103,8 +105,6 @@ def select_instruction_modules(
     task_text: str,
     mode: str,
     task_context: dict[str, Any] | None = None,
-    has_spawned_subagents: bool = False,
-    has_git_manage: bool = False,
 ) -> str:
     """Keep the core contract and add optional instruction sections as needed."""
     lines = prompt.splitlines()
@@ -124,7 +124,7 @@ def select_instruction_modules(
         return prompt
 
     context = task_context or {}
-    tokens = _tokens(task_text)
+    tokens = task_tokens(task_text)
     context_needed = (
         bool(
             any(
@@ -155,15 +155,15 @@ def select_instruction_modules(
             )
         )
     )
-    has_subagents = bool(has_spawned_subagents or context.get("subagents"))
-    delegation_needed = mode == "multiagent" or has_subagents
     selected: list = []
     for name, content in sections:
         keep = name is None or name in _CORE_INSTRUCTION_SECTIONS
         if name == "TASK CONTEXT MANAGEMENT":
-            keep = context_needed or has_git_manage
-        elif name in {"SUBAGENT RULES", "ASYNC EXECUTION"}:
-            keep = delegation_needed
+            keep = context_needed
+        elif name == "SESSION WORKSPACE":
+            # Scratch-space rules only matter for multi-step work; a single-step
+            # request (e.g. "commit all") never writes session artifacts.
+            keep = not is_simple_task(task_text)
         elif name in _OPTIONAL_INSTRUCTION_SECTIONS:
             keep: bool = False
         else:
@@ -174,12 +174,30 @@ def select_instruction_modules(
             selected.extend(content)
     return "\n".join(selected).strip()
 
+def select_tool_instruction_modules(
+    promoted: frozenset[str] | set[str],
+    registered: frozenset[str] | set[str],
+    modules: dict[str, str],
+) -> list[str]:
+    """Return the on-demand instruction module texts for this request.
+
+    A module is delivered only once its tool has been discovered or promoted in
+    the session (``promoted``) and is actually registered in this runtime
+    (``registered``). The order is fixed so the request bytes stay stable.
+    """
+    return [
+        modules[tool]
+        for tool in TOOL_INSTRUCTION_MODULE_ORDER
+        if tool in promoted and tool in registered and modules.get(tool)
+    ]
+
+
 def select_task_tools(
     tools: list[dict[str, Any]], *, task_text: str
 ) -> list[dict[str, Any]]:
     """Select tools relevant to the current work while retaining discovery."""
-    task_tokens = _tokens(task_text)
-    if not task_tokens:
+    task_token_set = task_tokens(task_text)
+    if not task_token_set:
         # No actionable tokens (e.g. greeting "hi") → return only core tools so
         # the tool list stays stable across all requests in the session rather
         # than advertising every registered tool on the first turn.
@@ -200,7 +218,7 @@ def select_task_tools(
             selected.append(item)
             continue
         searchable = name + " " + str(function.get("description") or "")
-        overlap = task_tokens & _tokens(searchable)
+        overlap = task_token_set & task_tokens(searchable)
         if overlap:
             selected.append(item)
     # A task with no lexical match should retain its tools so the agent can

@@ -31,109 +31,16 @@ from agent_backend.app.llm import (
 # =====================================================================
 # 1. Tests for get_model_max_context
 # =====================================================================
-class TestGetModelMaxContext:
-    """Unit tests for get_model_max_context."""
+class TestContextLimitIsConfigOwned:
+    """Context limits come ONLY from config.json; the runtime never guesses."""
 
-    @pytest.mark.parametrize(
-        ("model", "expected_tokens"),
-        [
-            ("gpt-4o", 128000),
-            ("gpt-4o-mini", 128000),
-            ("gpt-4o-2024-08-06", 128000),
-            ("gpt-4-turbo", 128000),
-            ("gpt-4-turbo-preview", 128000),
-            ("gpt-4", 8192),
-            ("gpt-4-32k", 32768),
-            ("gpt-3.5-turbo", 16385),
-            ("gpt-3.5-turbo-16k", 16385),
-            ("claude-3-5-sonnet", 200000),
-            ("claude-3.5-sonnet", 200000),
-            ("claude-3-5-sonnet-20241022", 200000),
-            ("claude-3-opus", 200000),
-            ("claude-3-sonnet", 200000),
-            ("claude-3-haiku", 200000),
-            ("claude-3-5-haiku", 200000),
-            ("gemini-1.5-pro", 2000000),
-            ("gemini-1.5-pro-latest", 2000000),
-            ("gemini-1.5-flash", 1000000),
-            ("gemini-2.0-flash", 1000000),
-            ("gemini-3.5-flash-lite", 1000000),
-        ],
-    )
-    def test_known_models_return_correct_limits(self, model: str, expected_tokens: int) -> None:
-        """Verify known models return their documented maximum token capacities."""
-        assert get_model_max_context(model) == expected_tokens
-
-    @pytest.mark.parametrize(
-        "unknown_model",
-        [
-            "unknown-model-xyz",
-            "custom-finetuned-llama",
-            "nonexistent-llm",
-            "",
-            "   ",
-        ],
-    )
-    def test_unknown_models_return_none(self, unknown_model: str) -> None:
-        """Verify unknown or empty model strings return None."""
-        assert get_model_max_context(unknown_model) is None
-
-    def test_non_string_model_returns_none(self) -> None:
-        """Verify non-string input safely returns None."""
-        assert get_model_max_context(None) is None  # type: ignore[arg-type]
-        assert get_model_max_context(123) is None  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize(
-        ("model_with_provider", "expected_tokens"),
-        [
-            ("openai/gpt-4o", 128000),
-            ("azure/gpt-4o", 128000),
-            ("azure-openai/gpt-4o", 128000),
-            ("anthropic/claude-3-5-sonnet", 200000),
-            ("google/gemini-1.5-pro", 2000000),
-        ],
-    )
-    def test_handles_provider_prefix_in_model_name(
-        self, model_with_provider: str, expected_tokens: int
-    ) -> None:
-        """Verify model names with provider prefixes (e.g. 'azure/gpt-4o') are resolved correctly."""
-        assert get_model_max_context(model_with_provider) == expected_tokens
-
-    @pytest.mark.parametrize(
-        ("model", "provider", "expected_tokens"),
-        [
-            ("gpt-4o", "openai", 128000),
-            ("gpt-4o", "azure-openai", 128000),
-            ("claude-3.5-sonnet", "anthropic", 200000),
-            ("gemini-1.5-pro", "google", 2000000),
-        ],
-    )
-    def test_handles_provider_parameter_variations(
-        self, model: str, provider: str, expected_tokens: int
-    ) -> None:
-        """Verify get_model_max_context works consistently across provider parameter values."""
-        assert get_model_max_context(model, provider=provider) == expected_tokens
-
-    @pytest.mark.parametrize(
-        ("model_cased", "expected_tokens"),
-        [
-            ("GPT-4O", 128000),
-            ("Claude-3-5-Sonnet", 200000),
-            ("Gemini-1.5-Pro", 2000000),
-            ("gpt_4o", 128000),
-            ("claude_3_5_sonnet", 200000),
-        ],
-    )
-    def test_case_and_delimiter_insensitivity(
-        self, model_cased: str, expected_tokens: int
-    ) -> None:
-        """Verify uppercase and underscore variations resolve properly."""
-        assert get_model_max_context(model_cased) == expected_tokens
+    def test_get_model_max_context_never_invents_a_limit(self) -> None:
+        # Deprecated table lookup always returns None so a configured limit is
+        # never silently raised above what the user set.
+        for model in ("gpt-4o", "claude-3-opus", "gemini-1.5-pro", "unknown"):
+            assert get_model_max_context(model) is None
 
 
-# =====================================================================
-# 2. Tests for auto_adjust_context_window
-# =====================================================================
 class TestAutoAdjustContextWindow:
     """Unit tests for auto_adjust_context_window."""
 
@@ -195,31 +102,17 @@ class TestAutoAdjustContextWindow:
         entry = next(e for e in saved["llm"] if e["id"] == "custom-claude")
         assert entry["context_window_tokens"] == 100000
 
-    def test_validates_new_limit_less_than_or_equal_to_model_maximum(
+    def test_raises_to_requested_value_without_external_model_cap(
         self, sample_config_path: Path
     ) -> None:
-        """Verify update is rejected if new_limit exceeds known model maximum capacity."""
-        # gpt-4o max capacity is 128000
-        # Exactly at max: allowed
-        ok_result = auto_adjust_context_window(
-            str(sample_config_path),
-            model_id="gpt-4o",
-            new_limit=128000,
-        )
-        assert ok_result is True
-
-        # Exceeds max (128001): rejected
-        exceeded_result = auto_adjust_context_window(
-            str(sample_config_path),
-            model_id="gpt-4o",
-            new_limit=128001,
-        )
-        assert exceeded_result is False
-
-        # Config still holds the last valid update
+        """Config is the single source of truth: a larger requested limit is
+        honored rather than capped by a guessed model table value."""
+        assert auto_adjust_context_window(
+            str(sample_config_path), model_id="gpt-4o", new_limit=200000
+        ) is True
         saved = json.loads(sample_config_path.read_text(encoding="utf-8"))
         entry = next(e for e in saved["llm"] if e["id"] == "gpt-4o")
-        assert entry["context_window_tokens"] == 128000
+        assert entry["context_window_tokens"] == 200000
 
     def test_validates_new_limit_greater_than_current_limit(
         self, sample_config_path: Path

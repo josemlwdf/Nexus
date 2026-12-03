@@ -35,101 +35,13 @@ def normalize_litellm_api_base(*, provider: str, base_url: str | None) -> str | 
         return f"{normalized}/chat"
     return normalized
 
-# Lookup table for common models and their actual maximum context window capacities (in tokens)
-MODEL_MAX_CONTEXT_MAP: dict[str, int] = {
-    # OpenAI GPT-4o variants
-    "gpt-4o": 128000,
-    "gpt-4o-mini": 128000,
-    "gpt-4o-2024-05-13": 128000,
-    "gpt-4o-2024-08-06": 128000,
-    "gpt-4o-mini-2024-07-18": 128000,
-    # OpenAI GPT-4-turbo variants
-    "gpt-4-turbo": 128000,
-    "gpt-4-turbo-preview": 128000,
-    "gpt-4-0125-preview": 128000,
-    "gpt-4-1106-preview": 128000,
-    # Older GPT models
-    "gpt-4": 8192,
-    "gpt-4-32k": 32768,
-    "gpt-3.5-turbo": 16385,
-    "gpt-3.5-turbo-16k": 16385,
-    "gpt-5.3-codex": 128000,
-    "gpt-5.3-codex-gmdt": 128000,
-    # Anthropic Claude 3.5 & 3 variants
-    "claude-3-5-sonnet": 200000,
-    "claude-3.5-sonnet": 200000,
-    "claude-3-5-sonnet-20240620": 200000,
-    "claude-3-5-sonnet-20241022": 200000,
-    "claude-3-opus": 200000,
-    "claude-3-opus-20240229": 200000,
-    "claude-3-sonnet": 200000,
-    "claude-3-sonnet-20240229": 200000,
-    "claude-3-haiku": 200000,
-    "claude-3-haiku-20240307": 200000,
-    "claude-3-5-haiku": 200000,
-    "claude-3.5-haiku": 200000,
-    "claude-3-5-haiku-20241022": 200000,
-    "claude-haiku-4-5-swc-gmdt": 200000,
-    # Google Gemini variants
-    "gemini-1.5-pro": 2000000,
-    "gemini-1.5-pro-latest": 2000000,
-    "gemini-1.5-flash": 1000000,
-    "gemini-1.5-flash-latest": 1000000,
-    "gemini-2.0-flash": 1000000,
-    "gemini-2.0-flash-exp": 1000000,
-    "gemini-3.5-flash-lite": 1000000,
-}
-
-
 def get_model_max_context(model: str, provider: str = "") -> int | None:
-    """Return the maximum context window in tokens for known models, or None.
+    """Deprecated: model context limits are owned exclusively by config.json.
 
-    Supports OpenAI, Azure OpenAI, Anthropic, Google Gemini, and other provider variations.
+    The runtime never guesses a model's real capacity. ``context_window_tokens``
+    in config.json is the single source of truth; this returns None so callers
+    cannot invent a higher limit than the user configured.
     """
-    if not model or not isinstance(model, str):
-        return None
-
-    cleaned = model.strip().lower()
-    # Handle provider prefix in model name like 'openai/gpt-4o' or 'azure/gpt-4o'
-    if "/" in cleaned:
-        cleaned_no_prefix = cleaned.split("/")[-1]
-    else:
-        cleaned_no_prefix = cleaned
-
-    normalized = cleaned_no_prefix.replace(" ", "-").replace("_", "-")
-
-    # Direct lookup in dictionary
-    if normalized in MODEL_MAX_CONTEXT_MAP:
-        return MODEL_MAX_CONTEXT_MAP[normalized]
-    if cleaned in MODEL_MAX_CONTEXT_MAP:
-        return MODEL_MAX_CONTEXT_MAP[cleaned]
-    if cleaned_no_prefix in MODEL_MAX_CONTEXT_MAP:
-        return MODEL_MAX_CONTEXT_MAP[cleaned_no_prefix]
-
-    # Pattern / family matching
-    if "gpt-4o" in normalized:
-        return 128000
-    if "gpt-4-turbo" in normalized:
-        return 128000
-    if "claude-3-5-sonnet" in normalized or "claude-3.5-sonnet" in normalized:
-        return 200000
-    if "claude-3-opus" in normalized or "claude-3.0-opus" in normalized:
-        return 200000
-    if "claude-3-5" in normalized or "claude-3.5" in normalized:
-        return 200000
-    if "claude-3" in normalized:
-        return 200000
-    if "gemini-1.5-pro" in normalized:
-        return 2000000
-    if "gemini-1.5-flash" in normalized or "gemini-2.0" in normalized:
-        return 1000000
-    if "gemini" in normalized:
-        return 1000000
-    if "gpt-4" in normalized:
-        return 32768 if "32k" in normalized else 8192
-    if "gpt-3.5" in normalized:
-        return 16385
-
     return None
 
 
@@ -149,7 +61,10 @@ def auto_adjust_context_window(config_path: str, model_id: str, new_limit: int) 
     - config_path exists and is valid JSON
     - model_id exists in config.llm (matching id or model)
     - new_limit > current context_window_tokens
-    - new_limit <= model maximum capacity (if known)
+
+    The configured value is the single source of truth: no external model
+    capacity is consulted, so a configured limit is never silently capped by a
+    guessed table value.
 
     Returns True if successfully updated, False otherwise.
     """
@@ -188,12 +103,6 @@ def auto_adjust_context_window(config_path: str, model_id: str, new_limit: int) 
                 current_limit = 0
 
             if new_limit <= current_limit:
-                return False
-
-            model_name = target_entry.get("model") or cleaned_id
-            provider = target_entry.get("provider", "")
-            max_capacity = get_model_max_context(model_name, provider)
-            if max_capacity is not None and new_limit > max_capacity:
                 return False
 
             target_entry["context_window_tokens"] = new_limit

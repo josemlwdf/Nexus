@@ -5,6 +5,14 @@ import json
 from agent_backend.app.agent import loop
 from agent_backend.app.agent.loop import run_agent_loop
 
+# update_task_context unlocks only after a task tool has returned; resumed
+# conversations that already contain such an outcome start unlocked.
+PRIOR_TASK_OUTCOME = {
+    "role": "system",
+    "system_type": "tool_usage",
+    "events": [{"name": "read_files"}],
+}
+
 def test_five_tool_pipeline_persists_distinct_outcomes_and_keeps_results_for_model(
     monkeypatch,
 ) -> None:
@@ -201,7 +209,7 @@ def test_discovery_reconciles_only_explicit_git_blocker_before_next_request(
     monkeypatch.setattr(loop, "completion", fake_completion)
     run_agent_loop(
         prompt="Inspect available tools",
-        history=[{"role": "user", "content": "Inspect available tools"}],
+        history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "Inspect available tools"}],
         mcp_tools=["invoke_tool"],
         tool_executor=lambda *_: {"capabilities": ["git_management"]},
         task_context={

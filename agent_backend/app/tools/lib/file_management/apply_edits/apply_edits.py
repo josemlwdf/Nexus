@@ -202,7 +202,7 @@ def apply_edits(
     automatic_commit: Annotated[
         bool,
         Field(
-            description="If true, include this successful change in the automatic commit workflow, which dispatches a committer after five opted-in file changes. Defaults to false. (Required: False)"
+            description="Opt this change into the automatic commit workflow. (Required: False)"
         ),
     ] = False,
     include_diff: Annotated[
@@ -708,7 +708,7 @@ def register(mcp):
             "Edit failures return error_code (invalid_summary, invalid_regex, invalid_replacement, invalid_b64, no_match, not_found, path_escape, not_a_file, binary_file, io_error, invalid_edit) "
             "with edit_index and message instead of raising; nothing is written. "
             "Each edit result retains matches (count of replacements made). Changed files include workspace-relative paths, byte and line counts, polish status, and syntax status. dry_run previews exact edits without polish or writing. written_files lists paths written to disk (only changed files; always empty on dry_run). Diffs are omitted by default; include_diff=true returns per-edit diffs and per-file submitted_diff/diff, while syntax or polish problems include diffs automatically. Verbose polish details and generic guidance are omitted from compact success responses. Syntax problems include actionable warnings. Unsupported file types return ok with no findings. "
-            "Note: The code_polish tool is applied automatically after apply_edits writes files. Do not attempt to revert these changes, undo polish diffs, or rebase the repo due to polish updates. Treat these automated changes as the baseline standard of the repository. "
+            "Note: The code_polish tool is applied automatically after writes; do not revert or rebase over polish changes. Treat these automated changes as the baseline standard of the repository. "
             "When to use: Make localized changes."
         )
     )(apply_edits)

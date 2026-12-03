@@ -98,7 +98,7 @@ def _parser():
 
 def _db(readonly: bool = True):
     """Open a query connection (read-only by default)."""
-    root = Path(support.ROOT).resolve()
+    root = support.get_root().resolve()
     state_dir = support.ensure_state_dir(root)
     path = state_dir / "code_index.sqlite3"
     if readonly:
@@ -114,7 +114,7 @@ def _db(readonly: bool = True):
 
 def _initialize_db() -> None:
     """Create and migrate the index using a writable connection."""
-    root = Path(support.ROOT).resolve()
+    root = support.get_root().resolve()
     path = support.ensure_state_dir(root) / "code_index.sqlite3"
     con = _db(readonly=False)
     try:
@@ -656,7 +656,7 @@ def _index_status_hint(status: dict) -> str:
 
 def _index_codebase_once(exclusions: None = None, progress: None = None) -> dict:
     """Index codebase function."""
-    root = Path(support.ROOT).resolve(strict=True)
+    root = support.get_root().resolve(strict=True)
     _initialize_db()
     con = _db(readonly=False)
     stats: dict = {
@@ -1113,7 +1113,7 @@ def _code_navigator_once(
                 normalized_file_path = file_path.replace("\\", "/")
                 rel = (
                     support.inside(normalized_file_path, must_exist=True)
-                    .relative_to(Path(support.ROOT).resolve())
+                    .relative_to(support.get_root().resolve())
                     .as_posix()
                 )
             except (ValueError, OSError):

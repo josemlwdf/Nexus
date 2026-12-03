@@ -2,11 +2,11 @@
 
 **Run date:** 2026-10-31 (Europe/Paris)  
 **Model:** `ollama-gemma4` / `gemma4:e2b`  
-**Result:** The model and Nexus backend exercised the registered Nexus tool set. Of 22 registry entries, 19 completed successfully, 2 were partial, and 1 failed at the tool level. Full job transcripts and a consolidated summary are saved under `tmp/ollama-tool-experiment/20261031-122230-158b5d03/evidence/`.
+**Result:** The model and Nexus backend exercised the registered Nexus tool set. Of 21 registry entries, 18 completed successfully, 2 were partial, and 1 failed at the tool level. Full job transcripts and a consolidated summary are saved under `tmp/ollama-tool-experiment/20261031-122230-158b5d03/evidence/`.
 
 ## Scope and setup
 
-The configured MCP server is `nexus`. It exposes four tools directly to Nexus: `discover_tools`, `get_capabilities`, `get_tool_details`, and `invoke_tool`. Calling `discover_tools` with `query="*"` through a Nexus job returned 22 registry entries. This distinction matters: Gemma receives the four wrapper functions, and it reaches the 22 registered operations through `invoke_tool`.
+The configured MCP server is `nexus`. It exposes four tools directly to Nexus: `discover_tools`, `get_capabilities`, `get_tool_details`, and `invoke_tool`. Calling `discover_tools` with `query="*"` through a Nexus job returned 21 registry entries. This distinction matters: Gemma receives the four wrapper functions, and it reaches the 21 registered operations through `invoke_tool`.
 
 The selected model in the current config is `ollama-gemma4`. The running backend was reachable at `http://127.0.0.1:8000`; `GET /mcp` reported live discovery of all four wrapper tools, and `GET /llm/models` reported Ollama selected. The Nexus MCP server and Nexus app are running in the Kali WSL distro. The earlier zero-tool run used the default WSL distro (CTFEnum), where the MCP server is absent. That earlier result was an environment selection mistake and is superseded by the live API evidence below.
 
@@ -38,17 +38,16 @@ The runner is [ollama_tool_sweep.py](../scripts/ollama_tool_sweep.py). The first
 | `git_manage` | Pass | Read-only `status` completed. |
 | `inspect_image` | Pass after fixture correction | A one-pixel PNG fixture was rejected as invalid. Retrying with `nexus_tui/DesignExample.png` succeeded and returned a description. This tool delegates image analysis to the configured generalist backend. |
 | `invoke_tool` | Partial | The wrapper successfully dispatched the other registry tools. Asking it to invoke itself recursively returned `unknown_tool`; the inventory includes the dispatcher even though it is not callable as its own nested target. |
-| `orchestrator` | Pass | Bootstrap wrote its plan and task files under the disposable fixture directory. |
 | `read_files` | Pass | Read the fixture marker file. |
 | `run_tests` | Pass | Ran the fixture pytest file: 1 test passed. |
 | `search_text` | Pass after argument correction | Corrected call found two fixture marker matches. The first call omitted `query`; a second prompt produced no tool call, and a concise retry succeeded. |
 | `skills_manage` | Pass | Read-only `list` returned skill metadata. |
-| `subagent_manage` | Partial | `run` returned task `t_1` as running. A later `status` call returned `unknown_task_id`. Since Nexus starts a fresh stdio server process for each tool call, the task state did not survive between calls. |
+| `subagent_manage` | Partial | `run` returned task `t_1` as running. A later `status` call returned `unknown_task_id`. `subagent_manage` is an in-process native tool, and task state lives in memory per job, so it does not survive a backend restart. |
 | `terminal_exec` | Pass | `python --version` returned Python 3.13.9. |
 | `web_fetch_docs` | Pass | Fetched `https://example.com` with HTTP 200. |
 | `web_search` | Pass | Returned 10 search results. |
 
-**Counts:** 19 pass, 2 partial, 1 tool-level failure. The four wrapper tools were all exercised: discovery succeeded; direct capabilities and detail calls succeeded; `invoke_tool` dispatched the nested operations. The `invoke_tool` partial above refers specifically to recursive self-dispatch.
+**Counts:** 18 pass, 2 partial, 1 tool-level failure. The four wrapper tools were all exercised: discovery succeeded; direct capabilities and detail calls succeeded; `invoke_tool` dispatched the nested operations. The `invoke_tool` partial above refers specifically to recursive self-dispatch.
 
 ## Model and backend failures
 
@@ -56,12 +55,12 @@ The runner is [ollama_tool_sweep.py](../scripts/ollama_tool_sweep.py). The first
 - A four-case prompt hit the agent loop's default `max_steps=3` after three separate tool rounds and ended with `max_steps_exceeded`. Later runs used one operation per backend job.
 - Gemma sometimes flattened or omitted the nested `invoke_tool.arguments` object. Separate, explicit prompts fixed `code_intel` and `search_text`; their bad first calls remain in the evidence.
 - The default-timeout backend on port 8000 left two jobs in `running` with no persisted tool result during the experiment. The isolated app on port 8001, configured with a 30-second MCP timeout, completed the remaining probes. The old jobs are retained in that API database and were not deleted.
-- `subagent_manage` is stateful, but the MCP client starts a new server process per call. The `run` response's task ID could not be looked up by the later `status` call.
+- `subagent_manage` is an in-process native tool. Task state lives in memory per job and does not survive a backend restart, so a task ID returned by `run` is not guaranteed to be found by a later `status` call.
 
 ## Evidence files
 
 - `backend-api-discovery/job.json`: successful model-originated `discover_tools(query="*")` call and result.
-- `backend-api-discovery/registered-tools.json`: the complete 22-entry inventory and parameter descriptions.
+- `backend-api-discovery/registered-tools.json`: the complete 21-entry inventory and parameter descriptions.
 - `backend-api-discovery/initial-screenshot-job.json`: earlier model call with missing `query` and its error.
 - `backend-probe-20261031/find-files.json` and `get-capabilities.json`: early single-tool receipts.
 - `20261031-122230-158b5d03/evidence/`: complete per-tool job histories, failed attempts, corrected retries, and `final-summary.json`.

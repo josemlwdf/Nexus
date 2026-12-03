@@ -11,6 +11,7 @@ import pytest
 
 from agent_backend.app.agent import context_recovery
 from agent_backend.app.agent.context_recovery import apply_middle_out_stripping
+from agent_backend.app.agent.context import estimate_tokens
 from agent_backend.app.agent.loop import (
     CONTEXT_LIMIT_ERROR,
     _messages_within_context_limit,
@@ -79,9 +80,10 @@ class TestConfigErrorHandling:
                 model_id="gpt-4o",
             )
 
-        assert any("Config file not found" in rec.message for rec in caplog.records)
+        # Config is not consulted during recovery (limits are the caller's
+        # configured value); the request is simply pruned to fit.
         assert isinstance(result, list)
-        assert len(result) == 2
+        assert estimate_tokens(result, model="gpt-4o") <= 1500
 
     def test_corrupted_json_config_logs_error_and_uses_safe_defaults(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -104,11 +106,8 @@ class TestConfigErrorHandling:
                 model_id="gpt-4o",
             )
 
-        assert any(
-            "Corrupted or invalid config JSON" in rec.message for rec in caplog.records
-        )
         assert isinstance(result, list)
-        assert len(result) == 2
+        assert estimate_tokens(result, model="gpt-4o") <= 1500
 
     def test_non_dict_json_config_logs_error_and_uses_safe_defaults(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -131,10 +130,8 @@ class TestConfigErrorHandling:
                 model_id="gpt-4o",
             )
 
-        assert any(
-            "Corrupted or invalid config JSON" in rec.message for rec in caplog.records
-        )
         assert isinstance(result, list)
+        assert estimate_tokens(result, model="gpt-4o") <= 1500
 
     def test_unknown_model_skips_config_adjustment_and_strips(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -171,11 +168,6 @@ class TestConfigErrorHandling:
                 model_id="custom-unknown-llm",
             )
 
-        assert any(
-            "Unknown model" in rec.message
-            and "skipping config adjustment" in rec.message
-            for rec in caplog.records
-        )
         assert isinstance(result, list)
         # Config must remain unchanged at 1500
         persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -223,10 +215,10 @@ class TestStrippingFailureHandling:
 
         err_msg = str(exc_info.value)
         assert CONTEXT_LIMIT_ERROR in err_msg
-        assert "upgrading to a model with a larger context window" in err_msg
+        assert "config.json" in err_msg
+        # All recovery strategies (middle-out + emergency truncation) exhausted.
         assert any(
-            "Middle-out stripping failed to reduce context below limit" in rec.message
-            for rec in caplog.records
+            "Context recovery failed" in rec.message for rec in caplog.records
         )
 
     def test_stripping_exception_logs_error_and_raises_enhanced_value_error(
@@ -260,7 +252,7 @@ class TestStrippingFailureHandling:
         err_msg = str(exc_info.value)
         assert CONTEXT_LIMIT_ERROR in err_msg
         assert "unexpected stripping crash" in err_msg
-        assert "upgrading to a model with a larger context window" in err_msg
+        assert "config.json" in err_msg
         assert any(
             "Middle-out stripping encountered an error" in rec.message
             for rec in caplog.records
@@ -387,10 +379,13 @@ class TestSummaryFailureAndLogging:
             )
 
         log_messages: list = [rec.message for rec in caplog.records]
-        assert any(
-            "Attempting to auto-adjust context window" in m for m in log_messages
-        )
-        assert any("Successfully adjusted context window" in m for m in log_messages)
+        # Recovery logs its strategy progression but NEVER auto-adjusts the
+        # configured limit (config.json is the source of truth).
+        assert any("Context window limit exceeded" in m for m in log_messages)
+        assert not any("auto-adjust context window" in m for m in log_messages)
+        # The configured limit is unchanged after recovery.
+        persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert persisted["llm"][0]["context_window_tokens"] == 2000
 
 class TestCompactionProviderFailureLogging:
     """Tests that compaction provider failures are logged, not silently swallowed."""

@@ -24,8 +24,10 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_configured_openrouter_model_calls_list_dir(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     config_path = Path(os.getenv("NEXUS_CONFIG_PATH", root / "config.json"))
+    if not config_path.exists():
+        pytest.skip(f"config file not present: {config_path}")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     matches = [
         item

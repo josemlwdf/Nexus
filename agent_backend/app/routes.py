@@ -11,11 +11,11 @@ from pathlib import Path
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from .agent.mcp_client import MCPClientManager
+from .agent.modes import is_valid_mode
 from .agent.native_tool_registry import NATIVE_TOOL_REGISTRY
 from .config import RuntimeConfig
 from .database import (
     cancel_pending_question,
-    classify_and_maybe_start_task,
     create_job,
     delete_all_jobs,
     delete_job,
@@ -23,6 +23,7 @@ from .database import (
     list_jobs,
     retry_failed_job,
     retry_on_lock,
+    start_task_episode,
     submit_human_response,
     update_job_mode,
     update_session_context,
@@ -30,6 +31,38 @@ from .database import (
 )
 from .provider_logging import sanitize_provider_error
 from .worker import BACKEND_LOG, JobWorkerManager
+
+def _compile_initial_prompt(
+    prompt: str, *, mode: str, providers: list[dict[str, Any]] | None
+) -> dict[str, Any] | None:
+    """Compile the first user turn before the job is created.
+
+    Returns ``None`` when the turn is conversational or the compiler cannot be
+    reached; the job then starts from the deterministic contract derived from
+    the prompt and the worker attaches a snapshot on its first pass.
+    """
+    if mode != "agent":
+        return None
+    from .agent.task_intake import (
+        IntakeError,
+        compile_intake,
+        is_greeting,
+        is_simple_task,
+        merge_spec,
+    )
+
+    if is_greeting(prompt) or is_simple_task(prompt):
+        return None
+    try:
+        spec = compile_intake(message=prompt, providers=providers)
+    except IntakeError:
+        return None
+    if spec.intent in {"chat", "continue_task", "cancel_task"}:
+        return None
+    merged = merge_spec({}, spec, version=1)
+    merged["intent"] = "new_task"
+    return merged
+
 
 def _append_prompt_history(workspace_root: str, prompt: str, job_id: str) -> None:
     """Append prompt to .nexus/prompt_history.json, keeping the last 20 entries.
@@ -98,8 +131,6 @@ def _serialize_job(job: dict) -> dict:
     return {
         "id": job["id"],
         "status": job["status"],
-        "parent_status": job.get("parent_status", "active"),
-        "outstanding_jobs": job.get("outstanding_jobs", []),
         "prompt": job["prompt"],
         "thinking_level": job.get("thinking_level"),
         "mode": job.get("mode", "agent"),
@@ -354,9 +385,9 @@ def create_blueprint(
             ), 400
 
         mode = body.get("mode", "agent")
-        if not isinstance(mode, str) or mode not in {"agent", "multiagent", "plan"}:
+        if not is_valid_mode(mode):
             return jsonify(
-                {"error": "'mode' must be one of: agent, multiagent, plan."}
+                {"error": "'mode' must be one of: agent, plan."}
             ), 400
 
         workspace_root = body.get("working_directory") or os.environ.get("NEXUS_DEFAULT_WORKSPACE_ROOT", "/")
@@ -372,12 +403,19 @@ def create_blueprint(
                 {"error": "'working_directory' must be an existing directory."}
             ), 400
         workspace_root = str(Path(workspace_root).resolve())
+        compiled_state = _compile_initial_prompt(
+            prompt,
+            mode=mode,
+            providers=runtime_config.llm_providers,
+        )
+
         job = create_job(
             db_path,
             prompt=prompt,
             thinking_level=thinking_level,
             workspace_root=workspace_root,
             mode=mode,
+            compiled_state=compiled_state,
         )
         session_dir, context_file, context_text = _init_session_workspace(
             workspace_root, job["id"], prompt
@@ -423,9 +461,9 @@ def create_blueprint(
         if not isinstance(body, dict):
             return jsonify({"error": "Request body must be a JSON object."}), 400
         mode = body.get("mode")
-        if not isinstance(mode, str) or mode not in {"agent", "multiagent", "plan"}:
+        if not is_valid_mode(mode):
             return jsonify(
-                {"error": "'mode' must be one of: agent, multiagent, plan."}
+                {"error": "'mode' must be one of: agent, plan."}
             ), 400
         job = update_job_mode(db_path, job_id, mode)
         if not job:
@@ -433,36 +471,19 @@ def create_blueprint(
         return jsonify(_serialize_job(job)), 200
 
     @bp.post("/jobs/<job_id>/cancel")
-    @retry_on_lock
     def cancel_job_endpoint(job_id: str) -> tuple:
-        """Request cooperative cancellation of a queued or running job.
+        """Stop a job immediately and kill everything it is running.
 
-        Cancel operations use PRIORITY_STOP (highest priority) in the database queue
-        to ensure near-instantaneous response to user stop requests.
+        The job row is written ``cancelled`` synchronously (see
+        ``update_job_cancelled_direct``), so the response reflects the stop
+        without waiting for the worker loop or the database queue.
         """
-        try:
-            if not worker_manager.cancel_job(job_id):
-                job = get_job(db_path, job_id)
-                if job is None:
-                    return jsonify({"error": "job_not_found"}), 404
-                return jsonify({"error": "job_not_running"}), 409
-            job = get_job(db_path, job_id)
-            return jsonify(_serialize_job(job)), 200
-        except sqlite3.OperationalError as exc:
-            if "database is locked" in str(exc).lower():
-                BACKEND_LOG.warning(
-                    "Database lock contention on cancel for job %s: %s", job_id, exc
-                )
-                return (
-                    jsonify(
-                        {
-                            "error": "Database temporarily unavailable due to high load",
-                            "retry_after": 5,
-                        }
-                    ),
-                    503,
-                )
-            raise
+        if not worker_manager.cancel_job(job_id):
+            return jsonify({"error": "job_not_found"}), 404
+        job = get_job(db_path, job_id)
+        if job is None:
+            return jsonify({"error": "job_not_found"}), 404
+        return jsonify(_serialize_job(job)), 200
 
     @bp.get("/jobs/<job_id>/progress")
     def job_progress_endpoint(job_id: str) -> Response | tuple:
@@ -512,58 +533,74 @@ def create_blueprint(
         if not response_text or not isinstance(response_text, str):
             return jsonify({"error": "'response' (string) is required."}), 400
 
-        # Classify at ingress so a running worker sees the new episode before
-        # it builds its next model request. Ambiguous or failed classification
-        # preserves the active task and the response is still queued below.
-        from .agent.goals import classify_task_turn
+        # Compile at ingress so a running worker sees the new specification
+        # before it builds its next model request.  Compilation happens before
+        # the database write, never under the steering lock.
+        from .agent.task_intake import (
+            IntakeDecision,
+            TaskSpec,
+            evaluate_turn,
+            is_short_followup,
+            normalize_compiled_state,
+        )
 
-        # Capture the classification result once so both new_task and
-        # requires_verification can be used consistently in this loop.
-        # Default requires_verification=True (safe: don't silently drop requirements).
-        _classification: dict = {"new_task": False, "requires_verification": True}
+        _classification: dict = {"requires_verification": True, "intent": ""}
 
         while True:
             current = get_job(db_path, job_id)
             if not current:
                 return jsonify({"error": "job_not_found"}), 404
             classified_task_id = (current.get("active_task") or {}).get("id")
-            history_start = len(current.get("history") or [])
-            switched: bool = False
-            try:
-
-                def _classifier(objective: str, message: str) -> dict:
-                    """Classifier function."""
-                    try:
-                        result = classify_task_turn(
-                            model=worker_manager.llm_model,
-                            provider=worker_manager.llm_provider,
-                            objective=objective,
-                            message=message,
-                        )
-                    except Exception:
-                        # Classifier unavailable: preserve existing task objective.
-                        _classification["requires_verification"] = False
-                        raise
-                    # Capture the full result for use below.
-                    # Handle both dict (new classifier) and bool (monkeypatched tests).
-                    if isinstance(result, dict):
-                        _classification.update(result)
-                    else:
-                        _classification["new_task"] = bool(result)
-                        # Legacy bool classifier: assume substantive.
-                        _classification["requires_verification"] = True
-                    return result
-
-                switched = classify_and_maybe_start_task(
-                    db_path,
-                    job_id,
-                    response_text,
-                    _classifier,
-                    history_start_index=history_start,
+            active = current.get("active_task") or {}
+            current_state = normalize_compiled_state(active.get("compiled_state") or {})
+            # A new episode is a new specification, so those turns are always
+            # compiled; other turns only compile when they add actionable work.
+            if current.get("status") == "running" and is_short_followup(response_text):
+                decision = IntakeDecision(
+                    spec=TaskSpec(
+                        intent="continue_task",
+                        goal=str(current_state.get("goal") or ""),
+                    ),
+                    requires_verification=True,
+                    compiled=False,
                 )
-            except Exception:
-                # Failed classification must not consume or lose the user response.
-                pass
+            else:
+                decision = evaluate_turn(
+                    response_text,
+                    current_state=current_state,
+                    providers=runtime_config.llm_providers,
+                    running=current.get("status") == "running",
+                    history_tail=[
+                        str(m.get("content") or "")
+                        for m in (current.get("history") or [])
+                        if isinstance(m, dict) and m.get("role") == "user"
+                    ][-4:],
+                    idle=current.get("status") in {
+                        "completed",
+                        "failed",
+                        "blocked",
+                        "cancelled",
+                        "awaiting_input",
+                    },
+                )
+            _classification["requires_verification"] = decision.requires_verification
+            _classification["intent"] = decision.spec.intent if decision.spec else ""
+            switched: bool = False
+            if decision.spec is not None and decision.spec.intent == "new_task":
+                from .agent.task_intake import merge_spec
+
+                objective = decision.spec.goal or response_text.strip()
+                switched = (
+                    start_task_episode(
+                        db_path,
+                        job_id,
+                        objective,
+                        len(current.get("history") or []),
+                        expected_task_id=classified_task_id,
+                        compiled_state=merge_spec({}, decision.spec, version=1),
+                    )
+                    is not None
+                )
             current = get_job(db_path, job_id)
             if not current:
                 return jsonify({"error": "job_not_found"}), 404
@@ -572,7 +609,9 @@ def create_blueprint(
                 continue
             if (
                 switched
-                and (current.get("active_task") or {}).get("objective") != response_text
+                and (current.get("active_task") or {}).get("objective") != (
+                    (decision.spec.goal if decision.spec else response_text).strip()
+                )
             ):
                 continue
             try:
@@ -586,8 +625,8 @@ def create_blueprint(
                 break
             except ValueError as exc:
                 if str(exc) == "active_task_changed":
-                    # A competing response switched the task after classification.
-                    # Reclassify this response against that now active task.
+                    # A competing response switched the task after compilation.
+                    # Recompile this response against that now active task.
                     continue
                 if str(exc) == "job_not_resumable":
                     return jsonify({"error": "job_not_resumable"}), 409
@@ -597,8 +636,22 @@ def create_blueprint(
             return jsonify({"error": "job_not_found"}), 404
 
         steering_queued = updated_job.get("status") == "running"
+        if decision.spec is not None and decision.mutates_spec and not switched:
+            from .database import update_compiled_turn
+
+            update_compiled_turn(
+                db_path,
+                job_id,
+                decision.spec,
+                expected_task_id=task_id,
+                expected_version=int(current_state.get("version") or 0),
+                running=steering_queued,
+                message=response_text,
+                current_state=current_state,
+            )
         if not steering_queued:
             worker_manager.enqueue(job_id)
+        updated_job = get_job(db_path, job_id) or updated_job
         response_payload = _serialize_job(updated_job)
         if steering_queued:
             response_payload["steering_queued"] = True

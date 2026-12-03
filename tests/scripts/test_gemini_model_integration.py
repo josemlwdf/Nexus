@@ -32,12 +32,14 @@ pytestmark = pytest.mark.skipif(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_PATH = Path(os.getenv("NEXUS_CONFIG_PATH", str(_ROOT / "config.json")))
 
 
 def _load_gemini_entry() -> dict:
     """Return the first llm entry whose model name contains 'gemini'."""
+    if not _CONFIG_PATH.exists():
+        pytest.skip(f"config file not present: {_CONFIG_PATH}")
     config = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
     providers = config.get("llm", [])
     for entry in providers:

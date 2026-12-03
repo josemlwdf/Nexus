@@ -20,12 +20,11 @@ def create_app() -> Flask:
     from .agent.mcp_client import MCPClientManager
     from .config import load_runtime_config
     from .database import (
-        delete_orphaned_subagent_jobs,
         init_database_queue,
         init_db,
         shutdown_database_queue,
     )
-    from .prompts import load_agent_prompts
+    from .prompts import load_agent_prompts, load_tool_instruction_modules
     from .routes import create_blueprint
     from .worker import BACKEND_LOG, JobWorkerManager, configure_logging
 
@@ -90,6 +89,7 @@ def create_app() -> Flask:
     configure_logging(config_path)
     runtime_config = load_runtime_config(config_path)
     agent_prompts = load_agent_prompts(config_path)
+    tool_instruction_modules = load_tool_instruction_modules(config_path)
 
     db_path = os.getenv("AGENT_DB_PATH", runtime_config.db_path)
     worker_count = int(
@@ -106,40 +106,6 @@ def create_app() -> Flask:
 
     init_db(db_path)
     init_database_queue(db_path)
-
-    cleanup_interval_raw = os.getenv("AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS", "3600")
-    try:
-        cleanup_interval = max(1.0, float(cleanup_interval_raw))
-    except ValueError:
-        logging.getLogger(__name__).warning(
-            "Invalid AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS; using 3600 seconds"
-        )
-        cleanup_interval: float = 3600.0
-
-    cleanup_stop = threading.Event()
-
-    def cleanup_orphaned_subagents() -> None:
-        """Cleanup orphaned subagents function."""
-        while not cleanup_stop.is_set():
-            try:
-                removed = delete_orphaned_subagent_jobs(db_path)
-                if removed:
-                    logging.getLogger(__name__).info(
-                        "Removed %d orphaned subagent conversation(s)", len(removed)
-                    )
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "Periodic orphaned subagent cleanup failed"
-                )
-            if cleanup_stop.wait(cleanup_interval):
-                return
-
-    cleanup_thread = threading.Thread(
-        target=cleanup_orphaned_subagents,
-        name="orphaned-subagent-cleanup",
-        daemon=True,
-    )
-    cleanup_thread.start()
 
     mcp_client = MCPClientManager()
     # MCP stdio discovery may start package managers or wait on remote servers.
@@ -170,6 +136,7 @@ def create_app() -> Flask:
         compaction_trigger_ratio=runtime_config.compaction_trigger_ratio,
         overflow_compaction_retries=runtime_config.overflow_compaction_retries,
         agent_prompts=agent_prompts,
+        tool_instruction_modules=tool_instruction_modules,
     )
     worker_manager.start()
     # Werkzeug starts the app twice in debug mode; only its serving child owns workers.
@@ -193,8 +160,6 @@ def create_app() -> Flask:
         "mcp_client": mcp_client,
         "runtime_config": runtime_config,
         "config_path": config_path,
-        "orphan_cleanup_thread": cleanup_thread,
-        "orphan_cleanup_stop": cleanup_stop,
     }
 
     @app.get("/health")
@@ -217,6 +182,5 @@ def create_app() -> Flask:
         return health_data, 200
 
     atexit.register(worker_manager.stop)
-    atexit.register(cleanup_stop.set)
     atexit.register(shutdown_database_queue)
     return app

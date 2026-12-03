@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
 import re
 import threading
-from typing import TYPE_CHECKING, Any, Callable
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from typing import Any, Callable
 
 from ...file_management.apply_edits import apply_edits
 from ...code_analysis.code_polish import code_polish
@@ -22,9 +19,6 @@ from ...build_test.run_tests import run_tests
 from .. import project_logs
 from ...git_management.git_manage import git_manage
 from .roles import Role
-
-if TYPE_CHECKING:
-    from .continue_config import ContinueModel
 
 ToolFn = Callable[..., dict]
 SamplingFn = Callable[[str, list[dict[str, str]], int], str]
@@ -47,9 +41,9 @@ _TOOL_ACCESS_DENIAL_PHRASES: tuple[str, ...] = (
 
 def _call_subagent_tool(name: str, args: dict[str, Any]) -> dict:
     """Call subagent tool function."""
-    from . import tools
+    from . import runtime
 
-    return getattr(tools, name)(**args)
+    return getattr(runtime, name)(**args)
 
 
 def _tool_subagent_status(**args) -> dict:
@@ -96,26 +90,6 @@ _JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _FUNCTION_CALL_BLOCK = re.compile(
     r"<function_calls>\s*(.*?)\s*</function_calls>", re.DOTALL | re.IGNORECASE
 )
-
-
-def _strip_text(value: Any) -> str:
-    """Strip text function."""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        out: list = []
-        for item in value:
-            if isinstance(item, dict):
-                if isinstance(item.get("text"), str):
-                    out.append(item["text"])
-                elif isinstance(item.get("content"), str):
-                    out.append(item["content"])
-            elif isinstance(item, str):
-                out.append(item)
-        return "\n".join(part for part in out if part)
-    if value is None:
-        return ""
-    return str(value)
 
 
 def _parse_json_action(text: str) -> dict[str, Any]:
@@ -208,166 +182,6 @@ def _looks_like_tool_access_denial(text: str) -> bool:
     return any(phrase in lowered for phrase in _TOOL_ACCESS_DENIAL_PHRASES)
 
 
-def _post_json(
-    url: str,
-    payload: dict[str, Any],
-    headers: dict[str, str],
-    timeout: float = 35.0,
-    secrets: Any = (),
-) -> dict[str, Any]:
-    """Post json function."""
-    body = json.dumps(payload).encode("utf-8")
-    hidden: list = [*secrets, *headers.values()]
-    req = Request(url, data=body, method="POST")
-    for key, value in headers.items():
-        req.add_header(key, value)
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urlopen(req, timeout=timeout) as resp:
-            text = resp.read().decode("utf-8", "replace")
-    except HTTPError as exc:
-        details = exc.read().decode("utf-8", "replace") if hasattr(exc, "read") else ""
-        raise RuntimeError(
-            _redact(f"HTTP {exc.code} from backend: {details[:300]}", hidden)
-        ) from None
-    except URLError as exc:
-        raise RuntimeError(
-            _redact(f"Backend connection failed: {exc}", hidden)
-        ) from None
-
-    try:
-        return json.loads(text)
-    except ValueError:
-        raise RuntimeError("Backend returned non-JSON response") from None
-
-
-CONTINUE_OPENAI_COMPATIBLE_BASES: dict[str, str] = {
-    "openai": "https://api.openai.com/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
-    "deepseek": "https://api.deepseek.com/v1",
-    "mistral": "https://api.mistral.ai/v1",
-    "groq": "https://api.groq.com/openai/v1",
-    "together": "https://api.together.xyz/v1",
-    "lmstudio": "http://127.0.0.1:1234/v1",
-    "ollama": "http://127.0.0.1:11434/v1",
-}
-
-
-def continue_provider_supported(provider: str) -> bool:
-    """Continue provider supported function."""
-    return provider in CONTINUE_OPENAI_COMPATIBLE_BASES or provider == "anthropic"
-
-
-def _has_header(headers: dict[str, str], name: str) -> bool:
-    """Has header function."""
-    return any(key.lower() == name for key in headers)
-
-
-def _complete_openai_compatible(
-    base_url: str,
-    model: str,
-    api_key: str | None,
-    system_prompt: str,
-    messages: list[dict[str, str]],
-    max_tokens: int,
-    *,
-    headers: dict[str, str] | None = None,
-    timeout: float | None = None,
-) -> str:
-    """Complete openai compatible function."""
-    prompt_messages = [{"role": "system", "content": system_prompt}] + messages
-    payload: dict = {
-        "model": model,
-        "messages": prompt_messages,
-        "temperature": 0,
-        "max_tokens": max_tokens,
-    }
-    merged = dict(headers or {})
-    if api_key and not _has_header(merged, "authorization"):
-        merged["Authorization"] = f"Bearer {api_key}"
-    base = base_url.rstrip("/")
-    data = _post_json(
-        f"{base}/chat/completions",
-        payload,
-        merged,
-        timeout if timeout is not None else 35.0,
-        [api_key] if api_key else [],
-    )
-    choices = data.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise RuntimeError("OpenAI-compatible backend returned no choices")
-    message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
-    return _strip_text(message.get("content"))
-
-
-def _anthropic_url(base_url: str | None) -> str:
-    """Anthropic url function."""
-    if not base_url:
-        return "https://api.anthropic.com/v1/messages"
-    base = base_url.rstrip("/")
-    return base + ("/messages" if base.endswith("/v1") else "/v1/messages")
-
-
-def _complete_anthropic(
-    api_key: str,
-    system_prompt: str,
-    messages: list[dict[str, str]],
-    max_tokens: int,
-    *,
-    model: str | None = None,
-    base_url: str | None = None,
-    headers: dict[str, str] | None = None,
-    timeout: float | None = None,
-) -> str:
-    """Complete anthropic function."""
-    payload: dict = {
-        "model": model
-        or os.environ.get("SUBAGENT_MODEL_ANTHROPIC", "claude-3-5-haiku-latest"),
-        "max_tokens": max_tokens,
-        "system": system_prompt,
-        "messages": messages,
-    }
-    merged: dict = {
-        k: v
-        for k, v in (headers or {}).items()
-        if k.lower() not in {"authorization", "x-api-key"}
-    }
-    merged["x-api-key"] = api_key
-    merged["anthropic-version"] = "2023-06-01"
-    data = _post_json(
-        _anthropic_url(base_url),
-        payload,
-        merged,
-        timeout if timeout is not None else 35.0,
-        [api_key],
-    )
-    return _strip_text(data.get("content"))
-
-
-def _continue_base_url(provider: str, api_base: str | None) -> str:
-    """Continue base url function."""
-    if not api_base:
-        return CONTINUE_OPENAI_COMPATIBLE_BASES[provider]
-    base = api_base.rstrip("/")
-    if provider in {"ollama", "lmstudio"} and not base.endswith("/v1"):
-        base += "/v1"
-    return base
-
-
-def _default_sampling(
-    system_prompt: str, messages: list[dict[str, str]], max_tokens: int
-) -> str:
-    """Default sampling function."""
-    url = os.environ.get("SUBAGENT_SAMPLING_URL", "").strip()
-    if not url:
-        raise RuntimeError("sampling backend is unavailable in this runtime")
-    model = os.environ.get("SUBAGENT_SAMPLING_MODEL", "sampling-default")
-    key = os.environ.get("SUBAGENT_SAMPLING_API_KEY", "").strip() or None
-    return _complete_openai_compatible(
-        url, model, key, system_prompt, messages, max_tokens
-    )
-
-
 def complete_once(
     backend: str,
     role: Role,
@@ -377,7 +191,6 @@ def complete_once(
     history: list[dict[str, str]],
     *,
     sampling_fn: SamplingFn | None = None,
-    continue_model: "ContinueModel | None" = None,
 ) -> str:
     """Complete once function."""
     ordered_tools = sorted(role.allowed_tools)
@@ -411,65 +224,10 @@ def complete_once(
     max_tokens = max(256, min(role.max_tokens, 4096))
 
     if backend == "sampling":
-        fn = sampling_fn or _default_sampling
+        fn = sampling_fn
+        if fn is None:
+            raise RuntimeError("sampling backend unavailable")
         return fn(system_prompt, history, max_tokens)
-
-    if backend == "local:ollama":
-        model = os.environ.get("SUBAGENT_MODEL_LOCAL", "llama3.1")
-        return _complete_openai_compatible(
-            "http://127.0.0.1:11434/v1", model, None, system_prompt, history, max_tokens
-        )
-
-    if backend.startswith("direct:"):
-        provider = backend.split(":", 1)[1]
-        if provider == "openai":
-            key = os.environ.get("OPENAI_API_KEY", "").strip()
-            if not key:
-                raise RuntimeError("OPENAI_API_KEY is not set")
-            model = os.environ.get("SUBAGENT_MODEL_OPENAI", "gpt-4o-mini")
-            return _complete_openai_compatible(
-                "https://api.openai.com/v1",
-                model,
-                key,
-                system_prompt,
-                history,
-                max_tokens,
-            )
-        if provider == "anthropic":
-            key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-            if not key:
-                raise RuntimeError("ANTHROPIC_API_KEY is not set")
-            return _complete_anthropic(key, system_prompt, history, max_tokens)
-        raise RuntimeError(f"Unsupported direct provider: {provider}")
-
-    if backend.startswith("continue:"):
-        if continue_model is None:
-            raise RuntimeError("continue backend requires a resolved model")
-        provider = continue_model.provider
-        if not continue_provider_supported(provider):
-            raise RuntimeError(f"Unsupported continue provider: {provider}")
-        limit = max_tokens
-        if continue_model.max_tokens:
-            limit = min(max_tokens, continue_model.max_tokens)
-        if provider == "anthropic":
-            return _complete_anthropic(
-                continue_model.api_key or "",
-                system_prompt,
-                history,
-                limit,
-                model=continue_model.model,
-                base_url=continue_model.api_base,
-                headers=continue_model.headers,
-            )
-        return _complete_openai_compatible(
-            _continue_base_url(provider, continue_model.api_base),
-            continue_model.model,
-            continue_model.api_key,
-            system_prompt,
-            history,
-            limit,
-            headers=continue_model.headers,
-        )
 
     raise RuntimeError(f"Unsupported subagent backend: {backend}")
 
@@ -501,16 +259,26 @@ def _call_tool_in_thread(
     deadline: float = 60.0,
 ) -> dict:
     """Run a tool callable in a daemon thread as a fallback for in-process tools."""
+    from ..... import job_runtime
+
     box: dict[str, Any] = {}
 
     def target() -> None:
         """Target function."""
+        job_id = job_runtime.current_job()
+        if job_id is not None:
+            # Daemon threads do not inherit contextvars; without this a stop
+            # could not reap a process this tool spawns.
+            job_runtime.bind_thread(job_id)
         try:
             result = fn(**args)
         except Exception as exc:  # noqa: BLE001
             box["result"] = {"error": str(exc)}
         else:
             box["result"] = result
+        finally:
+            if job_id is not None:
+                job_runtime.unbind_thread()
 
     thread = threading.Thread(target=target, daemon=True)
     thread.start()
@@ -575,9 +343,9 @@ def run_loop(
     deliverable: str | None,
     *,
     sampling_fn: SamplingFn | None = None,
-    continue_model: "ContinueModel | None" = None,
     cancel_event: Any = None,
     on_progress: Callable[[int, int], None] | None = None,
+    inbox_drainer: Callable[[], list[dict]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     """Run loop function."""
     history: list[dict[str, str]] = []
@@ -588,6 +356,19 @@ def run_loop(
 
     for turn in range(1, role.max_turns + 1):
         _check_cancel(cancel_event)
+        if history and inbox_drainer is not None:
+            for item in inbox_drainer():
+                text = item.get("message") if isinstance(item, dict) else None
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                history.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Parent update: {text}\nContinue. Return JSON only."
+                        ),
+                    }
+                )
         _history_for_log = history[-10:] if len(history) > 10 else history
         project_logs.log_subagent_loop_event(
             "request",
@@ -610,7 +391,6 @@ def run_loop(
             deliverable,
             history,
             sampling_fn=sampling_fn,
-            continue_model=continue_model,
         )
         _check_cancel(cancel_event)
         project_logs.log_subagent_loop_event(
@@ -671,7 +451,7 @@ def run_loop(
             else:
                 tool_result = _call_tool(tool_fn, call["args"], tool_name=tool_name)
                 if tool_name in {"create_file", "apply_edits", "code_polish"}:
-                    from . import tools as subagent_tools
+                    from . import runtime as subagent_tools
 
                     tool_result = subagent_tools.after_tool_call(
                         tool_name, tool_result, call["args"]

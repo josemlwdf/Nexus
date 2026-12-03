@@ -17,6 +17,7 @@ from .classifier import FileClassification, FileClassifier
 from .exceptions import ValidationError
 from .patterns import match_exclude_pattern
 from .policy_manager import RiskPolicy, get_policy_rules
+from .risk_report import classification_is_content_sensitive, normalize_rel_path
 from .staging_token import StagingToken, compute_tree_hash, get_current_branch
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,10 @@ class StagingOrchestrator:
         self.classifier = classifier
         self.policy = policy
         self.git_binary: str = "git"
+        # Paths explicitly authorized by the caller (content-only findings) and
+        # the subset that was actually used by the last prepare_staging() call.
+        self._authorized_paths: set[str] = set()
+        self.authorized_risky: list[str] = []
 
         if not (self.repo_root / ".git").exists():
             raise ValueError(
@@ -177,8 +182,16 @@ class StagingOrchestrator:
         for fc in classifications:
             cat = fc.category
 
-            # Sensitive files are ALWAYS blocked, regardless of allow_risky
+            # Sensitive files are blocked regardless of allow_risky. The only
+            # exception is a content-only finding explicitly authorized by path
+            # (``allow_risky_paths``, validated against the review ledger by the
+            # caller); filename-sensitive files can never be authorized.
             if cat in rules.block_categories:
+                if normalize_rel_path(fc.path) in self._authorized_paths and classification_is_content_sensitive(fc):
+                    safe.append(fc.path)
+                    self.authorized_risky.append(fc.path)
+                    logger.info("allow_risky_paths: staging reviewed path %r", fc.path)
+                    continue
                 blocked.append(fc)
                 continue
 
@@ -353,6 +366,7 @@ class StagingOrchestrator:
         exclude_paths: list[str] | None = None,
         allow_risky: list[str] | None = None,
         include_paths: list[str] | None = None,
+        authorized_paths: list[str] | None = None,
     ) -> StagingResult:
         """Prepare and optionally execute staged file selection.
 
@@ -365,6 +379,8 @@ class StagingOrchestrator:
                 ``"sensitive"`` is never allowed.
             include_paths: Optional repository-relative paths to classify and stage.
                 When omitted, all changed and untracked paths are considered.
+            authorized_paths: Repository-relative paths whose content-based
+                sensitive finding was reviewed and explicitly authorized.
 
         Returns:
             ``StagingResult`` describing what was (or would be) staged.
@@ -372,6 +388,10 @@ class StagingOrchestrator:
         import time as _time
 
         start = _time.monotonic()
+        self._authorized_paths = {
+            normalize_rel_path(p) for p in (authorized_paths or [])
+        }
+        self.authorized_risky = []
 
         # Read current git state
         git_files = self._read_git_status()

@@ -1,14 +1,17 @@
 """Shared workspace, MCP, and subprocess support."""
 
 from __future__ import annotations
+import contextlib
 import contextvars
 import fnmatch
 import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 import threading
+import types
 import signal
 from collections.abc import Iterator
 from pathlib import Path
@@ -19,7 +22,44 @@ _routed_timeout_ms: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "_routed_timeout_ms", default=None
 )
 
-ROOT = os.environ.get("PWD")
+# The active workspace root is context-local so concurrent jobs (and their
+# in-process tasks/threads) cannot see another job's workspace. Every internal
+# read must go through get_root(); support.ROOT is kept only as a backward
+# compatible view (see the module subclass at the bottom of this file).
+_root_var: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "nexus_workspace_root", default=None
+)
+
+
+def get_root() -> Path:
+    """Return the active workspace root for the current context."""
+    value = _root_var.get()
+    if value is None:
+        return Path(os.environ.get("PWD") or ".").resolve()
+    return value
+
+
+def set_root(root: str | Path) -> Path:
+    """Bind the workspace root for the current context and return it resolved."""
+    p = Path(root).expanduser().resolve()
+    _root_var.set(p)
+    return p
+
+
+@contextlib.contextmanager
+def root_scope(root: str | Path) -> Iterator[Path]:
+    """Temporarily bind the workspace root for the current context.
+
+    Restores the previous context-local root on exit, so nested scopes (e.g. a
+    subagent invoked from within a job) cannot leak their root outward.
+    """
+    token = _root_var.set(Path(root).expanduser().resolve())
+    try:
+        yield get_root()
+    finally:
+        _root_var.reset(token)
+
+
 WORKING_DIRECTORY = ""
 SHELL = os.environ.get("SHELL") or ("powershell.exe" if os.name == "nt" else "/bin/sh")
 SESSION_ID: str | None = None
@@ -50,6 +90,11 @@ GENERATED_DIRS = frozenset(
 # This constant documents the intended deadline for future worker-subprocess
 # isolation; see lib/core/_worker.py for the run_in_worker implementation.
 WORKER_DEADLINE_SECONDS = 30.0
+# Resolved state directories, keyed by (workspace root, session id). Keying the
+# cache prevents one job's state directory from being reused by another
+# workspace's tools; a single dict keeps lookups atomic across threads.
+_STATE_DIRS: dict[tuple[Path, str | None], Path] = {}
+# Backward-compatible view of the most recently resolved state directory.
 STATE_DIR: Path | None = None
 
 def setup_required(
@@ -73,12 +118,10 @@ def setup_required(
 
 def get_state_dir(root: Path | None = None) -> Path:
     """Return the active state directory."""
-    if (
-        (root is None or Path(root or ROOT).resolve() == Path(ROOT).resolve())
-        and STATE_DIR is not None
-        and STATE_DIR.is_dir()
-    ):
-        return STATE_DIR
+    workspace_root = Path(root or get_root()).expanduser().resolve()
+    cached = _STATE_DIRS.get((workspace_root, SESSION_ID))
+    if cached is not None and cached.is_dir():
+        return cached
     return ensure_state_dir(root)
 
 def ensure_state_dir(root: Path | None = None) -> Path:
@@ -88,22 +131,23 @@ def ensure_state_dir(root: Path | None = None) -> Path:
     inside the workspace, keeping all session state co-located with nexus
     session data. Falls back to .nexus/state/ for non-session contexts (e.g.
     the code-index worker).
+
+    The cache is keyed by (workspace root, session id), so a concurrent job's
+    state directory can never be handed to a different workspace.
     """
     global STATE_DIR
-    workspace_root = Path(root or ROOT)
+    workspace_root = Path(root or get_root()).expanduser().resolve()
+    key = (workspace_root, SESSION_ID)
 
-    if (
-        (root is None or workspace_root.resolve() == Path(ROOT).resolve())
-        and STATE_DIR is not None
-        and STATE_DIR.is_dir()
-    ):
+    cached = _STATE_DIRS.get(key)
+    if cached is not None and cached.is_dir():
         try:
-            probe = STATE_DIR / ".probe_write"
+            probe = cached / ".probe_write"
             probe.touch()
             probe.unlink(missing_ok=True)
-            return STATE_DIR
+            return cached
         except (PermissionError, OSError):
-            STATE_DIR = None
+            _STATE_DIRS.pop(key, None)
 
     if SESSION_ID:
         primary = workspace_root / ".nexus" / "sessions" / SESSION_ID
@@ -114,27 +158,31 @@ def ensure_state_dir(root: Path | None = None) -> Path:
     probe = primary / ".probe_write"
     probe.touch()
     probe.unlink(missing_ok=True)
-    if root is None or workspace_root.resolve() == Path(ROOT).resolve():
-        STATE_DIR = primary
+    _STATE_DIRS[key] = primary
+    STATE_DIR = primary
     return primary
 
 def configure(root: str, shell: str | None = None, session_id: str | None = None) -> None:
-    """Configure function."""
-    global ROOT, WORKING_DIRECTORY, SHELL, STATE_DIR, SESSION_ID
-    ROOT = Path(root).expanduser().resolve(strict=True)
-    if not ROOT.is_dir():
-        raise ValueError(f"Workspace root is not a directory: {ROOT}")
-    WORKING_DIRECTORY = ROOT
+    """Bind the workspace root for the current context.
+
+    The state-directory cache is keyed per workspace, so it is left intact:
+    clearing it here would let one job invalidate another job's cached state.
+    """
+    global WORKING_DIRECTORY, SHELL, SESSION_ID
+    resolved = Path(root).expanduser().resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError(f"Workspace root is not a directory: {resolved}")
+    set_root(resolved)
+    WORKING_DIRECTORY = resolved
     if not WORKING_DIRECTORY:
-        raise RuntimeError(f"'pwd' returned no working directory for {ROOT}")
+        raise RuntimeError(f"'pwd' returned no working directory for {resolved}")
     if shell:
         SHELL = shell
     if session_id is not None:
         SESSION_ID = session_id
-    STATE_DIR = None
     # Warn when the workspace root is a home directory or drive root — scanning
     # these trees often causes timeouts in large environments.
-    _warn_high_risk_root(ROOT)
+    _warn_high_risk_root(resolved)
 
 def _warn_high_risk_root(root: Path) -> None:
     """Emit a startup warning when the workspace is a home dir or drive root."""
@@ -168,16 +216,17 @@ def path_escape_message(path: object) -> str:
 
 def inside(path: str | Path, *, must_exist: bool = False) -> Path:
     """Inside function."""
+    root = get_root()
     raw = Path(path).expanduser()
-    candidate = raw if raw.is_absolute() else ROOT / raw
+    candidate = raw if raw.is_absolute() else root / raw
     normalized = Path(os.path.normpath(str(candidate)))
     try:
-        normalized.relative_to(ROOT)
+        normalized.relative_to(root)
     except ValueError:
         raise ValueError(path_escape_message(path))
     p = normalized.resolve(strict=must_exist)
     try:
-        p.relative_to(ROOT)
+        p.relative_to(root)
     except ValueError:
         raise ValueError(path_escape_message(path))
     return p
@@ -323,14 +372,15 @@ def run_process(
     stdin: str | None = None,
     shell_executable: str | None = None,
 ) -> dict:
-    # Resolve at call time: a `cwd=ROOT` default would freeze the import-time value.
+    # Resolve the root at call time: a `cwd=get_root()` default would freeze the
+    # import-time context value.
     """Run process function."""
     # Apply the routed timeout when the caller did not supply an explicit value.
     # Tools without a timeout_ms parameter (e.g. run_tests) benefit automatically.
     routed = _routed_timeout_ms.get()
     if timeout_ms == DEFAULT_TIMEOUT_MS and routed is not None:
         timeout_ms = max(1, min(routed, 600_000))
-    work = inside(ROOT if cwd is None else cwd, must_exist=True)
+    work = inside(get_root() if cwd is None else cwd, must_exist=True)
     if not work.is_dir():
         raise ValueError(f"Working directory is not a directory: {work}")
     if not 1 <= int(timeout_ms) <= 600_000:
@@ -348,6 +398,9 @@ def run_process(
         use_shell: bool = False
     captured: dict = {"stdout": bytearray(), "stderr": bytearray()}
     truncated: dict = {"stdout": False, "stderr": False}
+    from .... import job_runtime
+
+    job_id = job_runtime.current_job()
     try:
         p = subprocess.Popen(
             argv,
@@ -372,6 +425,8 @@ def run_process(
             "timed_out": False,
             "duration_ms": round((time.monotonic() - start) * 1000),
         }
+    if job_id is not None:
+        job_runtime.register_process(job_id, p)
 
     def drain(stream, key) -> None:
         """Drain function."""
@@ -408,21 +463,39 @@ def run_process(
 
     timeout_s = timeout_ms / 1000.0
     timed_out = False
-    try:
-        p.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            if os.name != "nt":
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except (ProcessLookupError, OSError):
+    cancelled = False
+    poll_interval = 0.1
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if p.poll() is not None:
+            break
+        if job_id is not None and job_runtime.is_cancelled(job_id):
+            cancelled = True
+        elif time.monotonic() >= deadline:
+            timed_out = True
+        if cancelled or timed_out:
+            try:
+                if os.name != "nt":
+                    try:
+                        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        p.kill()
+                else:
                     p.kill()
-            else:
-                p.kill()
-        except (ProcessLookupError, OSError):
-            pass
-        p.wait()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            break
+        time.sleep(poll_interval)
+    if job_id is not None:
+        job_runtime.unregister_process(job_id, p)
+    if job_id is not None and not timed_out and job_runtime.is_cancelled(job_id):
+        # kill_job may have reaped the process before this loop observed the
+        # cancel event; report the stop instead of a spurious failure.
+        cancelled = True
 
     t_out.join(timeout=5)
     t_err.join(timeout=5)
@@ -440,6 +513,11 @@ def run_process(
         "timed_out": timed_out,
         "duration_ms": duration_ms,
     }
+    if cancelled:
+        result["cancelled"] = True
+        result["stderr"] = (
+            f"{result['stderr']}\nProcess stopped by user." if result["stderr"] else "Process stopped by user."
+        )
     if truncated["stdout"]:
         result["stdout_truncated"] = True
     if truncated["stderr"]:
@@ -472,7 +550,7 @@ def validate_shell_command(
     command = _split_unquoted_newlines(command)
     tokens = shlex.split(command, posix=(os.name != "nt"))
     if cwd is None:
-        cwd = inside(ROOT)
+        cwd = inside(get_root())
 
     at_command: bool = True
     expect_target: bool = False
@@ -632,7 +710,7 @@ def _check_shell_token(
             if explicit and not command_position:
                 inside(target)
             else:
-                Path(os.path.normpath(str(target))).relative_to(ROOT)
+                Path(os.path.normpath(str(target))).relative_to(get_root())
         except ValueError:
             raise ValueError(
                 f"Command token '{candidate}' looks like a path outside the authorized workspace. If this is not a path (e.g. a division operator), rewrite the command to avoid ambiguity."
@@ -644,3 +722,35 @@ def describe(text: str, *, include_working_directory: bool = False) -> str:
         f" Working directory: {WORKING_DIRECTORY}." if include_working_directory else ""
     )
     return f"{text}{working_directory} Use relative paths."
+
+
+class _WorkspaceSupportModule(types.ModuleType):
+    """Module type exposing ``ROOT`` as a view of the context-local root.
+
+    ``support.ROOT`` is no longer a stored module global (which would be shared
+    by every job in the process). Reading it returns get_root(); assigning it
+    (``support.ROOT = path`` / ``monkeypatch.setattr(support, "ROOT", path)``)
+    rebinds the root for the current context via set_root().
+    """
+
+    def __getattr__(self, name: str) -> object:
+        if name == "ROOT":
+            return get_root()
+        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "ROOT":
+            set_root(value)
+            return
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "ROOT":
+            # Undo a monkeypatch.setattr(support, "ROOT", ...): drop the
+            # context-local override so get_root() falls back to the default.
+            _root_var.set(None)
+            return
+        super().__delattr__(name)
+
+
+sys.modules[__name__].__class__ = _WorkspaceSupportModule

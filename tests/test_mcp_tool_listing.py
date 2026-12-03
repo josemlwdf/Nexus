@@ -17,7 +17,7 @@ def test_mcp_info_lists_native_then_each_server_alphabetically() -> None:
                     {"name": "mcp-y", "tools": ["zeta", "alpha"]},
                     {"name": "mcp-x", "tools": ["second", "first"]},
                 ],
-                "native_tools": ["ask_question", "spawn_subagent"],
+                "native_tools": ["ask_question", "subagent_manage"],
             }
 
     class FakeClient:
@@ -37,7 +37,7 @@ def test_mcp_info_lists_native_then_each_server_alphabetically() -> None:
         # Servers are sorted alphabetically: mcp-x < mcp-y < nexus
         assert available_tools.splitlines() == [
             "- ask_question (Nexus)",
-            "- spawn_subagent (Nexus)",
+            "- subagent_manage (Nexus)",
             "- first (MCP mcp-x)",
             "- second (MCP mcp-x)",
             "- alpha (MCP mcp-y)",

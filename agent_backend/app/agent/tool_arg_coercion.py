@@ -18,6 +18,7 @@ _MCP_NATIVE_PREFIX = "mcp_nexus_native_"
 # Static fallback for registry misses, seeded with the boolean-heavy params
 # of the tools most likely to receive string booleans from open-weight models.
 _STATIC_BOOL_PARAMS: dict[str, frozenset[str]] = {
+    "subagent_manage": frozenset({"wait", "confirm", "verify_workspace_claims", "strict_verification", "dry_run"}),
     "git_manage": frozenset(
         {
             "include_status",
@@ -36,7 +37,6 @@ _STATIC_BOOL_PARAMS: dict[str, frozenset[str]] = {
             "preview_only",
         }
     ),
-    "spawn_subagent": frozenset({"wait_for_result", "defer_user_messages"}),
 }
 
 # Conventional boolean parameter names: coerced even for tools that are not
@@ -68,29 +68,84 @@ _TRUTHY_STRINGS = frozenset({"true", "1", "yes", "on"})
 _FALSY_STRINGS = frozenset({"false", "0", "no", "off"})
 
 
-def _registry_bool_params(base_name: str) -> set[str]:
-    """Extract boolean-typed parameter names from NATIVE_TOOL_REGISTRY."""
-    bool_params: set[str] = set()
+def _live_schema(base_name: str) -> dict | None:
+    """Return the live FastMCP schema for a native tool, if it is registered."""
     try:
-        from .native_tool_registry import NATIVE_TOOL_REGISTRY
+        from .native_tool_client import _get_mcp
 
-        entry = NATIVE_TOOL_REGISTRY.get(base_name)
-        if isinstance(entry, dict):
-            schema = entry.get("schema")
-            if isinstance(schema, dict):
-                properties = schema.get("properties")
-                if isinstance(properties, dict):
-                    for param_name, param_spec in properties.items():
-                        if (
-                            isinstance(param_spec, dict)
-                            and param_spec.get("type") == "boolean"
-                        ):
-                            bool_params.add(str(param_name))
+        tools = getattr(getattr(_get_mcp(), "_tool_manager", None), "_tools", {})
+        tool = tools.get(base_name)
+        if tool is None:
+            return None
+        schema = getattr(tool, "parameters", None) or getattr(tool, "input_schema", None)
+        return schema if isinstance(schema, dict) else None
     except Exception:  # noqa: BLE001 — coercion must never raise
-        pass
+        return None
+
+
+def _registry_bool_params(base_name: str) -> set[str]:
+    """Extract boolean-typed parameter names from the live tool schema."""
+    bool_params: set[str] = set()
+    schema = _live_schema(base_name)
+    if schema is None:
+        try:
+            from .native_tool_registry import NATIVE_TOOL_REGISTRY
+
+            entry = NATIVE_TOOL_REGISTRY.get(base_name)
+            if isinstance(entry, dict) and isinstance(entry.get("schema"), dict):
+                schema = entry["schema"]
+        except Exception:  # noqa: BLE001 — coercion must never raise
+            schema = None
+    if isinstance(schema, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for param_name, param_spec in properties.items():
+                if isinstance(param_spec, dict) and param_spec.get("type") == "boolean":
+                    bool_params.add(str(param_name))
     if not bool_params:
         bool_params |= set(_STATIC_BOOL_PARAMS.get(base_name, frozenset()))
     return bool_params
+
+
+def coerce_json_objects(tool_name: str, args: dict) -> dict:
+    """Parse stringified JSON objects for object-typed parameters.
+
+    Open-weight models sometimes send ``diff_cursor`` as a JSON string instead
+    of an object; the live schema declares it as an object, so coerce it here
+    rather than relying on per-tool defensive parsing.
+    """
+    if not isinstance(args, dict) or not args:
+        return args
+    try:
+        import json
+
+        base_name = _base_tool_name(str(tool_name or ""))
+        schema = _live_schema(base_name)
+        if not isinstance(schema, dict):
+            return args
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            return args
+        object_params = {
+            name
+            for name, spec in properties.items()
+            if isinstance(spec, dict) and spec.get("type") == "object"
+        }
+        if not object_params:
+            return args
+        coerced = dict(args)
+        changed = False
+        for key, value in args.items():
+            if key in object_params and isinstance(value, str):
+                stripped = value.strip()
+                if stripped.startswith("{"):
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        coerced[key] = parsed
+                        changed = True
+        return coerced if changed else args
+    except Exception:  # noqa: BLE001 — coercion must never raise
+        return args
 
 
 def _base_tool_name(tool_name: str) -> str:

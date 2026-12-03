@@ -10,6 +10,14 @@ from agent_backend.app.agent.tools.task_context import (
 )
 
 
+# update_task_context unlocks only after a task tool has returned; resumed
+# conversations that already contain such an outcome start unlocked.
+PRIOR_TASK_OUTCOME = {
+    "role": "system",
+    "system_type": "tool_usage",
+    "events": [{"name": "read_files"}],
+}
+
 def test_validate_task_context_arguments_valid_payloads():
     payload = {
         "content": {
@@ -168,7 +176,7 @@ def test_agent_loop_update_task_context_string_content_end_to_end(monkeypatch):
 
     result = run_agent_loop(
         prompt="Update status",
-        history=[{"role": "user", "content": "Update status"}],
+        history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "Update status"}],
         task_context={"goal": "keep canonical goal", "decisions": ["existing"]},
         context_updater=context_updater,
     )
@@ -228,7 +236,7 @@ def test_agent_loop_update_task_context_raw_non_json_arguments_end_to_end(monkey
 
     result = run_agent_loop(
         prompt="Update status",
-        history=[{"role": "user", "content": "Update status"}],
+        history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "Update status"}],
         context_updater=context_updater,
     )
 
@@ -265,7 +273,7 @@ def test_agent_loop_update_task_context_flat_arguments_end_to_end(monkeypatch):
     monkeypatch.setattr(loop, "completion", fake_completion)
     result = run_agent_loop(
         prompt="Update flat context",
-        history=[{"role": "user", "content": "Update flat context"}],
+        history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "Update flat context"}],
         task_context={"goal": "old", "decisions": ["retain"]},
     )
 
@@ -326,9 +334,8 @@ def test_agent_loop_invoke_tool_unwrapping_task_context_string_end_to_end(monkey
 
     result = run_agent_loop(
         prompt="Update status via invoke_tool",
-        history=[{"role": "user", "content": "Update status via invoke_tool"}],
-        is_parent_agent=True,
-        mode="multiagent",
+        history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "Update status via invoke_tool"}],
+        mode="agent",
         context_updater=context_updater,
     )
 
@@ -360,16 +367,17 @@ def test_unchanged_context_patch_tells_model_to_respond_now(monkeypatch):
     monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
     persisted = []
     result = run_agent_loop(
-        prompt="update context", history=[{"role": "user", "content": "update context"}],
+        prompt="update context", history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "update context"}],
         task_context={"decisions": ["use SQLite"]},
         context_updater=lambda ctx, _: persisted.append(ctx.copy()),
     )
     tool_result = next(m for m in result["history"] if m.get("role") == "tool")
     assert "already persisted; respond now" in tool_result["content"]
-    # The loop still emits routine context checkpoints, but the unchanged
-    # patch must not add another persistence event.
-    assert len(persisted) <= 2
+    # The loop emits routine context checkpoints every iteration, but the
+    # unchanged patch must not introduce a new distinct persisted state.
+    assert persisted
     assert all(ctx.get("decisions") == ["use SQLite"] for ctx in persisted)
+    assert len({json.dumps(ctx, sort_keys=True) for ctx in persisted}) == 1
 
 
 def test_ephemeral_project_facts_are_rejected_with_corrective_feedback(monkeypatch):
@@ -387,7 +395,7 @@ def test_ephemeral_project_facts_are_rejected_with_corrective_feedback(monkeypat
     monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
     persisted = []
     result = run_agent_loop(
-        prompt="update facts", history=[{"role": "user", "content": "update facts"}],
+        prompt="update facts", history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "update facts"}],
         context_updater=lambda ctx, _: persisted.append(ctx.copy()),
     )
     assert persisted[-1]["project_facts"] == ["The project uses Flask"]
@@ -411,7 +419,7 @@ def test_immediately_repeated_context_patch_returns_respond_now(monkeypatch):
     ])
     monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
     result = run_agent_loop(
-        prompt="update context", history=[{"role": "user", "content": "update context"}],
+        prompt="update context", history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "update context"}],
     )
     tool_results = [m for m in result["history"] if m.get("role") == "tool"]
     assert len(tool_results) == 2
@@ -433,7 +441,7 @@ def test_rejected_only_ephemeral_fact_preserves_existing_project_facts(monkeypat
     ])
     monkeypatch.setattr(loop, "completion", lambda **kwargs: next(responses))
     result = run_agent_loop(
-        prompt="update facts", history=[{"role": "user", "content": "update facts"}],
+        prompt="update facts", history=[PRIOR_TASK_OUTCOME, {"role": "user", "content": "update facts"}],
         task_context={"project_facts": ["The codebase uses PostgreSQL"]},
     )
     tool_result = next(m for m in result["history"] if m.get("role") == "tool")

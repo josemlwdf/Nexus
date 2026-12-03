@@ -7,7 +7,6 @@ import pytest
 
 from agent_backend.app.tools.lib.git_management.git_manage.review_ledger import (
     ReviewLedger,
-    _noop_ledger,
     get_review_ledger,
 )
 
@@ -68,13 +67,14 @@ def test_get_review_ledger_per_session():
     assert ledger_a is not ledger_b, "different session_ids must return different ledgers"
 
 
-def test_get_review_ledger_no_session_returns_noop():
+def test_get_review_ledger_no_session_returns_fresh_ledger():
     ledger = get_review_ledger("")
-    assert ledger is _noop_ledger
-    # noop ledger should not raise on any operation
+    # A session-less call yields a fresh, isolated ledger and never raises.
     ledger.record_diff(["a.py"])
     ledger.unreviewed_paths(["a.py"])
     ledger.clear()
+    # It is not shared across calls (no cross-caller state accumulation).
+    assert get_review_ledger("") is not ledger
 
 
 def test_ledger_unreviewed_paths_sorted():

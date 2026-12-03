@@ -459,7 +459,7 @@ class TestEndToEndIntegrity:
             }
             assert tool_result_ids.issubset(tool_call_ids), f"Request {req_idx} had orphaned tool results!"
 
-    def test_huge_tool_result_produces_bounded_provider_message_while_persisted_in_full(self, monkeypatch) -> None:
+    def test_huge_tool_result_is_bounded_at_ingestion_and_recoverable_from_scratchpad(self, monkeypatch, tmp_path) -> None:
         observed_requests: list[dict[str, Any]] = []
         turn = 0
 
@@ -507,26 +507,35 @@ class TestEndToEndIntegrity:
             mcp_tools=["fetch_huge", "fetch_small"],
             tool_executor=lambda name, args: huge_content if name == "fetch_huge" else "small_result",
             tool_result_preview_chars=2000,
+            session_context={"session_workspace": str(tmp_path)},
         )
 
         assert result["status"] == "completed"
-        # 1. The persisted history retains the full 30,000+ char result
+        # 1. Bounded ingestion: the tool message persisted in history never carries
+        # the full 30 KB payload; it is truncated at ingestion with a scratchpad ref.
         tool_messages = [m for m in result["history"] if m.get("role") == "tool"]
-        huge_msgs = [m for m in tool_messages if len(m.get("content", "")) > 30000]
+        huge_msgs = [m for m in tool_messages if m.get("tool_call_id") == "huge_call_1"]
         assert len(huge_msgs) == 1
-        assert huge_msgs[0]["content"] == huge_content
+        bounded_content = huge_msgs[0]["content"]
+        assert len(bounded_content) < 10000
+        assert "tool output truncated at ingestion" in bounded_content
+        assert huge_content not in bounded_content
 
-        # 2. The third request (turn 3) sees the huge tool result bounded in the
-        # provider message: it is now in historical context (not the active batch),
-        # so tool_result_preview_chars applies.
+        # 2. The full output is recoverable from the scratchpad file.
+        scratchpad = tmp_path / "scratchpads" / "huge_call_1.txt"
+        assert scratchpad.exists()
+        assert scratchpad.read_text(encoding="utf-8") == huge_content
+        assert f"scratchpads/huge_call_1.txt" in bounded_content
+
+        # 2. Provider messages mirror the already-bounded persisted content
+        # (ingestion bounds once; provider serialization never re-truncates).
         assert len(observed_requests) == 3
         provider_tool_msgs = [m for m in observed_requests[2]["messages"] if m.get("role") == "tool"]
-        # Find the huge one (the small one is still the active batch result)
         old_huge_msgs = [m for m in provider_tool_msgs if m.get("tool_call_id") == "huge_call_1"]
         assert len(old_huge_msgs) == 1
-        assert len(old_huge_msgs[0]["content"]) <= 2000
-        assert "truncated" in old_huge_msgs[0]["content"]
-        assert "huge_call_1" in old_huge_msgs[0]["content"]
+        assert old_huge_msgs[0]["content"] == bounded_content
+        assert len(old_huge_msgs[0]["content"]) <= 8 * 1024 + 200
+        assert "tool output truncated at ingestion" in old_huge_msgs[0]["content"]
 
     def test_main_agent_requests_remain_below_configured_token_budget(self, monkeypatch) -> None:
         observed_requests = []

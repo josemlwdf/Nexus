@@ -23,6 +23,7 @@ from .classifier import FileClassification, FileClassifier
 from .exceptions import ValidationError
 from .patterns import match_exclude_pattern
 from .policy_manager import RiskPolicy, get_policy_rules
+from .risk_report import classification_is_content_sensitive, normalize_rel_path
 from .staging_token import StagingToken, compute_tree_hash, get_current_branch
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,8 @@ class ValidationGate:
         self.classifier = classifier
         self.policy = policy
         self.git_binary: str = "git"
+        self._authorized_paths: set[str] = set()
+        self.authorized_risky: list[str] = []
 
         if not (self.repo_root / ".git").exists():
             raise ValueError(
@@ -242,6 +245,9 @@ class ValidationGate:
         violations: list[FileClassification] = []
         for fc in classifications:
             if fc.category in blocked_cats:
+                if normalize_rel_path(fc.path) in self._authorized_paths and classification_is_content_sensitive(fc):
+                    self.authorized_risky.append(fc.path)
+                    continue
                 violations.append(fc)
                 logger.info(
                     "_check_policy_violations: blocked %r (category=%r, reason=%r)",
@@ -260,6 +266,7 @@ class ValidationGate:
         validation_token: StagingToken | None = None,
         exclude_paths: list[str] | None = None,
         allow_risky: list[str] | None = None,
+        authorized_paths: list[str] | None = None,
     ) -> None:
         """Validate the current git index before committing.
 
@@ -278,6 +285,10 @@ class ValidationGate:
         import time as _time
 
         start = _time.monotonic()
+        self._authorized_paths = {
+            normalize_rel_path(p) for p in (authorized_paths or [])
+        }
+        self.authorized_risky = []
         logger.info(
             "validate_commit: policy=%r, token=%s",
             self.policy.value,

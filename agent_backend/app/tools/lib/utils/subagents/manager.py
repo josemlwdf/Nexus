@@ -7,12 +7,20 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .roles import Role
-
 VerificationPolicy = Literal["report", "strict"]
 
 
 TaskState = Literal["queued", "running", "delegated", "done", "failed", "cancelled"]
+
+
+class TaskNotActive(ValueError):
+    """Raised when an operation targets a task that is no longer active."""
+
+    def __init__(self, task_id: str, state: str) -> None:
+        """Init function."""
+        self.task_id = task_id
+        self.state = state
+        super().__init__(f"Task {task_id} is not active (state={state})")
 
 
 @dataclass
@@ -38,18 +46,7 @@ class Task:
     verify_workspace_claims: bool = False
     verification_policy: VerificationPolicy = "report"
     verification: dict[str, Any] | None = None
-
-
-@dataclass
-class Frame:
-    """Frame class."""
-
-    task_id: str
-    role: Role
-    parent_goal: str
-    tool_calls_left: int
-    opened_at: float
-    expires_at: float
+    inbox: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -59,7 +56,6 @@ class SubagentLimits:
     concurrent_tasks: int = 3
     tasks_per_session: int = 20
     task_ttl_seconds: int = 1200
-    frame_ttl_seconds: int = 300
     result_page_chars: int = 4_000
 
 
@@ -71,7 +67,6 @@ class SubagentManager:
         self.limits = limits or SubagentLimits()
         self._lock = threading.RLock()
         self._tasks: dict[str, Task] = {}
-        self._stack: list[Frame] = []
         self._seq = 0
 
     def _next_id(self) -> str:
@@ -94,14 +89,6 @@ class SubagentManager:
             task.state = "failed"
             task.error = "task expired"
             task.updated_at = now
-
-        while self._stack and now > self._stack[-1].expires_at:
-            frame = self._stack.pop()
-            task = self._tasks.get(frame.task_id)
-            if task and task.state == "delegated":
-                task.state = "failed"
-                task.error = "cooperative frame expired before subagent_manage(action='complete')"
-                task.updated_at = now
 
     def create_task(
         self,
@@ -161,18 +148,52 @@ class SubagentManager:
             task = self._tasks.get(task_id)
             if task is None or task.state not in {"queued", "running"}:
                 return
+            now = time.time()
             task.turns_used = turns
             task.tokens_used = tokens
-            task.updated_at = time.time()
+            task.updated_at = now
+            # Refresh the TTL so an actively progressing task is never swept.
+            task.expires_at = now + self.limits.task_ttl_seconds
 
-    def mark_delegated(self, task_id: str, frame: Frame) -> None:
-        """Mark delegated function."""
+    def deliver_message(
+        self,
+        task_id: str,
+        message: str,
+        *,
+        max_inbox: int = 50,
+        max_message_chars: int = 20_000,
+    ) -> Task:
+        """Queue a parent message for delivery on the task's next loop turn."""
         with self._lock:
             self._sweep_locked()
-            task = self._tasks[task_id]
-            task.state = "delegated"
-            task.updated_at = time.time()
-            self._stack.append(frame)
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise ValueError(f"Unknown task_id: {task_id}")
+            if task.state not in {"queued", "running"}:
+                raise TaskNotActive(task_id, task.state)
+            if len(task.inbox) >= max_inbox:
+                raise ValueError("inbox_full")
+            text = (message or "")[:max_message_chars]
+            now = time.time()
+            task.inbox.append({"message": text, "at": now})
+            task.updated_at = now
+            task.expires_at = now + self.limits.task_ttl_seconds
+            return task
+
+    def drain_inbox(self, task_id: str) -> list[dict[str, Any]]:
+        """Pop and return every queued parent message for a task."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or not task.inbox:
+                return []
+            messages = list(task.inbox)
+            task.inbox.clear()
+            return messages
+
+    def snapshot_tasks(self) -> list[Task]:
+        """Return a snapshot list of all known tasks under the manager lock."""
+        with self._lock:
+            return list(self._tasks.values())
 
     def complete_task(
         self,
@@ -199,8 +220,6 @@ class SubagentManager:
                 dict(verification) if isinstance(verification, dict) else None
             )
             task.updated_at = time.time()
-            if self._stack and self._stack[-1].task_id == task_id:
-                self._stack.pop()
             return task
 
     def fail_task(
@@ -222,7 +241,6 @@ class SubagentManager:
                 else task.verification
             )
             task.updated_at = time.time()
-            self._stack = [f for f in self._stack if f.task_id != task_id]
             return task
 
     def cancel_task(self, task_id: str, reason: str | None = None) -> Task:
@@ -236,7 +254,6 @@ class SubagentManager:
             if reason:
                 task.error = f"Cancelled: {reason}"
             task.updated_at = time.time()
-            self._stack = [f for f in self._stack if f.task_id != task_id]
             return task
 
     def get_task(self, task_id: str) -> Task:
@@ -278,59 +295,3 @@ class SubagentManager:
                     else {}
                 ),
             }
-
-    def open_frame(self) -> Frame | None:
-        """Open frame function."""
-        with self._lock:
-            self._sweep_locked()
-            return self._stack[-1] if self._stack else None
-
-    def make_frame(self, task_id: str, role: Role, parent_goal: str) -> Frame:
-        """Make frame function."""
-        now = time.time()
-        return Frame(
-            task_id=task_id,
-            role=role,
-            parent_goal=parent_goal,
-            tool_calls_left=role.max_tool_calls,
-            opened_at=now,
-            expires_at=now + self.limits.frame_ttl_seconds,
-        )
-
-    def consume_frame_tool_call(self, tool_name: str) -> tuple[bool, str | None]:
-        """Consume frame tool call function."""
-        with self._lock:
-            self._sweep_locked()
-            frame = self._stack[-1] if self._stack else None
-            if not frame:
-                return True, None
-            if tool_name in {"subagent_status", "subagent_result"}:
-                return True, None
-            if tool_name not in frame.role.allowed_tools and tool_name not in {
-                "subagent_complete",
-                "subagent_cancel",
-            }:
-                return False, (
-                    f"Tool '{tool_name}' is outside role allowlist for open subagent frame {frame.task_id}. "
-                    "Call subagent_manage(action='complete', ...) when done, or call subagent_manage(action='cancel', confirm=true) to discard the frame."
-                )
-            if tool_name == "subagent_run":
-                return (
-                    False,
-                    "subagent nesting depth is limited to 1; finish current frame first",
-                )
-            if tool_name not in {"subagent_complete", "subagent_cancel"}:
-                if frame.tool_calls_left <= 0:
-                    return False, (
-                        f"Subagent frame {frame.task_id} exceeded its tool-call budget. "
-                        "Call subagent_manage(action='complete', ...) with current findings."
-                    )
-                frame.tool_calls_left -= 1
-            return True, None
-
-    def reminder(self) -> str | None:
-        """Reminder function."""
-        frame = self.open_frame()
-        if not frame:
-            return None
-        return f"[subagent {frame.task_id} open: call subagent_manage(action='complete', ...) when done]"

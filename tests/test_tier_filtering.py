@@ -228,7 +228,13 @@ def test_detect_active_stacks_incidental_nested_py_not_detected(tmp_path: Path) 
 
 def _tier_schema(name: str) -> dict:
     """Minimal tool schema as returned by mcp_tool_schemas_provider."""
-    return {"name": name, "description": f"{name} tool", "inputSchema": {"type": "object", "properties": {}}}
+    return {
+        "server": "nexus-native",
+        "name": name,
+        "tool_id": name,
+        "description": f"{name} tool",
+        "inputSchema": {"type": "object", "properties": {}},
+    }
 
 
 def test_loop_excludes_tier2_tools_from_completion(monkeypatch) -> None:

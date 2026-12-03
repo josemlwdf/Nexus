@@ -29,7 +29,7 @@ _BENIGN_STDERR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def _external_bin_candidates() -> list[Path]:
     """Return workspace-local gowitness binary candidates."""
-    root = Path(support.ROOT)
+    root = support.get_root()
     candidates: list[Path] = [root / "external_bin" / "gowitness"]
     if os.name == "nt":
         candidates.extend(
@@ -235,7 +235,7 @@ def capture_url_screenshot(
         }
 
     image_file = images[-1]
-    image_path = image_file.relative_to(Path(support.ROOT)).as_posix()
+    image_path = image_file.relative_to(support.get_root()).as_posix()
     stat = image_file.stat()
 
     warnings = list(stderr_warnings)

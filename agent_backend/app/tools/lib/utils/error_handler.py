@@ -185,8 +185,8 @@ def install(mcp: Any) -> None:
                     tool_name=name,
                 )
                 hint = getattr(cause, "hint", None)
-                if not hint and "word 'commit'" in message:
-                    hint = "Use an imperative summary without the word 'commit', such as 'add login validation'."
+                if not hint and "is too generic" in message:
+                    hint = "Describe what changed with an imperative summary, such as 'add login validation'."
                 result["hint"] = hint or "Correct the reported argument or value before retrying."
                 return result if not convert_result else _wrap(result)
             # Generic ToolError — return as structured error
@@ -239,8 +239,8 @@ def install(mcp: Any) -> None:
                         tool_name=name,
                     )
                     result["hint"] = getattr(cause, "hint", None) or (
-                        "Use an imperative summary without the word 'commit', such as 'add login validation'."
-                        if "word 'commit'" in message
+                        "Describe what changed with an imperative summary, such as 'add login validation'."
+                        if "is too generic" in message
                         else "Correct the reported argument or value before retrying."
                     )
                     return result if not convert_result else _wrap(result)

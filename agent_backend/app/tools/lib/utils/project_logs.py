@@ -32,7 +32,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 def _project_dir() -> Path:
     """Return workspace log directory under the session state directory (.logs)."""
-    root = Path(support.ROOT)
+    root = support.get_root()
     state_dir = support.ensure_state_dir(root)
     return state_dir / ".logs"
 
@@ -128,7 +128,7 @@ def _next_sequence(base: Path, bucket: str) -> int:
 def _relative(path: Path) -> str:
     """Return path relative to workspace root."""
     try:
-        return str(path.relative_to(support.ROOT)).replace("\\", "/")
+        return str(path.relative_to(support.get_root())).replace("\\", "/")
     except ValueError:
         return str(path).replace("\\", "/")
 

@@ -213,6 +213,10 @@ def load_runtime_config(config_path: str) -> RuntimeConfig:
             raise ValueError(
                 f"{label}.context_window_tokens must be a positive integer"
             )
+        if "preserve_reasoning" in normalized and not isinstance(
+            normalized["preserve_reasoning"], bool
+        ):
+            raise ValueError(f"{label}.preserve_reasoning must be a boolean")
         normalized.setdefault("api_key_env", "OPENAI_API_KEY")
         for key in ("api_key_env", "api_key", "base_url"):
             if normalized.get(key) is not None and not isinstance(normalized[key], str):

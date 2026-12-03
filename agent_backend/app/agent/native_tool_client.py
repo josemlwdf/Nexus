@@ -89,6 +89,9 @@ def _get_mcp() -> MCPServer:
         from ..tools.lib.skills.skills_manage.skills_manage import (
             register as reg_skills_manage,
         )
+        from ..tools.lib.workspace_context.subagent_manage.subagent_manage import (
+            register as reg_subagent_manage,
+        )
 
         reg_get_capabilities(mcp)
         reg_get_tool_details(mcp)
@@ -110,6 +113,7 @@ def _get_mcp() -> MCPServer:
         reg_inspect_image(mcp)
         reg_git_manage(mcp)
         reg_skills_manage(mcp)
+        reg_subagent_manage(mcp)
 
         _mcp = mcp
         return _mcp
@@ -146,12 +150,13 @@ class NativeToolClient:
                 self._session_id = session_id
 
     def _ensure_root(self) -> None:
-        from pathlib import Path
         with self._lock:
-            support.ROOT = Path(self._workspace_root).expanduser().resolve()
+            support.set_root(self._workspace_root)
             if self._session_id is not None:
                 support.SESSION_ID = self._session_id
-            support.STATE_DIR = None
+            # STATE_DIR is a process-wide, root-keyed cache (see
+            # support.ensure_state_dir); do not clear it here — a concurrent job
+            # may already be relying on it, and the key prevents cross-job reuse.
 
     def list_server_configs(self) -> list[dict]:
         """Return empty server configs (native tools need no external servers)."""
@@ -187,14 +192,17 @@ class NativeToolClient:
         mcp = _get_mcp()
         manager = getattr(mcp, "_tool_manager", None)
 
-        try:
-            result = asyncio.run(manager.call_tool(name, args, None))
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
+        # AnyIO dispatches tool handlers to a worker thread; the context-local
+        # root must be bound for the whole call so that thread inherits it.
+        with support.root_scope(self._workspace_root):
             try:
-                result = loop.run_until_complete(manager.call_tool(name, args, None))
-            finally:
-                loop.close()
+                result = asyncio.run(manager.call_tool(name, args, None))
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                try:
+                    result = loop.run_until_complete(manager.call_tool(name, args, None))
+                finally:
+                    loop.close()
 
         if hasattr(result, "structuredContent") and result.structuredContent is not None:
             return result.structuredContent

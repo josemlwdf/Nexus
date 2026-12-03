@@ -42,13 +42,14 @@ class NexusHandlersMixin:
     - ``jobs``                         : dict[str, JobState]
     - ``_selected_model_name``         : str | None
     - ``_model_button_map``            : dict[str, str]
+    - ``_rendered_model_signature``    : tuple | None
     - ``_model_update_in_progress``    : bool
     - ``_last_failed_prompt``          : str | None
     - ``_last_context_window_error_job_id`` : str | None
     - ``_pending_retry_prompt``        : str | None
     - ``_retrying_job_ids``            : set[str]
     - ``_system_messages``             : dict[str, list[str]]
-    - ``_slash_commands``              : list[tuple[str, str]]
+    - ``command_registry``             : CommandRegistry
     - ``_filtered_slash_commands``     : list[tuple[str, str]]
     - ``_slash_selected_index``        : int
     - ``_pending_question_job_id``     : str | None
@@ -216,14 +217,40 @@ class NexusHandlersMixin:
     async def _show_model_picker(
         self, *, models: list[dict[str, Any]], selected_model: str | None
     ) -> None:
-        """Render clickable model options in a picker panel."""
+        """Render clickable model options in a picker panel.
+
+        The picker is rebuilt only when its contents changed. Polling re-prompts
+        the picker on every tick while a failed job stays active, and a rebuild
+        prunes rows asynchronously; rebuilding unchanged content would let a
+        click land on an already-pruned row and crash the list view.
+        """
         picker = self.query_one("#model-picker", SelectablePanel)
-        self._model_button_map.clear()
         header_text: str = "Select an available model"
         if isinstance(selected_model, str) and selected_model:
             header_text += f" (selected ID: {selected_model})"
-        self.query_one("#model-picker-heading", Label).update(header_text)
         model_list = self.query_one("#model-list", ListView)
+        # Availability dots are refreshed in place by
+        # ``_refresh_model_availability``, so they are excluded from the
+        # signature: a status flip must not churn the list rows.
+        signature = (
+            header_text,
+            tuple(
+                (
+                    str(model.get("id")),
+                    str(model.get("provider", "")),
+                    str(model.get("model", "")),
+                    str(model.get("label") or ""),
+                    bool(model.get("autodiscovered")),
+                )
+                for model in models
+                if isinstance(model, dict)
+            ),
+        )
+        if picker.styles.display != "none" and self._rendered_model_signature == signature:
+            return
+        self._rendered_model_signature = signature
+        self._model_button_map.clear()
+        self.query_one("#model-picker-heading", Label).update(header_text)
         model_list.clear()
         rendered: int = 0
 
@@ -290,6 +317,7 @@ class NexusHandlersMixin:
         """Hide model picker panel and clear rendered options."""
         picker = self.query_one("#model-picker", SelectablePanel)
         self._model_button_map.clear()
+        self._rendered_model_signature = None
         self.query_one("#model-list", ListView).clear()
         picker.styles.display = "none"
         self._focus_prompt()
@@ -596,18 +624,9 @@ class NexusHandlersMixin:
     def _render_help(self) -> None:
         """Render slash command help in the log pane."""
         message = Text("Slash commands\n\n")
-        for command, description in self._slash_commands:
-            if command == "/service":
-                message.append(f"- {command} — {description}\n")
-                for action, action_description in (
-                    ("install", "Install, enable, and start the user service"),
-                    ("uninstall", "Stop, disable, and remove the user service"),
-                    ("start", "Start the user service"),
-                    ("restart", "Restart the user service"),
-                ):
-                    message.append(f"  - /service {action} — {action_description}\n")
-                continue
-            message.append(f"- {command} — {description}\n")
+        for label, description, is_subcommand in self.command_registry.help_entries():
+            indent = "  " if is_subcommand else ""
+            message.append(f"{indent}- {label} — {description}\n")
         message.append("\nSession commands\n\n")
         message.append(
             "- continue — Retry the active failed session with its preserved conversation history\n"
@@ -615,18 +634,32 @@ class NexusHandlersMixin:
         self._write_system_message(message)
 
     def _write_system_message(self, content: Text) -> None:
-        """Show command output until the conversation receives another message."""
-        log = self.query_one("#log-output", ConversationLog)
+        """Show command output until the conversation receives another message.
+
+        The transient is set *before* rendering so ``_render_job`` appends it in
+        its single batched ``load_text`` call. Rendering first with the transient
+        cleared and appending afterwards drew the whole transcript twice per
+        command (once empty, once with the output), which flickered.
+        """
+        self._transient_command_output = content
+        self._transient_scroll_pending = True
         job = self.jobs.get(self.active_job_id or "")
+        log = self.query_one("#log-output", ConversationLog)
         if job is not None:
             # Rebuild from the transcript so repeated commands replace their
             # previous output without hiding older conversation messages.
-            self._transient_command_output = None
             self._render_job(job)
-        else:
-            log.clear()
-        self._transient_command_output = content
-        self._render_system_message(content, scroll_to_bottom=True)
+            return
+        # ``end_batch`` replaces the whole buffer, so no explicit clear is
+        # needed; this keeps the command to a single non-empty load_text.
+        log.begin_batch()
+        self._render_system_message(content, scroll_to_bottom=False)
+        log.end_batch()
+        self._rendered_transient_plain = (
+            content.plain if isinstance(content, Text) else str(content)
+        )
+        self._transient_scroll_pending = False
+        log.call_after_refresh(self._scroll_log_to_bottom, log)
 
     def _render_system_message(
         self, content: Text, *, scroll_to_bottom: bool = False

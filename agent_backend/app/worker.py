@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import multiprocessing
 import os
 import queue
 import re
@@ -19,29 +18,22 @@ from .agent.context import estimate_tokens
 from .agent.mcp_client import MCPClientManager
 from .agent.native_tool_client import NativeToolClient
 from .database import (
-    append_subagent_summary,
     consume_steering_messages,
-    create_subagent_job,
     finalize_job_or_continue,
     get_job,
     has_main_agent_model_request,
-    link_child_execution,
-    list_jobs_by_status,
-    list_subagent_jobs,
-    manage_execution_registry_for_agent,
-    mark_interrupted_subagents_failed,
     record_active_task_result,
     record_model_request,
-    registry_agent_id,
-    set_parent_coordination_status,
     stale_goal_warning_cleared,
     update_goal_contract,
     update_goal_contract_for_task,
     update_job,
+    update_job_cancelled_direct,
     update_job_mode,
     update_model_request_usage,
     update_task_context,
 )
+from . import job_runtime
 from .llm import (
     list_available_models,
     normalize_litellm_api_base,
@@ -105,14 +97,12 @@ def _deny_plan_mode_tool(_name: str, _arguments: dict[str, Any]) -> dict[str, st
 
 def _plan_mode_tool_executor(client: Any, name: str, arguments: dict[str, Any]) -> Any:
     """Allow only read-only native tool operations in Plan mode."""
+    if name == "subagent_manage":
+        return _deny_plan_mode_tool(name, arguments)
     if name not in _PLAN_MODE_NATIVE_READ_ONLY:
         return _deny_plan_mode_tool(name, arguments)
     return client.call_tool(name, arguments)
 
-def _subagent_process_entry(target: Any, kwargs: dict[str, Any]) -> None:
-    """Apply the requested working directory before invoking a child target."""
-    os.chdir(kwargs["working_path"])
-    target(**kwargs)
 
 def configure_logging(config_path: str | None) -> None:
     """Write backend and model failures beside the active configuration."""
@@ -158,7 +148,7 @@ class JobWorkerManager:
         compaction_trigger_ratio: float = 0.8,
         overflow_compaction_retries: int = 1,
         agent_prompts: dict[str, str] | None = None,
-        subagent_process_target: Any = None,
+        tool_instruction_modules: dict[str, str] | None = None,
     ) -> None:
         """Init function."""
         self.db_path = db_path
@@ -184,20 +174,19 @@ class JobWorkerManager:
         if not agent_prompts and config_path is not None:
             # Keep the prompt source tied to the configured runtime even when
             # this manager is constructed outside the Flask app factory.
-            from .prompts import load_agent_prompts
+            from .prompts import load_agent_prompts, load_tool_instruction_modules
 
             agent_prompts = load_agent_prompts(config_path)
-        prompts: dict = {"agent": "", "multiagent": "", "plan": "", "subagent": ""}
+            if tool_instruction_modules is None:
+                tool_instruction_modules = load_tool_instruction_modules(config_path)
+        self.tool_instruction_modules = tool_instruction_modules or {}
+        prompts: dict = {"agent": "", "plan": ""}
         if agent_prompts is not None:
             prompts.update(agent_prompts)
             legacy_main = agent_prompts.get("main_agent")
-            if legacy_main:
-                if not prompts["multiagent"]:
-                    prompts["multiagent"] = legacy_main
-                if not prompts["agent"]:
-                    prompts["agent"] = legacy_main
+            if legacy_main and not prompts["agent"]:
+                prompts["agent"] = legacy_main
         self.agent_prompts = prompts
-        self.subagent_process_target = subagent_process_target
         configure_logging(config_path)
         self._responsive: set[str] = set()
         self._autodiscovered: list[dict[str, Any]] = []
@@ -217,11 +206,6 @@ class JobWorkerManager:
         self._probe_start_lock = threading.Lock()
         self._probe_thread: threading.Thread | None = None
         self._cancel_events: dict[str, threading.Event] = {}
-        self._subagents: dict[str, dict[str, tuple[Any, Any, Any]]] = {}
-        self._deferred_subagents: dict[str, set[str]] = {}
-        self._waiting_subagents: dict[str, set[str]] = {}
-        self._subagents_lock = threading.Lock()
-        self._subagent_spawn_lock = threading.Lock()
         self._conversation_mcp: dict[str, Any] = {}
         self._conversation_mcp_lock = threading.Lock()
 
@@ -257,26 +241,25 @@ class JobWorkerManager:
             return self._conversation_mcp.get(job_id)
 
     def cancel_job(self, job_id: str) -> bool:
-        """Request cancellation for a running job or cancel a queued job."""
-        job = get_job(self.db_path, job_id)
-        if not job:
+        """Stop a job immediately: persist the stop, then kill its activity.
+
+        The database row is written first with a direct connection so the
+        caller observes ``cancelled`` as soon as this returns, regardless of
+        what the single-writer queue is busy with. The cancel event is set and
+        every registered process/handler for the job is torn down so an
+        in-flight model call or tool subprocess cannot keep the session alive.
+        """
+        if not update_job_cancelled_direct(self.db_path, job_id):
             return False
         event = self._cancel_events.get(job_id)
         if event is not None:
             event.set()
-            self._cancel_subagents(job_id)
-            return True
-        if job["status"] == "queued":
-            update_job(
-                self.db_path,
-                job_id,
-                status="cancelled",
-                history=job["history"],
-                output="Stopped by user.",
-                error=None,
-            )
-            return True
-        return job["status"] != "running"
+        job_runtime.kill_job(job_id)
+        self.publish_progress(
+            job_id, {"type": "status", "status": "cancelled"}
+        )
+        self.close_conversation_mcp(job_id)
+        return True
 
     def start(self) -> None:
         """Start worker threads for jobs submitted during this session."""
@@ -284,47 +267,6 @@ class JobWorkerManager:
             return
 
         self._stop_event.clear()
-
-        # A child process cannot survive a backend restart. Persist and deliver
-        # those failures before workers begin accepting queued jobs.
-        interrupted = mark_interrupted_subagents_failed(self.db_path)
-        parents_to_resume: set[str] = set()
-        for child in interrupted:
-            parent_id = child.get("parent_job_id")
-            if parent_id:
-                parents_to_resume.add(parent_id)
-        # A child may have reached a terminal state before the backend stopped,
-        # while its parent was still waiting to collect the result.
-        for status in ("queued", "running"):
-            for parent_id in list_jobs_by_status(self.db_path, status=status):
-                parent = get_job(self.db_path, parent_id)
-                if parent and parent.get("parent_status") == "waiting_for_children":
-                    parents_to_resume.add(parent_id)
-        for parent_id in parents_to_resume:
-            children = list_subagent_jobs(self.db_path, parent_id)
-            for child in children:
-                if child["status"] not in {"queued", "running"}:
-                    append_subagent_summary(
-                        self.db_path,
-                        parent_id,
-                        child["id"],
-                        child.get("output")
-                        or child.get("error")
-                        or "No summary returned.",
-                    )
-            parent = get_job(self.db_path, parent_id)
-            if not parent:
-                continue
-            set_parent_coordination_status(self.db_path, parent_id, "active")
-            update_job(
-                self.db_path,
-                parent_id,
-                status="queued",
-                history=parent["history"],
-                output="Subagent results recovered after backend restart.",
-                error=None,
-            )
-            self.enqueue(parent_id)
 
         for index in range(self.worker_count):
             thread = threading.Thread(
@@ -449,10 +391,6 @@ class JobWorkerManager:
         """Stop worker threads cleanly."""
         self._stop_event.set()
         self.close_all_conversation_mcp()
-        with self._subagents_lock:
-            parent_ids = list(self._subagents)
-        for parent_id in parent_ids:
-            self._cancel_subagents(parent_id)
 
         for _ in self._threads:
             self._queue.put("__STOP__")
@@ -674,10 +612,6 @@ class JobWorkerManager:
                     job = get_job(self.db_path, job_id)
                     if job and job.get("status") == "running":
                         try:
-                            if job.get("parent_job_id") is None:
-                                set_parent_coordination_status(
-                                    self.db_path, job_id, "active"
-                                )
                             update_job(
                                 self.db_path,
                                 job_id,
@@ -729,14 +663,16 @@ class JobWorkerManager:
             output="Job started.",
             error=None,
         )
-        if job.get("parent_job_id") is None:
-            set_parent_coordination_status(self.db_path, job_id, "active")
+        if (get_job(self.db_path, job_id) or {}).get("status") == "cancelled":
+            # Stopped between the queue hand-off and this point; do not start.
+            return
         conversation_mcp = self._conversation_client(job)
 
         history = job["history"]
         raw_task_context = job.get("task_context") or {}
         context_checkpoint = job.get("context_checkpoint", 0)
         active_task_id = (job.get("active_task") or {}).get("id")
+        compiled_state = (job.get("active_task") or {}).get("compiled_state")
         from .agent.context import normalize_context
 
         task_context = normalize_context(raw_task_context)
@@ -744,7 +680,22 @@ class JobWorkerManager:
             # Only seed goal from prompt on brand-new tasks with no prior context.
             # If raw_task_context was non-empty, the model previously set (or cleared)
             # the goal and we must not overwrite it.
-            task_context["goal"] = job.get("prompt", "")
+            if isinstance(compiled_state, dict) and compiled_state:
+                task_context["goal"] = str(
+                    compiled_state.get("objective")
+                    or compiled_state.get("goal")
+                    or job.get("prompt", "")
+                )
+                task_context["acceptance_criteria"] = [
+                    str(item.get("description") or "")
+                    for item in (compiled_state.get("criteria") or [])
+                    if isinstance(item, dict) and item.get("description")
+                ]
+                task_context["constraints"] = list(
+                    compiled_state.get("constraints") or []
+                )
+            else:
+                task_context["goal"] = job.get("prompt", "")
             update_task_context(
                 self.db_path,
                 job_id,
@@ -763,602 +714,410 @@ class JobWorkerManager:
 
         def reload_task_context() -> tuple[dict[str, Any], int]:
             """Reload task context function."""
-            nonlocal active_task_id
+            nonlocal active_task_id, compiled_state
             fresh = get_job(self.db_path, job_id) or {}
             active_task_id = (fresh.get("active_task") or {}).get("id")
+            compiled_state = (fresh.get("active_task") or {}).get("compiled_state")
             return (fresh.get("task_context") or {}, fresh.get("context_checkpoint", 0))
 
         def consume_and_classify(
             current_history: list[dict[str, Any]],
         ) -> list[dict[str, Any]]:
-            """Consume and classify function."""
+            """Consume queued steering and apply its compiled specifications."""
             return consume_steering_messages(self.db_path, job_id, current_history)
-
-        coordinator_working_path = os.getcwd()
-
-        def spawn_subagent(arguments: dict[str, Any]) -> dict[str, Any]:
-            """Persist and start a dedicated child process for a delegated goal."""
-            from .agent.subagent_runtime import run_subagent_process
-
-            if not self.agent_prompts.get("subagent", "").strip():
-                raise ValueError(
-                    "subagent_prompt_not_configured: load the subagent section from prompts/prompts.md"
-                )
-
-            categories = arguments["categories"]
-            working_path = str(Path(arguments["working_path"]).resolve())
-            if not Path(working_path).is_dir():
-                raise ValueError("working_path_must_be_existing_directory")
-
-            requested_categories = set(categories)
-            while True:
-                # The callback can be invoked concurrently by future loop
-                # implementations, so keep the conflict check and child creation
-                # atomic for this parent. Dependent work waits rather than
-                # surfacing a scheduling error to the model.
-                with self._subagent_spawn_lock:
-                    conflict = next(
-                        (
-                            active_child
-                            for active_child in list_subagent_jobs(self.db_path, job_id)
-                            if active_child.get("status") in {"queued", "running"}
-                            and active_child.get("working_path") == working_path
-                            and requested_categories.intersection(
-                                active_child.get("selected_categories") or []
-                            )
-                        ),
-                        None,
-                    )
-                    if conflict is None:
-                        child = create_subagent_job(
-                            self.db_path,
-                            parent_job_id=job_id,
-                            goal=arguments["goal"],
-                            selected_categories=categories,
-                            working_path=working_path,
-                            thinking_level=arguments["thinking_level"],
-                        )
-                        break
-                if cancel_event.is_set():
-                    raise RuntimeError(
-                        "parent_job_cancelled_while_waiting_for_subagent"
-                    )
-                # Wait for this dependency specifically; unrelated children may
-                # continue running in parallel.
-                time.sleep(0.05)
-            rid = link_child_execution(
-                self.db_path, job_id, child["id"], arguments["goal"]
-            )
-            context = multiprocessing.get_context("spawn")
-            receiver, sender = context.Pipe(duplex=True)
-            child_kwargs: dict = {
-                "result_pipe": sender,
-                "db_path": self.db_path,
-                "child_job_id": child["id"],
-                "working_path": working_path,
-                "selected_categories": categories,
-                "mcp_tools": conversation_mcp.list_tools(),
-                "mcp_tool_schemas": conversation_mcp.tool_schemas(),
-                "workspace_root": working_path,
-                "model": model,
-                "provider": provider,
-                "llm_providers": providers,
-                "context_budget_tokens": self.context_budget_tokens,
-                "agent_prompt": self.agent_prompts["subagent"],
-                "conversation_id": job_id,
-            }
-            process = context.Process(
-                target=_subagent_process_entry,
-                args=(
-                    self.subagent_process_target or run_subagent_process,
-                    child_kwargs,
-                ),
-                name=f"subagent-{child['id'][:8]}",
-                daemon=True,
-            )
-            try:
-                process.start()
-            except Exception as exc:
-                receiver.close()
-                sender.close()
-                update_job(
-                    self.db_path,
-                    child["id"],
-                    status="failed",
-                    error="subagent_process_start_failed",
-                )
-                append_subagent_summary(self.db_path, job_id, child["id"], str(exc))
-                raise
-            sender.close()
-            rpc_thread = threading.Thread(
-                target=self._serve_subagent_mcp,
-                args=(receiver, conversation_mcp, self.db_path, job_id),
-                name=f"subagent-mcp-{child['id'][:8]}",
-                daemon=True,
-            )
-            rpc_thread.start()
-            with self._subagents_lock:
-                self._subagents.setdefault(job_id, {})[child["id"]] = (
-                    process,
-                    receiver,
-                    rpc_thread,
-                )
-                if arguments.get("defer_user_messages", False):
-                    self._deferred_subagents.setdefault(job_id, set()).add(child["id"])
-                if arguments.get("wait_for_result", True):
-                    self._waiting_subagents.setdefault(job_id, set()).add(child["id"])
-            return {
-                "id": registry_agent_id(self.db_path, job_id, rid),
-                "objective": arguments["goal"],
-                "status": "running",
-            }
-
-        def collect_finished_subagents(*, wait_for_one: bool) -> bool:
-            """Append completed child results; optionally wait for one result."""
-            while True:
-                with self._subagents_lock:
-                    children = list(self._subagents.get(job_id, {}).items())
-                finished: list[tuple[str, Any, Any, Any]] = []
-                for child_id, (process, receiver, rpc_thread) in children:
-                    if not process.is_alive():
-                        process.join(timeout=0.1)
-                        finished.append((child_id, process, receiver, rpc_thread))
-                if finished:
-                    for child_id, process, receiver, rpc_thread in finished:
-                        child = get_job(self.db_path, child_id)
-                        rpc_thread.join(timeout=1)
-                        receiver.close()
-                        with self._subagents_lock:
-                            self._subagents.get(job_id, {}).pop(child_id, None)
-                            blocking_ids = self._deferred_subagents.get(job_id)
-                            if blocking_ids is not None:
-                                blocking_ids.discard(child_id)
-                                if not blocking_ids:
-                                    self._deferred_subagents.pop(job_id, None)
-                            waiting_ids = self._waiting_subagents.get(job_id)
-                            if waiting_ids is not None:
-                                waiting_ids.discard(child_id)
-                                if not waiting_ids:
-                                    self._waiting_subagents.pop(job_id, None)
-                        if child and child.get("status") in {"queued", "running"}:
-                            update_job(
-                                self.db_path,
-                                child_id,
-                                status="failed",
-                                error=f"subagent_process_exit_{process.exitcode}",
-                            )
-                            child = get_job(self.db_path, child_id)
-                        if child:
-                            summary = (
-                                child.get("output")
-                                or child.get("error")
-                                or f"Child exited with code {process.exitcode}."
-                            )
-                            append_subagent_summary(
-                                self.db_path, job_id, child_id, summary
-                            )
-                            # Keep the persisted worker row for registry views.
-                    with self._subagents_lock:
-                        if not self._subagents.get(job_id):
-                            self._subagents.pop(job_id, None)
-                    return True
-                with self._subagents_lock:
-                    has_children = bool(self._subagents.get(job_id))
-                if not wait_for_one or not has_children or cancel_event.is_set():
-                    return False
-                time.sleep(0.05)
-
-        def cancel_subagents_if_requested() -> None:
-            """Cancel subagents if requested function."""
-            if cancel_event.is_set():
-                self._cancel_subagents(job_id)
 
         # Per-task loop state for the zero-delta state-hash circuit breaker (Fix 3).
         last_evaluator_state_hash: str | None = None
         last_evaluated_task_id: str | None = None
 
-        while True:
-            refreshed_job = get_job(self.db_path, job_id)
-            if refreshed_job is not None:
-                job = refreshed_job
-                # A steering message may arrive after the prior loop has
-                # returned but before finalize_job_or_continue restarts it.
-                # Reload durable context at this boundary so the next model
-                # request cannot inherit the previous turn's local snapshot.
-                task_context = normalize_context(job.get("task_context") or {})
-                context_checkpoint = job.get("context_checkpoint", context_checkpoint)
-                active_task_id = (job.get("active_task") or {}).get("id")
-            mode = job.get("mode", "agent")
+        # Subagents launched by this job live in a job-scoped runtime state so
+        # their task ids persist across turns and two concurrent jobs cannot
+        # share a task manager. The sampling callback resolves the job's
+        # current model lazily, so a mid-job model switch applies to new
+        # subagents.
+        from .agent.subagent_sampling import build_sampling_callback
+        from .tools.lib.utils.subagents import runtime_scope
+
+        def _job_sampling(system_prompt, messages, max_tokens):
             with self._model_lock:
-                model = self.llm_model
-                provider = self.llm_provider
-                providers = deepcopy(self.llm_providers)
-                selected_model = self.selected_model
-            providers.sort(key=lambda item: item.get("id") != selected_model)
-            turn_start_history_len = len(history)
-            result: dict[str, Any] = run_agent_loop(
-                prompt=job["prompt"],
-                history=history,
-                model=model,
-                provider=provider,
-                llm_providers=providers,
-                mcp_tools=conversation_mcp.list_tools(history=history),
-                mcp_tool_schemas=conversation_mcp.tool_schemas(history=history),
-                tool_executor=(
-                    lambda name, args: _plan_mode_tool_executor(
-                        conversation_mcp, name, args
+                active = next(
+                    (e for e in self.llm_providers if e.get("id") == self.selected_model),
+                    None,
+                ) or (self.llm_providers[0] if self.llm_providers else None)
+            if active is None:
+                raise RuntimeError("no_llm_provider_configured")
+            return build_sampling_callback(active, cancel_event=cancel_event)(
+                system_prompt, messages, max_tokens
+            )
+
+        def _task_state_provider() -> dict[str, Any] | None:
+            fresh = get_job(self.db_path, job_id) or {}
+            return (fresh.get("active_task") or {}).get("compiled_state")
+
+        scope = runtime_scope(
+            job_id=job_id,
+            sampling_fn=_job_sampling,
+            task_state_provider=_task_state_provider,
+        )
+        _subagent_state = scope.__enter__()
+        job_runtime.register_job(job_id, cancel_event)
+        job_runtime.register_cancel_handler(
+            job_id, lambda: _subagent_state.cancel_all(reason="job_stopped")
+        )
+        job_token = job_runtime.set_job(job_id)
+
+        try:
+            while True:
+                refreshed_job = get_job(self.db_path, job_id)
+                if refreshed_job is not None:
+                    job = refreshed_job
+                    # A steering message may arrive after the prior loop has
+                    # returned but before finalize_job_or_continue restarts it.
+                    # Reload durable context at this boundary so the next model
+                    # request cannot inherit the previous turn's local snapshot.
+                    task_context = normalize_context(job.get("task_context") or {})
+                    context_checkpoint = job.get("context_checkpoint", context_checkpoint)
+                    active_task_id = (job.get("active_task") or {}).get("id")
+                    compiled_state = (job.get("active_task") or {}).get("compiled_state")
+                mode = job.get("mode", "agent")
+                with self._model_lock:
+                    model = self.llm_model
+                    provider = self.llm_provider
+                    providers = deepcopy(self.llm_providers)
+                    selected_model = self.selected_model
+                providers.sort(key=lambda item: item.get("id") != selected_model)
+                turn_start_history_len = len(history)
+                result: dict[str, Any] = run_agent_loop(
+                    prompt=job["prompt"],
+                    history=history,
+                    model=model,
+                    provider=provider,
+                    llm_providers=providers,
+                    mcp_tools=conversation_mcp.list_tools(history=history),
+                    mcp_tool_schemas=conversation_mcp.tool_schemas(history=history),
+                    tool_executor=(
+                        lambda name, args: _plan_mode_tool_executor(
+                            conversation_mcp, name, args
+                        )
                     )
-                )
-                if mode == "plan"
-                else conversation_mcp.call_tool,
-                task_context=task_context,
-                session_context=job.get("session_context") or {},
-                task_context_provider=reload_task_context,
-                context_checkpoint=context_checkpoint,
-                thinking_level=(
-                    job.get("thinking_level")
-                    if mode == "multiagent" or job.get("thinking_level_overridden")
-                    else None
-                ),
-                first_main_request_pending=(
-                    job.get("parent_job_id") is None
-                    and mode in {"agent", "plan", "multiagent"}
-                    and not has_main_agent_model_request(self.db_path, job_id)
-                ),
-                context_budget_tokens=self.context_budget_tokens,
-                model_request_budget_tokens=self.model_request_budget_tokens,
-                compaction_request_budget_tokens=self.compaction_request_budget_tokens,
-                compaction_trigger_ratio=self.compaction_trigger_ratio,
-                overflow_compaction_retries=self.overflow_compaction_retries,
-                task_context_budget_tokens=self.task_context_budget_tokens,
-                session_context_budget_tokens=self.session_context_budget_tokens,
-                tool_result_preview_chars=self.tool_result_preview_chars,
-                agent_prompt=self.agent_prompts.get(
-                    job.get("mode", "agent"), self.agent_prompts["agent"]
-                ),
-                mode=mode,
-                plan_path=str(
-                    Path(job.get("workspace_root") or os.getcwd()) / "plan.md"
-                ),
-                mode_change_callback=lambda selected_mode: update_job_mode(
-                    self.db_path, job_id, selected_mode
-                ),
-                mode_provider=lambda: (get_job(self.db_path, job_id) or {}).get(
-                    "mode", "agent"
-                ),
-                thinking_level_updater=(
-                    lambda level: update_job(
+                    if mode == "plan"
+                    else conversation_mcp.call_tool,
+                    task_context=task_context,
+                    compiled_state=compiled_state,
+                    # job_id identifies the conversation for the session-scoped
+                    # tool/instruction caches (never the shared repository path).
+                    session_context={**(job.get("session_context") or {}), "job_id": job_id},
+                    task_context_provider=reload_task_context,
+                    context_checkpoint=context_checkpoint,
+                    thinking_level=(
+                        job.get("thinking_level")
+                        if job.get("thinking_level_overridden")
+                        else None
+                    ),
+                    first_main_request_pending=(
+                        not has_main_agent_model_request(self.db_path, job_id)
+                    ),
+                    context_budget_tokens=self.context_budget_tokens,
+                    model_request_budget_tokens=self.model_request_budget_tokens,
+                    compaction_request_budget_tokens=self.compaction_request_budget_tokens,
+                    compaction_trigger_ratio=self.compaction_trigger_ratio,
+                    overflow_compaction_retries=self.overflow_compaction_retries,
+                    task_context_budget_tokens=self.task_context_budget_tokens,
+                    session_context_budget_tokens=self.session_context_budget_tokens,
+                    tool_result_preview_chars=self.tool_result_preview_chars,
+                    agent_prompt=self.agent_prompts.get(
+                        job.get("mode", "agent"), self.agent_prompts["agent"]
+                    ),
+                    tool_instruction_modules=self.tool_instruction_modules,
+                    mode=mode,
+                    plan_path=str(
+                        Path(job.get("workspace_root") or os.getcwd()) / "plan.md"
+                    ),
+                    plan_approval_callback=lambda selected_mode: update_job_mode(
+                        self.db_path, job_id, selected_mode
+                    ),
+                    mode_provider=lambda: (get_job(self.db_path, job_id) or {}).get(
+                        "mode", "agent"
+                    ),
+                    thinking_level_updater=(
+                        lambda level: update_job(
+                            self.db_path,
+                            job_id,
+                            status="running",
+                            thinking_level=level,
+                            update_thinking_level=True,
+                            error=None,
+                        )
+                    ),
+                    context_updater=persist_context,
+                    cancellation_checker=cancel_event.is_set,
+                    steering_message_consumer=consume_and_classify,
+                    stale_goal_warning_state_provider=lambda: stale_goal_warning_cleared(
+                        self.db_path, job_id
+                    ),
+                    model_request_recorder=lambda request: record_model_request(
                         self.db_path,
                         job_id,
-                        status="running",
-                        thinking_level=level,
-                        update_thinking_level=True,
-                        error=None,
-                    )
-                )
-                if job.get("parent_job_id") is None
-                else None,
-                allow_subagents=False,
-                context_updater=persist_context,
-                cancellation_checker=cancel_event.is_set,
-                steering_message_consumer=consume_and_classify,
-                stale_goal_warning_state_provider=lambda: stale_goal_warning_cleared(
-                    self.db_path, job_id
-                ),
-                model_request_recorder=lambda request: record_model_request(
-                    self.db_path,
-                    job_id,
-                    request["model"],
-                    {
-                        key: value
-                        for key, value in request.items()
-                        if key != "request_type"
-                    },
-                    input_tokens=estimate_tokens(
-                        request.get("messages", []),
-                        model=request.get("model", "gpt-4o-mini"),
-                        tools=request.get("tools") or None,
-                    ),
-                    request_type=request.get("request_type"),
-                ),
-                model_usage_recorder=lambda request_id, input_tokens, output_tokens: (
-                    update_model_request_usage(
-                        self.db_path,
-                        request_id,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                    )
-                ),
-                history_updater=lambda current: update_job(
-                    self.db_path, job_id, status="running", history=current, error=None
-                ),
-                progress_publisher=lambda event: self.publish_progress(job_id, event),
-                is_parent_agent=job.get("parent_job_id") is None
-                and mode == "multiagent",
-                spawn_subagent_callback=spawn_subagent
-                if job.get("parent_job_id") is None and mode == "multiagent"
-                else None,
-                defer_user_messages_pending=lambda: self._has_deferred_subagents(
-                    job_id
-                ),
-                wait_for_result_pending=lambda: self._has_waiting_subagents(job_id),
-                coordinator_working_path=coordinator_working_path
-                if job.get("parent_job_id") is None
-                else None,
-                execution_registry_callback=lambda args: (
-                    manage_execution_registry_for_agent(
-                        self.db_path,
-                        job.get("parent_job_id") or job_id,
-                        args["action"],
-                        owner=job_id,
-                        **{
-                            k: v
-                            for k, v in args.items()
-                            if k not in {"action", "conversation_id"}
+                        request["model"],
+                        {
+                            key: value
+                            for key, value in request.items()
+                            if key != "request_type"
                         },
+                        input_tokens=estimate_tokens(
+                            request.get("messages", []),
+                            model=request.get("model", "gpt-4o-mini"),
+                            tools=request.get("tools") or None,
+                        ),
+                        request_type=request.get("request_type"),
+                    ),
+                    model_usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                        update_model_request_usage(
+                            self.db_path,
+                            request_id,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                        )
+                    ),
+                    history_updater=lambda current: update_job(
+                        self.db_path, job_id, status="running", history=current, error=None
+                    ),
+                    progress_publisher=lambda event: self.publish_progress(job_id, event),
+                    mcp_tool_schemas_provider=lambda msgs: conversation_mcp.tool_schemas(
+                        history=msgs
+                    ),
+                )
+                result_task_id = active_task_id
+
+                successful_id = (
+                    result.get("selected_model")
+                    if result.get("status") == "completed"
+                    and result.get("selected_model_fallback")
+                    else None
+                )
+                if successful_id and successful_id != selected_model:
+                    self.set_model_id(successful_id, expected_current=selected_model)
+
+                status = result.get("status", "failed")
+                if cancel_event.is_set():
+                    # The user stopped this session. Skip mode changes, goal
+                    # evaluation and any continuation: the run is over. If a new
+                    # turn re-queued the job meanwhile, leave it to that run.
+                    current = get_job(self.db_path, job_id) or {}
+                    if current.get("status") not in {"queued", "completed", "failed"}:
+                        finalize_job_or_continue(
+                            self.db_path,
+                            job_id,
+                            status="cancelled",
+                            history=result.get("history", history),
+                            output="Stopped by user.",
+                            error=None,
+                            expected_task_id=result_task_id,
+                        )
+                    return
+                if status == "mode_changed":
+                    history = result.get("history", history)
+                    update_job(
+                        self.db_path, job_id, status="running", history=history, error=None
                     )
-                ),
-                execution_registry_conversation_id=job.get("parent_job_id") or job_id,
-                mcp_tool_schemas_provider=lambda msgs: conversation_mcp.tool_schemas(
-                    history=msgs
-                ),
-            )
-            result_task_id = active_task_id
-
-            # A coordinator cannot finish before its children. Every child
-            # completion is written to parent history, then the main loop runs
-            # again to inspect and validate that result while other children
-            # may still be active.
-            cancel_subagents_if_requested()
-            if collect_finished_subagents(wait_for_one=False):
-                set_parent_coordination_status(self.db_path, job_id, "active")
-                refreshed = get_job(self.db_path, job_id)
-                if refreshed:
-                    history = refreshed["history"]
-                if not cancel_event.is_set():
                     continue
-            if job.get("parent_job_id") is None and self._has_waiting_subagents(job_id):
-                set_parent_coordination_status(
-                    self.db_path, job_id, "waiting_for_children"
-                )
-                while self._has_waiting_subagents(job_id) and not cancel_event.is_set():
-                    if not collect_finished_subagents(wait_for_one=True):
-                        break
-                if self._has_waiting_subagents(job_id):
+                evaluation_job = get_job(self.db_path, job_id) or {}
+                if (evaluation_job.get("active_task") or {}).get("id") != result_task_id:
+                    # Steering started a new episode while this turn ran. The old
+                    # episode was archived by start_task_episode, so its result
+                    # must not be evaluated against the new specification.
+                    history = evaluation_job.get("history", history)
                     continue
-                set_parent_coordination_status(self.db_path, job_id, "active")
-                refreshed = get_job(self.db_path, job_id)
-                if refreshed:
-                    history = refreshed["history"]
-                continue
-            if job.get("parent_job_id") is None and self._has_subagents(job_id):
-                set_parent_coordination_status(
-                    self.db_path, job_id, "waiting_for_children"
-                )
-                collect_finished_subagents(wait_for_one=True)
-                refreshed = get_job(self.db_path, job_id)
-                if refreshed:
-                    history = refreshed["history"]
-                continue
+                contract = evaluation_job.get("goal_contract") or {}
+                evaluation_task_id = result_task_id
+                if status == "completed" and contract and mode == "agent":
+                    from .agent.goals import (
+                        compute_evaluator_state_hash,
+                        configured_evaluation_entry,
+                        evaluate_goal,
+                    )
 
-            successful_id = (
-                result.get("selected_model")
-                if result.get("status") == "completed"
-                and result.get("selected_model_fallback")
-                else None
-            )
-            if successful_id and successful_id != selected_model:
-                self.set_model_id(successful_id, expected_current=selected_model)
+                    # Compute the number of tool calls this turn made.
+                    turn_history = result.get("history", history)[turn_start_history_len:]
+                    turn_tool_calls = sum(
+                        len(msg.get("tool_calls") or [])
+                        for msg in turn_history
+                        if msg.get("role") == "assistant"
+                    )
+                    turn_output = result.get("output")
+                    has_non_empty_output = isinstance(turn_output, str) and turn_output.strip()
 
-            status = result.get("status", "failed")
-            if status == "mode_changed":
-                history = result.get("history", history)
-                update_job(
-                    self.db_path, job_id, status="running", history=history, error=None
-                )
-                continue
-            if job.get("parent_job_id") is None:
-                set_parent_coordination_status(self.db_path, job_id, "active")
-            if cancel_event.is_set():
-                status: str = "cancelled"
-                result["output"] = "Stopped by user."
-            evaluation_job = get_job(self.db_path, job_id) or {}
-            if (evaluation_job.get("active_task") or {}).get("id") != result_task_id:
-                history = evaluation_job.get("history", history)
-                continue
-            contract = evaluation_job.get("goal_contract") or {}
-            evaluation_task_id = result_task_id
-            if status == "completed" and contract and mode == "agent":
-                from .agent.goals import (
-                    compute_evaluator_state_hash,
-                    configured_evaluation_entry,
-                    evaluate_goal,
-                )
-
-                # Compute the number of tool calls this turn made.
-                turn_history = result.get("history", history)[turn_start_history_len:]
-                turn_tool_calls = sum(
-                    len(msg.get("tool_calls") or [])
-                    for msg in turn_history
-                    if msg.get("role") == "assistant"
-                )
-                turn_output = result.get("output")
-                has_non_empty_output = isinstance(turn_output, str) and turn_output.strip()
-
-                # Reset circuit-breaker state when the active task changes.
-                if last_evaluated_task_id != evaluation_task_id:
-                    last_evaluator_state_hash = None
-                    last_evaluated_task_id = None
-
-                # Fix 1 — Orchestrator Short-Circuit for pure conversational / zero-tool turns.
-                # Conditions: 0 tool calls, non-empty text output, no pending work / blockers /
-                # acceptance_criteria / plan in task_context, no execution evidence, objective
-                # is not an actionable follow-up.
-                tc_for_check = evaluation_job.get("task_context") or {}
-                plan_value = tc_for_check.get("plan")
-                has_plan = bool(plan_value.strip() if isinstance(plan_value, str) else plan_value)
-                _is_conversational = (
-                    turn_tool_calls == 0
-                    and has_non_empty_output
-                    and not has_plan
-                    and not tc_for_check.get("acceptance_criteria")
-                    and not tc_for_check.get("pending_work")
-                    and not tc_for_check.get("blockers")
-                    and not contract.get("pending_work")
-                    and not contract.get("blockers")
-                    and not _is_actionable_followup(contract.get("objective") or "")
-                )
-                if _is_conversational:
-                    contract["status"] = "completed"
-                    contract["stop_reason"] = None
-                    contract["criteria"] = [
-                        {**c, "status": "passed", "evidence": "Conversational short-circuit: assistant response delivered."}
-                        for c in contract.get("criteria", [])
-                    ]
-                    if update_goal_contract_for_task(
-                        self.db_path, job_id, evaluation_task_id, contract
-                    ):
+                    # Reset circuit-breaker state when the active task changes.
+                    if last_evaluated_task_id != evaluation_task_id:
                         last_evaluator_state_hash = None
                         last_evaluated_task_id = None
-                    # skip evaluate_goal entirely
-                else:
-                    try:
-                        # Fix 3 — Zero-Delta State-Hash Circuit Breaker.
-                        current_state_hash = compute_evaluator_state_hash(
-                            contract=contract,
-                            task_context=evaluation_job.get("task_context"),
-                            history=result.get("history", history)[
-                                (evaluation_job.get("active_task") or {}).get(
-                                    "history_start_index", 0
-                                ):
-                            ],
-                        )
-                        if (
-                            last_evaluated_task_id == evaluation_task_id
-                            and current_state_hash == last_evaluator_state_hash
-                        ):
-                            # State did not change since last evaluation — do not invoke LLM.
-                            if turn_tool_calls == 0 and has_non_empty_output and not _is_actionable_followup(
-                                contract.get("objective") or ""
-                            ):
-                                # Non-actionable, non-progressing: complete cleanly.
-                                contract["status"] = "completed"
-                                contract["stop_reason"] = None
-                                contract["criteria"] = [
-                                    {**c, "status": "passed", "evidence": "Zero-delta short-circuit: assistant replied with no state change."}
-                                    for c in contract.get("criteria", [])
-                                ]
-                                update_goal_contract_for_task(
-                                    self.db_path, job_id, evaluation_task_id, contract
-                                )
-                            else:
-                                # Stall: mark blocked to prevent an infinite loop.
-                                contract.update(
-                                    status="blocked",
-                                    stop_reason="evaluator_zero_delta_stall",
-                                    blockers=["No state progress after goal evaluation retry."],
-                                )
-                                status = "blocked"
-                                update_goal_contract_for_task(
-                                    self.db_path, job_id, evaluation_task_id, contract
-                                )
-                        else:
-                            record_active_task_result(
-                                self.db_path, job_id, evaluation_task_id, result.get("output")
-                            )
-                            evaluation_entry = configured_evaluation_entry(
-                                providers, result.get("selected_model")
-                            )
-                            evaluation_api_key = evaluation_entry.get("api_key")
-                            if not evaluation_api_key and evaluation_entry.get("api_key_env"):
-                                evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
-                            task_history_for_eval = result.get("history", history)[
-                                (evaluation_job.get("active_task") or {}).get(
-                                    "history_start_index", 0
-                                ):
-                            ]
-                            evaluation = evaluate_goal(
-                                model=evaluation_entry["model"],
-                                provider=evaluation_entry["provider"],
-                                contract=contract,
-                                task_context=evaluation_job.get("task_context"),
-                                history=task_history_for_eval,
-                                turn_tool_call_count=turn_tool_calls,
-                                request_recorder=lambda request: record_model_request(
-                                    self.db_path,
-                                    job_id,
-                                    request["model"],
-                                    request,
-                                    input_tokens=max(
-                                        1,
-                                        len(
-                                            __import__("json").dumps(
-                                                request.get("messages", []), ensure_ascii=False
-                                            )
-                                        )
-                                        // 4,
-                                    ),
-                                    request_type="goal_evaluator",
-                                ),
-                                usage_recorder=lambda request_id, input_tokens, output_tokens: (
-                                    update_model_request_usage(
-                                        self.db_path,
-                                        request_id,
-                                        input_tokens=input_tokens,
-                                        output_tokens=output_tokens,
-                                    )
-                                ),
-                                api_key=evaluation_api_key,
-                                api_base=evaluation_entry.get("base_url"),
-                            )
-                            # Update circuit-breaker state BEFORE mutating contract with eval
-                            # results, so the next loop sees the same pre-eval contract hash.
-                            last_evaluated_task_id = evaluation_task_id
 
-                            latest_job = get_job(self.db_path, job_id) or {}
-                            if (latest_job.get("active_task") or {}).get(
-                                "id"
-                            ) != evaluation_task_id:
-                                history = latest_job.get("history", history)
-                                continue
-                            contract["criteria"] = evaluation["criteria"]
-                            contract["pending_work"] = evaluation["pending_work"]
-                            contract["blockers"] = evaluation["blockers"]
-                            # Store hash AFTER contract is mutated so next loop's pre-call
-                            # hash (computed from the refreshed contract) matches it.
-                            last_evaluator_state_hash = compute_evaluator_state_hash(
+                    # Fix 1 — Orchestrator Short-Circuit for pure conversational / zero-tool turns.
+                    # Conditions: 0 tool calls, non-empty text output, no pending work / blockers /
+                    # acceptance_criteria / plan in task_context, no execution evidence, objective
+                    # is not an actionable follow-up.
+                    tc_for_check = evaluation_job.get("task_context") or {}
+                    plan_value = tc_for_check.get("plan")
+                    has_plan = bool(plan_value.strip() if isinstance(plan_value, str) else plan_value)
+                    _is_conversational = (
+                        turn_tool_calls == 0
+                        and has_non_empty_output
+                        and not has_plan
+                        and not tc_for_check.get("acceptance_criteria")
+                        and not tc_for_check.get("pending_work")
+                        and not tc_for_check.get("blockers")
+                        and not contract.get("pending_work")
+                        and not contract.get("blockers")
+                        and not _is_actionable_followup(contract.get("objective") or "")
+                    )
+                    if _is_conversational:
+                        contract["status"] = "completed"
+                        contract["stop_reason"] = None
+                        contract["criteria"] = [
+                            {**c, "status": "passed", "evidence": "Conversational short-circuit: assistant response delivered."}
+                            for c in contract.get("criteria", [])
+                        ]
+                        if update_goal_contract_for_task(
+                            self.db_path, job_id, evaluation_task_id, contract
+                        ):
+                            last_evaluator_state_hash = None
+                            last_evaluated_task_id = None
+                        # skip evaluate_goal entirely
+                    else:
+                        try:
+                            # Fix 3 — Zero-Delta State-Hash Circuit Breaker.
+                            current_state_hash = compute_evaluator_state_hash(
                                 contract=contract,
                                 task_context=evaluation_job.get("task_context"),
-                                history=task_history_for_eval,
+                                history=result.get("history", history)[
+                                    (evaluation_job.get("active_task") or {}).get(
+                                        "history_start_index", 0
+                                    ):
+                                ],
                             )
-                            if evaluation["complete"]:
-                                contract["status"] = "completed"
-                                contract["stop_reason"] = None
-                                if not update_goal_contract_for_task(
-                                    self.db_path, job_id, evaluation_task_id, contract
+                            if (
+                                last_evaluated_task_id == evaluation_task_id
+                                and current_state_hash == last_evaluator_state_hash
+                            ):
+                                # State did not change since last evaluation — do not invoke LLM.
+                                if turn_tool_calls == 0 and has_non_empty_output and not _is_actionable_followup(
+                                    contract.get("objective") or ""
                                 ):
-                                    latest_job = get_job(self.db_path, job_id) or {}
-                                    history = latest_job.get("history", history)
-                                    continue
-                            elif evaluation.get("awaiting_user_input"):
-                                # Fix 2 — awaiting_user_input: deliver the agent's question cleanly.
-                                contract["status"] = "completed"
-                                contract["stop_reason"] = "awaiting_user_input"
-                                if not update_goal_contract_for_task(
-                                    self.db_path, job_id, evaluation_task_id, contract
-                                ):
-                                    latest_job = get_job(self.db_path, job_id) or {}
-                                    history = latest_job.get("history", history)
-                                    continue
-                            else:
-                                blockers = evaluation.get("blockers") or []
-                                if blockers:
+                                    # Non-actionable, non-progressing: complete cleanly.
+                                    contract["status"] = "completed"
+                                    contract["stop_reason"] = None
+                                    contract["criteria"] = [
+                                        {**c, "status": "passed", "evidence": "Zero-delta short-circuit: assistant replied with no state change."}
+                                        for c in contract.get("criteria", [])
+                                    ]
+                                    update_goal_contract_for_task(
+                                        self.db_path, job_id, evaluation_task_id, contract
+                                    )
+                                else:
+                                    # Stall: mark blocked to prevent an infinite loop.
                                     contract.update(
                                         status="blocked",
-                                        stop_reason="evaluator_blocker",
-                                        blockers=blockers,
+                                        stop_reason="evaluator_zero_delta_stall",
+                                        blockers=["No state progress after goal evaluation retry."],
                                     )
                                     status = "blocked"
+                                    update_goal_contract_for_task(
+                                        self.db_path, job_id, evaluation_task_id, contract
+                                    )
+                            else:
+                                record_active_task_result(
+                                    self.db_path, job_id, evaluation_task_id, result.get("output")
+                                )
+                                evaluation_entry = configured_evaluation_entry(
+                                    providers, result.get("selected_model")
+                                )
+                                evaluation_api_key = evaluation_entry.get("api_key")
+                                if not evaluation_api_key and evaluation_entry.get("api_key_env"):
+                                    evaluation_api_key = os.getenv(evaluation_entry["api_key_env"])
+                                task_history_for_eval = result.get("history", history)[
+                                    (evaluation_job.get("active_task") or {}).get(
+                                        "history_start_index", 0
+                                    ):
+                                ]
+                                evaluation = evaluate_goal(
+                                    model=evaluation_entry["model"],
+                                    provider=evaluation_entry["provider"],
+                                    contract=contract,
+                                    task_context=evaluation_job.get("task_context"),
+                                    history=task_history_for_eval,
+                                    turn_tool_call_count=turn_tool_calls,
+                                    request_recorder=lambda request: record_model_request(
+                                        self.db_path,
+                                        job_id,
+                                        request["model"],
+                                        request,
+                                        input_tokens=max(
+                                            1,
+                                            len(
+                                                __import__("json").dumps(
+                                                    request.get("messages", []), ensure_ascii=False
+                                                )
+                                            )
+                                            // 4,
+                                        ),
+                                        request_type="goal_evaluator",
+                                    ),
+                                    usage_recorder=lambda request_id, input_tokens, output_tokens: (
+                                        update_model_request_usage(
+                                            self.db_path,
+                                            request_id,
+                                            input_tokens=input_tokens,
+                                            output_tokens=output_tokens,
+                                        )
+                                    ),
+                                    api_key=evaluation_api_key,
+                                    api_base=evaluation_entry.get("base_url"),
+                                    cancellation_checker=cancel_event.is_set,
+                                )
+                                if evaluation.get("status") == "cancelled":
+                                    finalize_job_or_continue(
+                                        self.db_path,
+                                        job_id,
+                                        status="cancelled",
+                                        history=result.get("history", history),
+                                        output="Stopped by user.",
+                                        error=None,
+                                        expected_task_id=result_task_id,
+                                    )
+                                    return
+                                # Update circuit-breaker state BEFORE mutating contract with eval
+                                # results, so the next loop sees the same pre-eval contract hash.
+                                last_evaluated_task_id = evaluation_task_id
+
+                                latest_job = get_job(self.db_path, job_id) or {}
+                                if (latest_job.get("active_task") or {}).get(
+                                    "id"
+                                ) != evaluation_task_id:
+                                    history = latest_job.get("history", history)
+                                    continue
+                                contract["criteria"] = evaluation["criteria"]
+                                contract["pending_work"] = evaluation["pending_work"]
+                                contract["blockers"] = evaluation["blockers"]
+                                # Store hash AFTER contract is mutated so next loop's pre-call
+                                # hash (computed from the refreshed contract) matches it.
+                                last_evaluator_state_hash = compute_evaluator_state_hash(
+                                    contract=contract,
+                                    task_context=evaluation_job.get("task_context"),
+                                    history=task_history_for_eval,
+                                )
+                                if evaluation["complete"]:
+                                    contract["status"] = "completed"
+                                    contract["stop_reason"] = None
+                                    if not update_goal_contract_for_task(
+                                        self.db_path, job_id, evaluation_task_id, contract
+                                    ):
+                                        latest_job = get_job(self.db_path, job_id) or {}
+                                        history = latest_job.get("history", history)
+                                        continue
+                                elif evaluation.get("awaiting_user_input"):
+                                    # Fix 2 — awaiting_user_input: deliver the agent's question cleanly.
+                                    contract["status"] = "completed"
+                                    contract["stop_reason"] = "awaiting_user_input"
                                     if not update_goal_contract_for_task(
                                         self.db_path, job_id, evaluation_task_id, contract
                                     ):
@@ -1366,187 +1125,120 @@ class JobWorkerManager:
                                         history = latest_job.get("history", history)
                                         continue
                                 else:
-                                    contract["status"] = "active"
-                                    if not update_goal_contract_for_task(
-                                        self.db_path, job_id, evaluation_task_id, contract
-                                    ):
-                                        latest_job = get_job(self.db_path, job_id) or {}
-                                        history = latest_job.get("history", history)
+                                    blockers = evaluation.get("blockers") or []
+                                    if blockers:
+                                        contract.update(
+                                            status="blocked",
+                                            stop_reason="evaluator_blocker",
+                                            blockers=blockers,
+                                        )
+                                        status = "blocked"
+                                        if not update_goal_contract_for_task(
+                                            self.db_path, job_id, evaluation_task_id, contract
+                                        ):
+                                            latest_job = get_job(self.db_path, job_id) or {}
+                                            history = latest_job.get("history", history)
+                                            continue
+                                    else:
+                                        contract["status"] = "active"
+                                        if not update_goal_contract_for_task(
+                                            self.db_path, job_id, evaluation_task_id, contract
+                                        ):
+                                            latest_job = get_job(self.db_path, job_id) or {}
+                                            history = latest_job.get("history", history)
+                                            continue
+                                        history = result.get("history", history)
+                                        pending = "; ".join(
+                                            str(item) for item in contract["pending_work"] if item
+                                        )
+                                        if not pending:
+                                            pending: str = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
+                                        history.append(
+                                            {
+                                                "role": "system",
+                                                "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion.",
+                                            }
+                                        )
+                                        update_job(
+                                            self.db_path,
+                                            job_id,
+                                            status="running",
+                                            history=history,
+                                            error=None,
+                                        )
                                         continue
-                                    history = result.get("history", history)
-                                    pending = "; ".join(
-                                        str(item) for item in contract["pending_work"] if item
-                                    )
-                                    if not pending:
-                                        pending: str = "The evidence does not yet establish that the request is complete. Continue working and verify the remaining criterion."
-                                    history.append(
-                                        {
-                                            "role": "system",
-                                            "content": f"Goal evaluation found unfinished work: {pending}. Continue the task, try a different approach or mark the issue as blocking, then provide a final response when evidence supports completion.",
-                                        }
-                                    )
-                                    update_job(
-                                        self.db_path,
-                                        job_id,
-                                        status="running",
-                                        history=history,
-                                        error=None,
-                                    )
-                                    continue
-                    except Exception as exc:
-                        latest_job = get_job(self.db_path, job_id) or {}
-                        if (latest_job.get("active_task") or {}).get(
-                            "id"
-                        ) != evaluation_task_id:
-                            history = latest_job.get("history", history)
-                            continue
-                        status: str = "failed"
-                        result["output"] = None
-                        result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
-                        contract["stop_reason"] = "goal_evaluation_failed"
-                        if not update_goal_contract_for_task(
-                            self.db_path, job_id, evaluation_task_id, contract
-                        ):
+                        except Exception as exc:
                             latest_job = get_job(self.db_path, job_id) or {}
-                            history = latest_job.get("history", history)
-                            continue
-            elif status == "awaiting_input" and contract:
-                contract.update(
-                    status="blocked",
-                    stop_reason="awaiting_input",
-                    blockers=[
-                        (result.get("pending_question") or {}).get(
-                            "question", "User input required"
-                        )
-                    ],
-                )
-                update_goal_contract_for_task(
-                    self.db_path, job_id, evaluation_task_id, contract
-                )
-            if status not in {"awaiting_input", "completed", "failed", "blocked", "cancelled"}:
-                status: str = "failed"
+                            if (latest_job.get("active_task") or {}).get(
+                                "id"
+                            ) != evaluation_task_id:
+                                history = latest_job.get("history", history)
+                                continue
+                            status: str = "failed"
+                            result["output"] = None
+                            result["error"] = f"goal_evaluation_failed:{type(exc).__name__}"
+                            contract["stop_reason"] = "goal_evaluation_failed"
+                            if not update_goal_contract_for_task(
+                                self.db_path, job_id, evaluation_task_id, contract
+                            ):
+                                latest_job = get_job(self.db_path, job_id) or {}
+                                history = latest_job.get("history", history)
+                                continue
+                elif status == "awaiting_input" and contract:
+                    contract.update(
+                        status="blocked",
+                        stop_reason="awaiting_input",
+                        blockers=[
+                            (result.get("pending_question") or {}).get(
+                                "question", "User input required"
+                            )
+                        ],
+                    )
+                    update_goal_contract_for_task(
+                        self.db_path, job_id, evaluation_task_id, contract
+                    )
+                if status not in {"awaiting_input", "completed", "failed", "blocked", "cancelled"}:
+                    status: str = "failed"
 
-            should_continue, history = finalize_job_or_continue(
-                self.db_path,
-                job_id,
-                status=status,
-                history=result.get("history", history),
-                output=result.get("output"),
-                error=result.get("error"),
-                pending_question=result.get("pending_question"),
-                pending_tool_call_id=result.get("pending_tool_call_id"),
-                expected_task_id=result_task_id,
-            )
-            if should_continue:
-                continue
-
-            with self._model_lock:
-                result_model = result.get("selected_model")
-                if status == "completed" and result_model:
-                    self._responsive.add(result_model)
-                elif status == "failed":
-                    for entry in providers:
-                        model_id = entry.get("id")
-                        if model_id:
-                            self._responsive.discard(model_id)
-            return
-
-    def _has_subagents(self, parent_job_id: str) -> bool:
-        """Has subagents function."""
-        with self._subagents_lock:
-            return bool(self._subagents.get(parent_job_id))
-
-    def _has_deferred_subagents(self, parent_job_id: str) -> bool:
-        """Has deferred subagents function."""
-        with self._subagents_lock:
-            return bool(self._deferred_subagents.get(parent_job_id))
-
-    def _has_waiting_subagents(self, parent_job_id: str) -> bool:
-        """Has waiting subagents function."""
-        with self._subagents_lock:
-            return bool(self._waiting_subagents.get(parent_job_id))
-
-    @staticmethod
-    def _serve_subagent_mcp(
-        connection: Any,
-        client: Any,
-        db_path: str | None = None,
-        conversation_id: str | None = None,
-    ) -> None:
-        """Serve child tool calls through its parent conversation's MCP session."""
-        if not callable(getattr(connection, "recv", None)):
-            return
-        try:
-            while True:
-                message = connection.recv()
-                if not isinstance(message, dict) or message.get("type") == "result":
-                    return
-                if message.get("type") != "tool_call":
-                    continue
-                try:
-                    tool_name = message.get("name")
-                    arguments = message.get("arguments", {})
+                if status == "completed":
+                    fresh = get_job(self.db_path, job_id) or {}
                     if (
-                        tool_name == "manage_execution_registry"
-                        and db_path
-                        and conversation_id
+                        (fresh.get("active_task") or {}).get("id") != result_task_id
                     ):
-                        from .database import manage_execution_registry_for_agent
-
-                        child_id = message.get("agent_id")
-                        result = manage_execution_registry_for_agent(
-                            db_path,
-                            conversation_id,
-                            arguments["action"],
-                            owner=child_id,
-                            **{
-                                k: v
-                                for k, v in arguments.items()
-                                if k not in {"action", "conversation_id"}
-                            },
-                        )
-                    else:
-                        result = client.call_tool(
-                            message["name"], message.get("arguments", {})
-                        )
-                    response: dict = {"id": message.get("id"), "result": result}
-                except Exception as exc:
-                    response: dict = {
-                        "id": message.get("id"),
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                connection.send(response)
-        except (EOFError, OSError):
-            return
-
-    def _cancel_subagents(self, parent_job_id: str) -> None:
-        """Terminate active child processes belonging to one parent job."""
-        with self._subagents_lock:
-            children = list(self._subagents.pop(parent_job_id, {}).items())
-            self._deferred_subagents.pop(parent_job_id, None)
-            self._waiting_subagents.pop(parent_job_id, None)
-        for child_id, (process, receiver, rpc_thread) in children:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=2)
-                if process.is_alive() and hasattr(process, "kill"):
-                    process.kill()
-                    process.join(timeout=1)
-            receiver.close()
-            rpc_thread.join(timeout=1)
-            child = get_job(self.db_path, child_id)
-            if child and child.get("status") in {"queued", "running"}:
-                update_job(
+                        # A new episode was started while this turn was in
+                        # flight; the old episode's result is already archived
+                        # by start_task_episode, so re-run against the new spec.
+                        history = fresh.get("history", history)
+                        continue
+                should_continue, history = finalize_job_or_continue(
                     self.db_path,
-                    child_id,
-                    status="cancelled",
-                    output="Stopped by parent.",
-                    error=None,
+                    job_id,
+                    status=status,
+                    history=result.get("history", history),
+                    output=result.get("output"),
+                    error=result.get("error"),
+                    pending_question=result.get("pending_question"),
+                    pending_tool_call_id=result.get("pending_tool_call_id"),
+                    expected_task_id=result_task_id,
                 )
-            if child:
-                append_subagent_summary(
-                    self.db_path,
-                    parent_job_id,
-                    child_id,
-                    child.get("output") or child.get("error") or "Stopped by parent.",
-                )
+                if should_continue:
+                    continue
+
+                with self._model_lock:
+                    result_model = result.get("selected_model")
+                    if status == "completed" and result_model:
+                        self._responsive.add(result_model)
+                    elif status == "failed":
+                        for entry in providers:
+                            model_id = entry.get("id")
+                            if model_id:
+                                self._responsive.discard(model_id)
+                return
+        finally:
+            # Cancel any subagents still running and release the job scope.
+            # Subagents never outlive the parent job, so none can keep
+            # operating on the workspace after the job ends.
+            _subagent_state.cancel_all(reason="parent_job_ended")
+            scope.__exit__(None, None, None)
+            job_runtime.reset_job(job_token)
+            job_runtime.unregister_job(job_id)

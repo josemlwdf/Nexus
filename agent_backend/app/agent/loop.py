@@ -1,9 +1,13 @@
 """Lightweight agent loop with optional LiteLLM integration."""
 
+import itertools
 import json
 import logging
 import os
+import random as _random
 import re
+import threading
+import time
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -42,28 +46,132 @@ def _is_context_overflow_error(exc: Exception) -> bool:
         or "prompt is too long" in text
     )
 
+class Cancelled(Exception):
+    """Raised when a job is stopped while a blocking call is in flight."""
+
+def call_with_cancellation(fn, cancellation_checker=None, *, poll_seconds: float = 0.1):
+    """Run a blocking provider call, returning as soon as the job is stopped.
+
+    Returns the call's value, or raises :class:`Cancelled` when
+    ``cancellation_checker`` reports the job was stopped first. The call runs on
+    a daemon thread so a stop request never waits for the provider; an abandoned
+    call finishes in the background and its result is discarded. Provider stdout
+    suppression is the caller's responsibility.
+    """
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=_run, daemon=True, name="provider-call")
+    thread.start()
+    while True:
+        thread.join(poll_seconds)
+        if not thread.is_alive():
+            break
+        if cancellation_checker is not None and cancellation_checker():
+            raise Cancelled("cancelled")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+def _is_transient_provider_error(exc: Exception) -> bool:
+    """Return True for retryable transport/rate-limit failures (HTTP 429/503)."""
+    text = str(exc).lower()
+    if "429" in text or "rate limit" in text or "too many requests" in text:
+        return True
+    if "503" in text or "service unavailable" in text or "overloaded" in text:
+        return True
+    return False
+
+
+def _is_nemotron_model(model: str) -> bool:
+    """Whether the resolved model id is a NVIDIA Nemotron model."""
+    return "nemotron" in str(model or "").casefold()
+
+
+def _apply_nemotron_thinking(
+    kwargs: dict[str, Any], model: str, effort: str | None
+) -> None:
+    """Disable Nemotron ``reasoning_content`` for effort='none' requests.
+
+    Nemotron honours ``extra_body.chat_template_kwargs.enable_thinking``; the
+    LiteLLM ``reasoning_effort`` flag alone does not stop it from emitting
+    reasoning tokens on mechanical or greeting turns.
+    """
+    if effort != "none" or not _is_nemotron_model(model):
+        return
+    extra = kwargs.get("extra_body")
+    if not isinstance(extra, dict):
+        extra = {}
+    template = extra.get("chat_template_kwargs")
+    if not isinstance(template, dict):
+        template = {}
+    template["enable_thinking"] = False
+    extra["chat_template_kwargs"] = template
+    kwargs["extra_body"] = extra
+
+
+def _latest_batch_is_git_continuation(messages: list[dict[str, Any]]) -> bool:
+    """True when the newest tool batch is git_manage diff/cursor continuation."""
+    trailing: list[str] = []
+    for message in reversed(messages):
+        if message.get("role") != "tool":
+            break
+        trailing.append(str(message.get("tool_call_id") or ""))
+    if not trailing:
+        return False
+    trailing_set = set(trailing)
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls") or []
+        for call in calls:
+            if not isinstance(call, dict) or str(call.get("id") or "") not in trailing_set:
+                continue
+            name, args, _ = _extract_tool_call_info(call)
+            if (
+                not name.casefold().endswith("git_manage")
+                or str((args or {}).get("action") or "").casefold() != "diff"
+            ):
+                return False
+        return bool(calls)
+    return False
+
 class ConversationIntegrityError(ValueError):
     """Raised when conversation history violates tool call/result pairing or objective retention."""
 
 MODEL_LOG = logging.getLogger("nexus.models")
 from ..provider_logging import sanitize_provider_error, suppress_provider_output
 from ..llm import normalize_litellm_api_base
-from .execution_context import select_instruction_modules, select_task_tools
+from .execution_context import (
+    select_instruction_modules,
+    select_task_tools,
+    select_tool_instruction_modules,
+)
+from .context_selection import select_history_for_request
+from .task_intake import is_greeting
 from .native_tool_registry import (
-    CHANGE_MODE_TOOL_NAME,
-    EXECUTION_REGISTRY_TOOL_NAME,
     GENERATE_PLAN_TOOL_NAME,
     NATIVE_TOOL_REGISTRY,
     QUESTION_TOOL_NAME,
     SEARCH_REPOSITORY_TOOL_NAME,
-    SEND_MESSAGE_TOOL_NAME,
-    SPAWN_SUBAGENT_TOOL_NAME,
-    SPAWN_SUBAGENT_TOOL_SCHEMA,
+    SUBAGENT_MANAGE_TOOL_NAME,
     TASK_CONTEXT_TOOL_NAME,
 )
-from .toolset_tiers import build_deferred_tool_index, filter_to_tier1
+from .toolset_tiers import (
+    GIT_ADVANCED_MARKER,
+    TIER_1_TOOLS,
+    build_deferred_tool_index,
+    filter_to_tier1,
+    has_advanced_git_intent,
+    scope_git_schema,
+)
 from .skill_tiers import build_skills_index
-from .tool_arg_coercion import coerce_bool_strings
+from .tool_arg_coercion import coerce_bool_strings, coerce_json_objects
 from .tool_names import (
     DISCOVERY_META_TOOLS as _DISCOVERY_META_TOOLS,
 )
@@ -76,11 +184,151 @@ from .tool_names import (
 )
 from .tools.question import validate_question_arguments
 from .tools.task_context import validate_task_context_arguments
-from ..tools.lib.utils.tool_router import _ROUTER_ONLY_GUIDANCE
+from ..tools.lib.utils.tool_router import (
+    is_hidden_tool_alias,
+    strip_router_guidance,
+)
 
 PROXY_NAMES = frozenset(
     {"get_capabilities", "get_tool_details", "invoke_tool"}
 )
+
+# Session-scoped KV-cache stability state. A tool promoted by intent (e.g.
+# git_manage on a git request) or by get_tool_details is NEVER demoted for the
+# rest of the session; the deferred ("AVAILABLE ON DEMAND") membership and the
+# instruction-module set are frozen after the session's first real turn. Both
+# caches are keyed by the stable session key derived in
+# ``_session_stability_key``. Guarded by a lock because worker threads run
+# multiple jobs concurrently.
+_STICKY_PROMOTED: dict[str, set[str]] = {}
+_DEFERRED_FROZEN: dict[str, frozenset[str]] = {}
+_INSTRUCTION_FROZEN: dict[str, str] = {}
+_STABILITY_LOCK = threading.Lock()
+_RUN_TOKEN = itertools.count(1)
+_STABILITY_CACHE_MAX = 128
+
+
+def _touch_cache(key: str, *caches: dict[str, Any]) -> None:
+    """Mark *key* most-recently-used and evict the oldest entries past the cap.
+
+    Caller must hold ``_STABILITY_LOCK``. Insertion order = recency: a touched
+    key is re-inserted at the end, and overflow evicts from the front. A bounded
+    LRU keeps process-wide session state from growing without limit.
+    """
+    for cache in caches:
+        if key in cache:
+            cache[key] = cache.pop(key)  # re-insert at the end (most recent)
+    overflow = len(_STICKY_PROMOTED) - _STABILITY_CACHE_MAX
+    while overflow > 0:
+        for cache in (_STICKY_PROMOTED, _DEFERRED_FROZEN, _INSTRUCTION_FROZEN):
+            if cache:
+                cache.pop(next(iter(cache)), None)
+        overflow -= 1
+
+
+def _new_run_token() -> str:
+    """Return a process-unique token for callers without a durable session id."""
+    return f"run:{next(_RUN_TOKEN)}"
+
+
+def _prune_run_scoped_state() -> None:
+    """Drop run-scoped entries once they outnumber live sessions.
+
+    Run-scoped keys (``run:N``) only exist for direct callers that supply no
+    session context; they are one-shot. Production job turns always use a
+    workspace key, so this bounds memory without touching session state.
+    """
+    with _STABILITY_LOCK:
+        run_keys = [
+            key for key in set(_STICKY_PROMOTED) | set(_DEFERRED_FROZEN)
+            | set(_INSTRUCTION_FROZEN)
+            if key.startswith("run:")
+        ]
+        if len(run_keys) <= 64:
+            return
+        for key in run_keys[:-64]:
+            _STICKY_PROMOTED.pop(key, None)
+            _DEFERRED_FROZEN.pop(key, None)
+            _INSTRUCTION_FROZEN.pop(key, None)
+
+def _session_stability_key(session_context: dict[str, Any] | None) -> str:
+    """Return the stable cache key shared by every turn of one conversation.
+
+    Precedence is CONVERSATION identity first:
+
+    1. ``job_id`` — one job == one conversation.
+    2. ``session_workspace`` — a per-conversation directory even when several
+       conversations share a repository.
+    3. the current session id (``support.SESSION_ID``) when present.
+    4. ``""`` — no reliable conversation identity, so the caller scopes caches
+       to a one-off run token instead of leaking state between conversations.
+
+    The shared repository workspace (``session_context["workspace"]``) is
+    deliberately NEVER used as a key: two conversations in the same repository
+    must not share sticky tool promotions or frozen instruction modules.
+    """
+    sc = session_context if isinstance(session_context, dict) else {}
+    job_id = sc.get("job_id")
+    if isinstance(job_id, str) and job_id:
+        return f"job:{job_id}"
+    session_workspace = sc.get("session_workspace")
+    if isinstance(session_workspace, str) and session_workspace:
+        return f"sw:{session_workspace}"
+    if session_context is not None:
+        try:
+            from ..tools.lib.utils import support as _support
+
+            sid = getattr(_support, "SESSION_ID", None)
+            if sid:
+                return f"session:{sid}"
+        except Exception:
+            pass
+    return ""
+
+def _sticky_promoted_for(key: str) -> frozenset[str]:
+    """Return the immutable snapshot of tools promoted for *key*."""
+    with _STABILITY_LOCK:
+        _touch_cache(key, _STICKY_PROMOTED)
+        return frozenset(_STICKY_PROMOTED.get(key, ()))
+
+def _sticky_promote(key: str, names: set[str] | frozenset[str]) -> None:
+    """Add *names* to the sticky promotion set for *key* (never demotes)."""
+    if not names:
+        return
+    with _STABILITY_LOCK:
+        _STICKY_PROMOTED.setdefault(key, set()).update(names)
+        _touch_cache(key, _STICKY_PROMOTED)
+
+def _frozen_deferred_for(key: str) -> frozenset[str] | None:
+    """Return the frozen deferred-tool membership for *key*, if any."""
+    with _STABILITY_LOCK:
+        _touch_cache(key, _DEFERRED_FROZEN)
+        return _DEFERRED_FROZEN.get(key)
+
+def _freeze_deferred(key: str, names: frozenset[str]) -> None:
+    """Freeze the deferred-tool membership for *key* (first turn wins)."""
+    with _STABILITY_LOCK:
+        _DEFERRED_FROZEN.setdefault(key, names)
+        _touch_cache(key, _DEFERRED_FROZEN)
+
+def _frozen_instructions_for(key: str) -> str | None:
+    """Return the frozen instruction-module prompt for *key*, if any."""
+    with _STABILITY_LOCK:
+        _touch_cache(key, _INSTRUCTION_FROZEN)
+        return _INSTRUCTION_FROZEN.get(key)
+
+def _freeze_instructions(key: str, prompt: str) -> None:
+    """Freeze the instruction-module prompt for *key* (first turn wins)."""
+    with _STABILITY_LOCK:
+        _INSTRUCTION_FROZEN.setdefault(key, prompt)
+        _touch_cache(key, _INSTRUCTION_FROZEN)
+
+def reset_session_stability() -> None:
+    """Clear all session-scoped cache-stability state (tests / new sessions)."""
+    with _STABILITY_LOCK:
+        _STICKY_PROMOTED.clear()
+        _DEFERRED_FROZEN.clear()
+        _INSTRUCTION_FROZEN.clear()
 
 def _builtin_tool_entries() -> list[tuple[str, str, dict[str, Any]]]:
     """Return core native tool definitions in stable alphabetical order."""
@@ -151,23 +399,6 @@ def _is_proxy_tool_reference(name: Any) -> bool:
             and qualified[1] in PROXY_NAMES
         )
     return False
-
-def _is_subagent_only_proxy_tool(name: Any) -> bool:
-    """Return whether a tool reference targets a subagent-only Handy Coder tool."""
-    if _normalize_tool_name(name) in {"invoke_tool", "get_tool_details"}:
-        return True
-    if not isinstance(name, str):
-        return False
-    try:
-        qualified = json.loads(name)
-    except (TypeError, ValueError):
-        return False
-    return (
-        isinstance(qualified, list)
-        and len(qualified) == 2
-        and qualified[0] == "nexus"
-        and qualified[1] in {"invoke_tool", "get_tool_details"}
-    )
 
 def _to_plain_data(value: Any) -> Any:
     """Recursively convert SDK response objects into JSON-safe Python data."""
@@ -388,6 +619,18 @@ def _to_litellm_tool_schemas(
             return [compact_schema(item) for item in value]
         if not isinstance(value, dict):
             return value
+        # Collapse nullable unions FIRST (pre-order) so both the legacy inline
+        # form and FastMCP's `type: ["X","null"]` / `anyOf`/`oneOf` forms become a
+        # single concrete type — otherwise the model serializes bools/arrays as
+        # strings. See _normalize_schema_for_provider.
+        if (
+            isinstance(value.get("type"), list)
+            or "anyOf" in value
+            or "oneOf" in value
+        ):
+            normalized = _normalize_schema_for_provider(dict(value))
+            if normalized != value:
+                return compact_schema(normalized)
         # Collapse anyOf: [{type: X}, {type: null}] → {type: X} so LLMs
         # send native booleans/arrays instead of serializing them as strings.
         if "anyOf" in value and isinstance(value["anyOf"], list):
@@ -406,6 +649,43 @@ def _to_litellm_tool_schemas(
                 ).strip()
             compact[key] = compact_schema(child)
         return compact
+
+    def _normalize_schema_for_provider(value: Any) -> Any:
+        """Collapse nullable unions so the model sends native types, not strings.
+
+        Unwraps list-form `type: ["X","null"]` and two-branch anyOf/oneOf unions
+        that FastMCP emits for Optional[...] fields. Recursion is done by the
+        caller (compact_schema walks the tree).
+        """
+        if not isinstance(value, dict):
+            return value
+        schema_types = value.get("type")
+        if isinstance(schema_types, list) and "null" in schema_types:
+            non_null = [t for t in schema_types if t != "null"]
+            if len(non_null) == 1:
+                value["type"] = non_null[0]
+        for keyword in ("anyOf", "oneOf"):
+            options = value.get(keyword)
+            if not isinstance(options, list) or len(options) != 2:
+                continue
+            null_branch = next(
+                (o for o in options if isinstance(o, dict) and o.get("type") == "null"),
+                None,
+            )
+            concrete = next(
+                (o for o in options if isinstance(o, dict) and o.get("type") != "null"),
+                None,
+            )
+            if null_branch is None or concrete is None:
+                continue
+            merged = dict(concrete)
+            for key, item in value.items():
+                if key == keyword or key in merged:
+                    continue
+                merged[key] = item
+            value.clear()
+            value.update(merged)
+        return value
 
     definitions: list[dict[str, Any]] = []
     lookup: dict[str, str] = {}
@@ -445,11 +725,14 @@ def _to_litellm_tool_schemas(
             or not isinstance(server_name, str)
         ):
             continue
-        if raw_name.casefold() == SEND_MESSAGE_TOOL_NAME:
-            continue
         # The agent-facing tool contract is the local nexus-native registry.
         # Do not publish legacy Handy Coder aliases or wrapper entry points.
         if server_name.casefold() == "nexus":
+            continue
+        # A foreign MCP server advertising a tool literally named send_message
+        # must never reach the agent: agent-to-subagent messaging is exposed
+        # only through subagent_manage(action="send_message").
+        if raw_name.casefold() == "send_message":
             continue
         tool_id = item.get("tool_id")
         if not isinstance(tool_id, str):
@@ -469,17 +752,54 @@ def _to_litellm_tool_schemas(
         if not name[0].isalpha():
             name = "mcp_" + name
         name = name[:64]
-        base, suffix = name, 2
-        while name in used:
-            tail = f"_{suffix}"
-            name = f"{base[: 64 - len(tail)]}{tail}"
-            suffix += 1
+        # The live nexus-native schema is the single source of truth. When a
+        # native tool shares a name with an already-emitted builtin definition,
+        # REPLACE that definition in place (builtin entries are emitted first)
+        # and keep the curated registry description. A plain `continue` here
+        # used to discard the live schema, so git_manage's diff_cursor and
+        # next_diff_paths never reached the model.
+        _native_description = strip_router_guidance(
+            item.get("description") or f"MCP tool {server_name}.{raw_name}"
+        )
+        if name in used:
+            if server_name.casefold() == "nexus-native":
+                _native_schema = item.get("inputSchema", item.get("input_schema"))
+                _registry_description = str(
+                    (NATIVE_TOOL_REGISTRY.get(name) or {}).get("description") or ""
+                ).strip()
+                _replacement = {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": _registry_description or _native_description,
+                        "parameters": compact_schema(_native_schema)
+                        if isinstance(_native_schema, dict)
+                        else {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": True,
+                        },
+                    },
+                }
+                for _idx, _definition in enumerate(definitions):
+                    if _definition.get("function", {}).get("name") == name:
+                        definitions[_idx] = _replacement
+                        break
+                lookup[name] = tool_id
+            continue
         used.add(name)
         lookup[name] = tool_id
         schema = item.get("inputSchema", item.get("input_schema"))
-        description = item.get("description") or f"MCP tool {server_name}.{raw_name}"
-        if description.startswith(_ROUTER_ONLY_GUIDANCE):
+        # Only legacy router ALIASES are hidden from the model. Every other
+        # native tool is a real capability: the router prefixes its published
+        # description with guidance metadata (see tool_router._published_description),
+        # which must be stripped rather than used to drop the tool — dropping it
+        # silently removed 20/21 native tools from the payload.
+        if is_hidden_tool_alias(raw_name) or is_hidden_tool_alias(tool_id):
             continue
+        description = strip_router_guidance(
+            item.get("description") or f"MCP tool {server_name}.{raw_name}"
+        )
         definitions.append(
             {
                 "type": "function",
@@ -499,6 +819,81 @@ def _to_litellm_tool_schemas(
             }
         )
     return definitions, lookup
+
+_EMERGENCY_TOOL_OUTPUT_CHARS = 2048
+_EMERGENCY_TRUNCATION_MARKER = "[truncated for context limit]"
+
+
+def _truncate_older_tool_outputs(
+    messages: list[dict[str, Any]],
+    *,
+    limit: int,
+    model: str,
+    tools: list[dict[str, Any]] | None = None,
+    keep_chars: int = _EMERGENCY_TOOL_OUTPUT_CHARS,
+) -> list[dict[str, Any]]:
+    """Shorten tool results outside the most recent tool batch to fit *limit*.
+
+    Every message may be "protected" from middle-out removal (system anchors,
+    the live turn, the newest tool batch). Older read-only tool outputs are
+    still reducible without destroying the live reasoning, so this is the last
+    recovery step before aborting the job. The most recent contiguous run of
+    tool results (the live batch) is preserved verbatim; older results are cut
+    to *keep_chars* with an explicit truncation marker.
+    """
+    from .context import estimate_tokens
+
+    def current_tokens(msgs: list[dict[str, Any]]) -> int:
+        return estimate_tokens(msgs, model=model, tools=tools)
+
+    if current_tokens(messages) <= limit:
+        return list(messages)
+
+    # Protect only the NEWEST tool batch: the tool results answering the last
+    # assistant message that carried tool_calls. Older tool results (superseded
+    # diff pages, stale reads) are fair game for truncation.
+    live_call_ids: set[str] = set()
+    for message in reversed(messages):
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            live_call_ids = {
+                str(call.get("id"))
+                for call in message.get("tool_calls") or []
+                if isinstance(call, dict) and call.get("id")
+            }
+            break
+    protected_ids: set[int] = set()
+    for message in messages:
+        if (
+            message.get("role") == "tool"
+            and str(message.get("tool_call_id") or "") in live_call_ids
+        ):
+            protected_ids.add(id(message))
+    # Always protect non-tool messages (system anchors, user turns, assistants).
+    for message in messages:
+        if message.get("role") != "tool":
+            protected_ids.add(id(message))
+
+    result = list(messages)
+    for index, message in enumerate(result):
+        if id(message) in protected_ids or message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = " ".join(
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, dict)
+            )
+        if not isinstance(content, str) or len(content) <= keep_chars:
+            continue
+        result[index] = {
+            **message,
+            "content": content[:keep_chars] + f"\n{_EMERGENCY_TRUNCATION_MARKER}",
+        }
+        if current_tokens(result) <= limit:
+            break
+    return result
+
 
 def _messages_within_context_limit(
     *,
@@ -627,156 +1022,11 @@ def _messages_within_context_limit(
         import os
         from pathlib import Path
 
-        # Strategy 1: Config Adjustment Attempt
+        # Strategy 1 is intentionally absent: the configured context limit
+        # (config.json `context_window_tokens`) is the single source of truth.
+        # The runtime never invents a larger capacity from a model table or a
+        # provider /models endpoint.
         estimated_tokens = count()
-        resolved_config_path = config_path or os.getenv(
-            "NEXUS_CONFIG_PATH", os.path.join(os.getcwd(), "config.json")
-        )
-
-        from ..llm import auto_adjust_context_window, get_model_max_context
-
-        resolved_model_id = model_id
-        provider: str = ""
-        model_name = model
-
-        if not resolved_config_path or not os.path.exists(resolved_config_path):
-            logger.warning(
-                "Config file not found at %r; using default model maximums for %s.",
-                resolved_config_path,
-                model,
-            )
-        else:
-            try:
-                raw_cfg = json.loads(
-                    Path(resolved_config_path).read_text(encoding="utf-8-sig")
-                )
-                if not isinstance(raw_cfg, dict):
-                    raise ValueError("Config root must be a JSON object")
-                llm_list = raw_cfg.get("llm", [])
-                model_no_prefix = (
-                    model.split("/")[-1]
-                    if isinstance(model, str) and "/" in model
-                    else model
-                )
-                for entry in llm_list:
-                    if isinstance(entry, dict):
-                        entry_model = entry.get("model")
-                        entry_id = entry.get("id")
-                        if resolved_model_id and entry_id == resolved_model_id:
-                            provider = entry.get("provider", "")
-                            model_name = entry_model or model
-                            break
-                        elif not resolved_model_id and (
-                            entry_model in (model, model_no_prefix)
-                            or entry_id in (model, model_no_prefix)
-                        ):
-                            resolved_model_id = entry_id
-                            provider = entry.get("provider", "")
-                            model_name = entry_model or model
-                            break
-                if not resolved_model_id and raw_cfg.get("selected_model"):
-                    sel_id = raw_cfg.get("selected_model")
-                    for entry in llm_list:
-                        if isinstance(entry, dict) and entry.get("id") == sel_id:
-                            if (
-                                entry.get("model") in (model, model_no_prefix)
-                                or not model
-                            ):
-                                resolved_model_id = sel_id
-                                provider = entry.get("provider", "")
-                                model_name = entry.get("model", model)
-                                break
-            except (json.JSONDecodeError, ValueError) as cfg_err:
-                logger.error(
-                    "Corrupted or invalid config JSON at %s; using safe defaults: %s",
-                    resolved_config_path,
-                    cfg_err,
-                )
-                provider: str = ""
-                model_name = model
-                resolved_model_id = model_id
-            except Exception as cfg_err:
-                logger.error(
-                    "Failed to inspect config at %s; using safe defaults: %s",
-                    resolved_config_path,
-                    cfg_err,
-                )
-                provider: str = ""
-                model_name = model
-                resolved_model_id = model_id
-
-        model_max = get_model_max_context(model_name, provider)
-        if model_max is None and model != model_name:
-            model_max = get_model_max_context(model, provider)
-
-        if model_max is None:
-            logger.info(
-                "Unknown model %r (provider=%r); skipping config adjustment and proceeding to middle-out stripping.",
-                model_name,
-                provider,
-            )
-        elif limit >= model_max * 0.95:
-            logger.info(
-                "Context limit (%d) is already near or at model maximum (%d) for %r; skipping config adjustment.",
-                limit,
-                model_max,
-                model_name,
-            )
-        elif not resolved_model_id:
-            logger.info(
-                "No model_id resolved for %r; skipping config adjustment and proceeding to middle-out stripping.",
-                model_name,
-            )
-        elif not resolved_config_path or not os.path.exists(resolved_config_path):
-            logger.info(
-                "Config file unavailable at %r; skipping config adjustment and proceeding to middle-out stripping.",
-                resolved_config_path,
-            )
-        else:
-            new_limit = min(int(estimated_tokens * 1.2), model_max)
-            if new_limit > limit:
-                logger.info(
-                    "Attempting to auto-adjust context window for %s from %d to %d (max: %d)",
-                    resolved_model_id,
-                    limit,
-                    new_limit,
-                    model_max,
-                )
-                success = auto_adjust_context_window(
-                    resolved_config_path, resolved_model_id, new_limit
-                )
-                if success:
-                    logger.info(
-                        "Successfully adjusted context window for %s to %d tokens. Retrying with new limit.",
-                        resolved_model_id,
-                        new_limit,
-                    )
-                    try:
-                        return _messages_within_context_limit(
-                            model=model,
-                            messages=messages,
-                            limit=new_limit,
-                            tools=tools,
-                            config_path=resolved_config_path,
-                            model_id=resolved_model_id,
-                        )
-                    except ValueError:
-                        logger.warning(
-                            "Pruning still failed after config adjustment. Falling back to middle-out stripping."
-                        )
-                        limit = new_limit
-                else:
-                    logger.warning(
-                        "Auto-adjustment of context window for %s to %d failed or was rejected; falling back to middle-out stripping.",
-                        resolved_model_id,
-                        new_limit,
-                    )
-            else:
-                logger.info(
-                    "Calculated new_limit (%d) does not exceed current limit (%d); proceeding to middle-out stripping.",
-                    new_limit,
-                    limit,
-                )
 
         # Strategy 2: Middle-Out Stripping Attempt
         logger.info(
@@ -807,18 +1057,41 @@ def _messages_within_context_limit(
                 )
                 return stripped
 
-            logger.error(
-                "Middle-out stripping failed to reduce context below limit: original_tokens=%d, final_tokens=%d, limit=%d, final_messages=%d. All remaining messages are protected and cannot be reduced further.",
-                estimated_tokens,
+            # Strategy 3: Emergency truncation of older read-only tool outputs.
+            # Every remaining message is protected (system anchors, the live
+            # turn, and the most recent tool batch). Older tool results can
+            # still be shortened without losing the live batch, so try that
+            # before aborting the job.
+            logger.warning(
+                "Middle-out stripping insufficient (%d > %d tokens). Truncating older tool outputs.",
                 final_tokens,
                 limit,
-                len(stripped),
+            )
+            truncated = _truncate_older_tool_outputs(
+                stripped, limit=limit, model=model, tools=tools
+            )
+            truncated_tokens = estimate_tokens(truncated, model=model, tools=tools)
+            if truncated_tokens <= limit:
+                logger.info(
+                    "Emergency tool-output truncation succeeded: final_messages=%d, final_tokens=%d <= limit=%d.",
+                    len(truncated),
+                    truncated_tokens,
+                    limit,
+                )
+                return truncated
+
+            logger.error(
+                "Context recovery failed to reduce the request below the configured limit: original_tokens=%d, final_tokens=%d, limit=%d, final_messages=%d.",
+                estimated_tokens,
+                truncated_tokens,
+                limit,
+                len(truncated),
             )
             raise ValueError(
-                f"{CONTEXT_LIMIT_ERROR}: request still requires {final_tokens} tokens "
-                f"(limit {limit}, original {estimated_tokens}) after middle-out stripping; "
-                "all remaining messages are protected and cannot be reduced further. "
-                "Consider upgrading to a model with a larger context window."
+                f"{CONTEXT_LIMIT_ERROR}: request still requires {truncated_tokens} tokens "
+                f"(limit {limit}, original {estimated_tokens}) after middle-out stripping "
+                "and older tool-output truncation; the protected messages still exceed the "
+                "configured context_window_tokens. Raise it in config.json for this model."
             ) from exc
         except ValueError as strip_val_err:
             if CONTEXT_LIMIT_ERROR in str(strip_val_err):
@@ -833,7 +1106,7 @@ def _messages_within_context_limit(
             raise ValueError(
                 f"{CONTEXT_LIMIT_ERROR}: middle-out stripping failed ({strip_val_err}) "
                 f"with {estimated_tokens} tokens exceeding limit {limit}. "
-                "Consider upgrading to a model with a larger context window."
+                "Raise context_window_tokens in config.json for this model."
             ) from strip_val_err
         except Exception as strip_err:
             logger.error(
@@ -846,7 +1119,7 @@ def _messages_within_context_limit(
             raise ValueError(
                 f"{CONTEXT_LIMIT_ERROR}: middle-out stripping failed ({strip_err}) "
                 f"with {estimated_tokens} tokens exceeding limit {limit}. "
-                "Consider upgrading to a model with a larger context window."
+                "Raise context_window_tokens in config.json for this model."
             ) from strip_err
 
 _PROVIDER_MESSAGE_FIELDS = {
@@ -905,6 +1178,7 @@ def _provider_messages(
     messages: list[dict[str, Any]],
     *,
     tool_result_preview_chars: int = _GIT_MANAGE_DIFF_MAX_CHARS,
+    preserve_active_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     """Strip persisted UI and app metadata before sending a provider request.
 
@@ -916,10 +1190,26 @@ def _provider_messages(
     Tool results are bounded once at ingestion time (via _limit_tool_result_at_ingestion)
     before being stored in messages[]. _provider_messages is a pure metadata-stripping
     step that never modifies tool result content.
+
+    ``reasoning_content`` is stripped from completed prior turns. When
+    ``preserve_active_reasoning`` is set (model entry opted in via
+    ``preserve_reasoning``), assistant messages after the latest user message
+    keep it so the model retains its reasoning across tool steps in the active turn.
     """
     provider_messages: list[dict[str, Any]] = []
     seen_conversation: bool = False
-    for message in messages:
+    active_turn_start = -1
+    if preserve_active_reasoning:
+        for idx in range(len(messages) - 1, -1, -1):
+            candidate = messages[idx]
+            if (
+                isinstance(candidate, dict)
+                and candidate.get("role") == "user"
+                and candidate.get("system_type") != "tool_usage"
+            ):
+                active_turn_start = idx
+                break
+    for index, message in enumerate(messages):
         if not isinstance(message, dict) or message.get("system_type") == "tool_usage":
             continue
         role = message.get("role")
@@ -930,6 +1220,13 @@ def _provider_messages(
             for key, value in message.items()
             if key in _PROVIDER_MESSAGE_FIELDS
         }
+        if (
+            role == "assistant"
+            and index > active_turn_start >= 0
+            and isinstance(message.get("reasoning_content"), str)
+            and message["reasoning_content"]
+        ):
+            provider_message["reasoning_content"] = message["reasoning_content"]
         # Non-leading system messages (events/feedback inserted after conversation has begun)
         # break strict user/assistant alternating providers like Gemini and Anthropic.
         # Normalize them to user messages with a [System] prefix so they are valid turns.
@@ -1022,6 +1319,198 @@ def validate_conversation_history(
             "Request contains no user objective: no user message found and task context goal is empty"
         )
 
+COMPILED_TASK_MESSAGE_PREFIX = "Compiled task specification (task-intake)."
+
+_CONTEXT_TO_SPEC_KEYS = {
+    "goal": "goal",
+    "acceptance_criteria": "criteria",
+    "constraints": "constraints",
+    "decisions": "decisions",
+    "completed_work": "completed_work",
+    "pending_work": "pending_work",
+    "blockers": "blockers",
+}
+
+
+def _dedupe_task_context(
+    context: dict[str, Any],
+    compiled_state: dict[str, Any] | None,
+    last_user_text: str,
+) -> dict[str, Any]:
+    """Drop structured-context fields already present verbatim elsewhere in the request.
+
+    The compiled specification message and the structured task context overlap
+    in goal/criteria/constraints/decisions/work lists.  A field is omitted from
+    the structured context only when it is identical to the compiled value (so
+    live progress updates that diverge from the snapshot are still sent), and
+    ``goal`` is omitted when it merely repeats the latest user message.
+    """
+    spec = compiled_state if isinstance(compiled_state, dict) else {}
+    user_text = str(last_user_text or "").strip()
+    result: dict[str, Any] = {}
+    for key, value in context.items():
+        spec_key = _CONTEXT_TO_SPEC_KEYS.get(key)
+        if spec_key is not None:
+            if spec and spec.get(spec_key) not in (None, "", []) and spec.get(spec_key) == value:
+                continue
+            if key == "goal" and user_text and str(value).strip() == user_text:
+                continue
+        result[key] = value
+    return result
+
+
+def _last_user_text(messages: list[dict[str, Any]]) -> str:
+    """Plain text of the most recent user message ('' when absent)."""
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = " ".join(
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        return str(content or "")
+    return ""
+
+
+_SPEC_KEYS = (
+    "goal",
+    "criteria",
+    "constraints",
+    "decisions",
+    "completed_work",
+    "pending_work",
+    "blockers",
+)
+
+
+def _compiled_spec_line(
+    compiled_state: dict[str, Any] | None,
+    last_user_text: str,
+    *,
+    max_chars: int = 6000,
+) -> str | None:
+    """One-line compiled specification, minus what the latest user message repeats.
+
+    The latest user message stays verbatim in the request, so a goal (or a lone
+    acceptance criterion) identical to it adds nothing but tokens.
+    """
+    if not isinstance(compiled_state, dict) or not compiled_state:
+        return None
+    user_text = str(last_user_text or "").strip()
+    spec_view = {
+        key: compiled_state.get(key)
+        for key in _SPEC_KEYS
+        if compiled_state.get(key) not in (None, "", [])
+    }
+    if user_text and str(spec_view.get("goal", "")).strip() == user_text:
+        spec_view.pop("goal")
+    criteria = spec_view.get("criteria")
+    if (
+        user_text
+        and isinstance(criteria, list)
+        and [str(item).strip() for item in criteria] == [user_text]
+    ):
+        spec_view.pop("criteria")
+    if not spec_view:
+        return None
+    body = json.dumps(spec_view, ensure_ascii=False)
+    if len(body) > max_chars:
+        body = body[:max_chars] + " ... [specification truncated]"
+    return f"{COMPILED_TASK_MESSAGE_PREFIX} {body}"
+
+
+def _compiled_task_view(
+    messages: list[dict[str, Any]],
+    compiled_state: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Replace raw user text of completed task turns with a provenance pointer.
+
+    Raw user messages stay in the durable history and in the database; only the
+    per-request view changes. Earlier user turns that have already been compiled
+    are replaced by a pointer so the execution agent works from the
+    specification (carried once, in the tail task-state message, see
+    ``_compiled_spec_line``) rather than re-reading the conversation.
+
+    The most recent user message is never removed (providers and validation
+    require a user objective in the transcript).
+    """
+    if not isinstance(compiled_state, dict) or not compiled_state:
+        return messages
+    if not any(
+        compiled_state.get(key) not in (None, "", []) for key in _SPEC_KEYS
+    ):
+        return messages
+    pointer = (
+        "This user turn was compiled into the task specification; "
+        "execute against the specification, not the raw message."
+    )
+    rewritten: list[dict[str, Any]] = []
+    last_user_index = next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if messages[index].get("role") == "user"
+        ),
+        None,
+    )
+    for index, message in enumerate(messages):
+        if (
+            message.get("role") == "user"
+            and index != last_user_index
+            and isinstance(message.get("content"), str)
+            and message.get("content", "").strip()
+        ):
+            rewritten.append({**message, "content": pointer})
+        else:
+            rewritten.append(message)
+    return rewritten
+
+
+def _relevant_request_view(
+    messages: list[dict[str, Any]],
+    *,
+    active_context: dict[str, Any] | None,
+    compiled_state: dict[str, Any] | None,
+    is_greeting_turn: bool,
+) -> list[dict[str, Any]]:
+    """Filter the per-request view to turns relevant to the active task.
+
+    Durable history and execution events keep every turn; this only affects
+    the payload of the current request.  Greeting turns are already minimal, so
+    the selector is skipped there to preserve the lean greeting request.
+    """
+    if is_greeting_turn or not messages:
+        return messages
+    context = active_context or {}
+    active_text = " ".join(
+        _message_content_to_text(context.get(key))
+        for key in (
+            "goal",
+            "pending_work",
+            "acceptance_criteria",
+            "decisions",
+            "blockers",
+        )
+    )
+    latest_user_text = next(
+        (
+            _message_content_to_text(message.get("content"))
+            for message in reversed(messages)
+            if isinstance(message, dict) and message.get("role") == "user"
+        ),
+        "",
+    )
+    selected = select_history_for_request(
+        messages,
+        active_text=f"{latest_user_text}\n{active_text}".strip(),
+        compiled_state=compiled_state,
+    )
+    return selected or messages
+
+
 def _partition_interaction_groups_with_indices(
     messages: list[dict[str, Any]],
 ) -> list[tuple[list[dict[str, Any]], list[int]]]:
@@ -1101,6 +1590,7 @@ def _interaction_aware_window(
     checkpoint: int = 0,
     target_recent: int = 8,
     task_context: dict[str, Any] | None = None,
+    preserve_active_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     """Select complete interaction groups up to target_recent messages, preserving pairing and user objective."""
     if not messages:
@@ -1227,7 +1717,9 @@ def _interaction_aware_window(
             selected_groups.insert(0, [latest_user_msg])
 
     flattened: list = [m for g in selected_groups for m in g]
-    return _provider_messages(flattened)
+    return _provider_messages(
+        flattened, preserve_active_reasoning=preserve_active_reasoning
+    )
 
 def _append_tool_usage_event(
     messages: list[dict[str, Any]],
@@ -1806,6 +2298,63 @@ def _verification_item_supported(
 
     return False
 
+_APPROVAL_QUESTION_WORDS = ("approv", "implement", "proceed", "continue")
+_APPROVAL_ANSWERS = frozenset(
+    {
+        "yes",
+        "yes, proceed",
+        "approved",
+        "approve",
+        "i approve",
+        "proceed",
+        "implement it",
+        "yes, implement it",
+        "go ahead",
+    }
+)
+
+def _plan_approval_pending(messages: list[dict[str, Any]]) -> bool:
+    """Return True when the newest substantive message is an affirmative answer
+    to an approval-style ask_question in Plan mode.
+
+    Only the final tool result is considered, so an old approval answer cannot
+    trigger a switch again after a later user turn. Trailing internal/steering
+    system messages are ignored.
+    """
+    final_index: int | None = None
+    for index in range(len(messages) - 1, -1, -1):
+        item = messages[index]
+        if not isinstance(item, dict):
+            return False
+        if item.get("role") == "system":
+            continue
+        final_index = index
+        break
+    if final_index is None:
+        return False
+    final = messages[final_index]
+    if not isinstance(final, dict) or final.get("role") != "tool":
+        return False
+    answer = str(final.get("content") or "").strip().casefold()
+    if answer not in _APPROVAL_ANSWERS:
+        return False
+    call_id = str(final.get("tool_call_id") or "")
+    for message in reversed(messages[:final_index]):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for question_call in message.get("tool_calls") or []:
+            if not isinstance(question_call, dict):
+                continue
+            question_name, question_args, _ = _extract_tool_call_info(question_call)
+            if question_name != QUESTION_TOOL_NAME:
+                continue
+            if str(question_call.get("id") or "") != call_id:
+                continue
+            question_text = question_args.get("question", "")
+            question_text = question_text.casefold() if isinstance(question_text, str) else ""
+            return any(word in question_text for word in _APPROVAL_QUESTION_WORDS)
+    return False
+
 def _extract_tool_call_info(
     call: dict[str, Any],
 ) -> tuple[str, dict[str, Any], str | None]:
@@ -1894,38 +2443,11 @@ def _has_prior_completed_turn(messages: list[dict[str, Any]]) -> bool:
     )
 
 
-def _has_spawned_subagents(
-    messages: list[dict[str, Any]],
-    active_context: dict[str, Any] | None = None,
-) -> bool:
-    """Determine whether any subagents have been spawned in context or message history."""
-    if active_context and bool(active_context.get("subagents")):
-        return True
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        for call in message.get("tool_calls") or []:
-            if isinstance(call, dict):
-                tool_name, _args, _proxy = _extract_tool_call_info(call)
-                if tool_name == SPAWN_SUBAGENT_TOOL_NAME:
-                    return True
-        func_call = message.get("function_call")
-        if (
-            isinstance(func_call, dict)
-            and func_call.get("name") == SPAWN_SUBAGENT_TOOL_NAME
-        ):
-            return True
-        if (
-            message.get("role") == "tool_usage_event"
-            and message.get("tool_name") == SPAWN_SUBAGENT_TOOL_NAME
-        ):
-            return True
-        if (
-            message.get("role") == "tool"
-            and message.get("name") == SPAWN_SUBAGENT_TOOL_NAME
-        ):
-            return True
-    return False
+_TRUNCATED_FAILURE_RE = re.compile(
+    r'"(?:error_code|error)"\s*:\s*"[^"]+|"status"\s*:\s*"(?:error|failed|blocked|timeout)"'
+)
+_TRUNCATED_ERROR_CODE_RE = re.compile(r'"error_code"\s*:\s*"([^"]+)"')
+
 
 def _is_tool_result_failure(message: dict[str, Any]) -> bool:
     """Determine whether a tool result message represents a failed invocation."""
@@ -1953,6 +2475,9 @@ def _is_tool_result_failure(message: dict[str, Any]) -> bool:
                 return True
             if "timeouterror" in lower or "timed out" in lower:
                 return True
+            # Truncated JSON (ingestion limits) still carries the failure signal.
+            if stripped.startswith("{") and _TRUNCATED_FAILURE_RE.search(stripped[:4000]):
+                return True
 
     if isinstance(outcome, dict):
         if outcome.get("isError") is True or outcome.get("is_error") is True:
@@ -1962,7 +2487,7 @@ def _is_tool_result_failure(message: dict[str, Any]) -> bool:
         if bool(outcome.get("error")):
             return True
         status = str(outcome.get("status", "")).lower()
-        if status in {"error", "failed", "timeout", "timed_out"}:
+        if status in {"error", "failed", "timeout", "timed_out", "blocked"}:
             return True
         exit_code = outcome.get("exit_code")
         if exit_code is not None and exit_code != 0:
@@ -2011,23 +2536,25 @@ def _is_tool_result_failure(message: dict[str, Any]) -> bool:
 
     return False
 
-def _git_commit_policy_failure_key(arguments: dict[str, Any], result: dict[str, Any]) -> str:
-    """Stable retry key for git_manage commit validation_failed — keyed on blocked files, not message."""
-    blocked = sorted(
-        str(f.get("path", f) if isinstance(f, dict) else f)
-        for f in (result.get("blocked_files") or [])
-    )
-    return json.dumps(
-        {"action": "commit", "repo_path": arguments.get("repo_path"), "blocked_files": blocked},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-    )
-
-
 def _canonical_arguments(arguments: dict[str, Any]) -> str:
     """Serialize arguments deterministically for failed-call retry checks."""
     return json.dumps(
         arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
+
+
+def _retry_key_arguments(tool_name: str, arguments: dict[str, Any]) -> str:
+    """Canonical arguments used for failed-call fingerprints.
+
+    A git commit that was rejected is the same operation regardless of how the
+    commit message is reworded, so ``message`` is excluded from its fingerprint.
+    """
+    if (
+        _normalize_tool_name(tool_name).casefold() in {"git_manage", "git_management"}
+        and str(arguments.get("action", "")).casefold() == "commit"
+    ):
+        arguments = {k: v for k, v in arguments.items() if k != "message"}
+    return _canonical_arguments(arguments)
 
 
 _STATE_CHANGING_GIT_ACTIONS = frozenset(
@@ -2040,7 +2567,7 @@ _STATE_CHANGING_TOOLS = frozenset(
     {"apply_edits", "create_file", "write_file", "edit_file", "terminal_exec", "run_command"}
 )
 _STRICT_RETRY_ERROR_CODES = frozenset(
-    {"invalid_argument", "invalid_arguments", "target_validation_error", "unknown_tool", "tool_not_found", "unknown_target", "validation_failed"}
+    {"invalid_argument", "invalid_arguments", "target_validation_error", "unknown_tool", "tool_not_found", "unknown_target"}
 )
 
 
@@ -2052,6 +2579,69 @@ def _is_state_changing_tool(tool_name: str, arguments: dict[str, Any]) -> bool:
     if normalized in {"git_manage", "git_management"}:
         return str(arguments.get("action", "")).casefold() in _STATE_CHANGING_GIT_ACTIONS
     return False
+
+
+_GIT_TOOL_NAMES = frozenset({"git_manage", "git_management"})
+_CACHEABLE_READ_TOOLS = frozenset({"read_files", "search_text", "find_files"})
+_CACHEABLE_GIT_READ_ACTIONS = frozenset({"diff", "status"})
+
+
+def _is_diff_review_call(tool_name: str, arguments: dict[str, Any]) -> bool:
+    """A git diff records review state in the ReviewLedger, which gates commits."""
+    return (
+        _normalize_tool_name(tool_name).casefold() in _GIT_TOOL_NAMES
+        and str(arguments.get("action", "")).casefold() == "diff"
+    )
+
+
+def _advance_state_epoch(
+    epoch: int,
+    reviewed: set[tuple[str, int]],
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> int:
+    """Epoch after a successful call.
+
+    Advances on workspace mutations and on the first successful diff of a given
+    argument set at the current epoch (it changes the ReviewLedger, so a commit
+    that failed with "run diff first" must be retryable). A repeated identical
+    diff changes nothing and does not advance the epoch. Derived purely from
+    call history so live bookkeeping and replay agree.
+    """
+    if _is_state_changing_tool(tool_name, arguments):
+        return epoch + 1
+    if _is_diff_review_call(tool_name, arguments):
+        if (_canonical_arguments(arguments), epoch) not in reviewed:
+            epoch += 1
+            reviewed.add((_canonical_arguments(arguments), epoch))
+    return epoch
+
+
+def _read_cache_key(
+    tool_name: str, arguments: Any, epoch: int
+) -> tuple[str, str, int] | None:
+    """Cache key for an idempotent read-only call, or None when not cacheable."""
+    if not isinstance(arguments, dict):
+        return None
+    normalized = _normalize_tool_name(tool_name).casefold()
+    if normalized in _CACHEABLE_READ_TOOLS or (
+        normalized in _GIT_TOOL_NAMES
+        and str(arguments.get("action", "")).casefold() in _CACHEABLE_GIT_READ_ACTIONS
+    ):
+        return (normalized, _canonical_arguments(arguments), epoch)
+    return None
+
+
+def _cached_read_receipt(tool_name: str, first_call_id: str) -> dict[str, Any]:
+    """Compact receipt returned instead of re-running an identical read."""
+    return {
+        "status": "cached",
+        "note": (
+            f"Identical {tool_name} call already succeeded at this state"
+            f" (call {first_call_id}); nothing has changed since, so its result"
+            " above is still current. Do not repeat it; act on that result."
+        ),
+    }
 
 
 def _failure_is_strict(result: Any) -> bool:
@@ -2072,6 +2662,12 @@ def _result_payload(message: dict[str, Any]) -> Any:
         try:
             return json.loads(content)
         except (TypeError, ValueError):
+            stripped = content.strip()
+            if stripped.startswith("{"):
+                # Truncated JSON: recover the error code so strictness still applies.
+                match = _TRUNCATED_ERROR_CODE_RE.search(stripped[:4000])
+                if match:
+                    return {"error_code": match.group(1)}
             return content
     return content
 
@@ -2079,7 +2675,19 @@ def _result_payload(message: dict[str, Any]) -> Any:
 def _history_retry_state(
     messages: list[dict[str, Any]],
 ) -> tuple[dict[tuple[Any, ...], int], int]:
-    """Replay failures and advance an epoch after successful mutations."""
+    """Replay failures and advance an epoch after successful state changes."""
+    failed, epoch, _reviewed, _codes = _replay_retry_state(messages)
+    return failed, epoch
+
+
+def _replay_retry_state(
+    messages: list[dict[str, Any]],
+) -> tuple[
+    dict[tuple[Any, ...], int], int, set[tuple[str, int]], dict[tuple[Any, ...], str]
+]:
+    """Replay failures, the state epoch, reviewed diffs and active failure codes."""
+    reviewed: set[tuple[str, int]] = set()
+    codes: dict[tuple[Any, ...], str] = {}
     results = {
         str(message.get("tool_call_id")): message
         for message in messages
@@ -2087,7 +2695,6 @@ def _history_retry_state(
     }
     failed: dict[tuple[Any, ...], int] = {}
     epoch = 0
-    last_git_state: str | None = None
     for message in messages:
         if message.get("role") != "assistant":
             continue
@@ -2112,21 +2719,16 @@ def _history_retry_state(
                 in {"invalid_invoke_tool_envelope", "capability_category_not_a_tool"}
             ):
                 continue
-            if (
-                isinstance(result, dict)
-                and result.get("error_code") == "validation_failed"
-                and name == "git_manage"
-                and isinstance(arguments, dict)
-                and arguments.get("action") == "commit"
-            ):
-                _canon = _git_commit_policy_failure_key(arguments, result)
-            else:
-                _canon = _canonical_arguments(arguments)
-            base = (name, _canon)
+            base = (name, _retry_key_arguments(name, arguments))
             key: tuple[Any, ...] = base if _failure_is_strict(result) else (*base, epoch)
             if failed_result:
                 increment = 2 if _failure_is_strict(result) else 1
                 failed[key] = min(2, failed.get(key, 0) + increment)
+                codes[key] = (
+                    str(result.get("error_code") or result.get("status") or "").casefold()
+                    if isinstance(result, dict)
+                    else ""
+                )
                 if proxy == "invoke_tool" and isinstance(result, dict):
                     code = str(result.get("error_code", "")).casefold()
                     if code in {"unknown_tool", "tool_not_found", "unknown_target"}:
@@ -2135,18 +2737,14 @@ def _history_retry_state(
                 for prior in list(failed):
                     if prior[:2] == base:
                         failed.pop(prior, None)
-                git_state = result.get("git_state") if isinstance(result, dict) else None
-                fingerprint = (
-                    json.dumps(git_state, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                    if isinstance(git_state, dict) else None
-                )
-                if _is_state_changing_tool(name, arguments) or (
-                    fingerprint is not None and fingerprint != last_git_state
-                ):
-                    epoch += 1
-                if fingerprint is not None:
-                    last_git_state = fingerprint
-    return failed, epoch
+                        codes.pop(prior, None)
+                # The epoch advances only on successful state-changing calls and
+                # new diff reviews so live bookkeeping and history replay always
+                # agree (other read-only results never reopen a failed call).
+                epoch = _advance_state_epoch(epoch, reviewed, name, arguments)
+    for key in [k for k in codes if k not in failed]:
+        codes.pop(key)  # failed.clear() on a plain assistant turn
+    return failed, epoch, reviewed, codes
 
 
 def _active_failed_tool_operations(
@@ -2155,6 +2753,81 @@ def _active_failed_tool_operations(
     """Return failed operations without a later matching success."""
     failures, _epoch = _history_retry_state(messages)
     return set(failures)
+
+
+_DETERMINISTIC_ERROR_CODES = frozenset(
+    {
+        "validation_failed", "validation_error", "validation_gate_error",
+        "staging_blocked", "duplicate_failed_call", "commit_message_required",
+        "unreviewed_staged_files", "unreviewed_truncated_files",
+        "schema_feedback_required", "blocked",
+    }
+) | _STRICT_RETRY_ERROR_CODES
+
+
+def _has_diagnosable_active_failure(messages: list[dict[str, Any]]) -> bool:
+    """Active failure that is not a deterministic validation/policy rejection."""
+    failed, _epoch, _reviewed, codes = _replay_retry_state(messages)
+    return any(
+        codes.get(key, "") not in _DETERMINISTIC_ERROR_CODES for key in failed
+    )
+
+
+def _is_duplicate_failed_call(
+    messages: list[dict[str, Any]],
+    tool_name: str,
+    arguments: dict[str, Any],
+    epoch: int,
+) -> bool:
+    """Whether an identical call already failed and nothing changed since."""
+    base = (tool_name, _retry_key_arguments(tool_name, arguments))
+    active = _active_failed_tool_operations(messages)
+    return base in active or (*base, epoch) in active
+
+
+_DUPLICATE_REJECT_LIMIT = 2
+
+
+def _blocked_by_retry_guard(
+    messages: list[dict[str, Any]],
+    tool_name: str,
+    selected_entry: dict[str, Any] | None,
+    selected_index: int,
+) -> dict[str, Any]:
+    """Terminal result once the model keeps repeating a rejected identical call."""
+    reason = (
+        f"Stopped: {tool_name} was rejected as duplicate_failed_call "
+        f"{_DUPLICATE_REJECT_LIMIT} times in a row with identical arguments and no "
+        "state change between attempts. Change the arguments or fix the cause "
+        "reported by the earlier failure, then retry."
+    )
+    return {
+        "status": "blocked",
+        "history": messages,
+        "output": reason,
+        "error": "duplicate_failed_call_loop",
+        "selected_model": selected_entry.get("id") if selected_entry else None,
+        "selected_model_fallback": bool(selected_index),
+    }
+
+
+def _duplicate_failed_call_result(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Actionable circuit-breaker payload returned instead of re-executing."""
+    action = arguments.get("action") if isinstance(arguments, dict) else None
+    label = f"{tool_name}(action={action!r})" if action else tool_name
+    return {
+        "error_code": "duplicate_failed_call",
+        "error": (
+            f"{label} already failed with identical arguments and nothing has changed "
+            "since; it was not executed again."
+        ),
+        "hint": (
+            "Read the previous failure result and change something before retrying: "
+            "fix the cause it reported (for example blocked_files / suggested_actions), "
+            "change the arguments, or perform a state-changing step first. Do not "
+            "repeat the identical call."
+        ),
+    }
 
 def _failed_nested_call_keys(
     messages: list[dict[str, Any]],
@@ -2171,7 +2844,7 @@ def _failed_nested_call_keys(
                 continue
             name, arguments, proxy = _extract_tool_call_info(call)
             if proxy == "invoke_tool" and isinstance(arguments, dict):
-                proxy_bases.add((name, _canonical_arguments(arguments)))
+                proxy_bases.add((name, _retry_key_arguments(name, arguments)))
                 proxy_names.add(name)
     return {
         key: count
@@ -2183,6 +2856,21 @@ def _failed_nested_call_keys(
         )
     }
 
+_POLICY_REJECTION_CODES = frozenset(
+    {"validation_failed", "staging_blocked", "duplicate_failed_call"}
+)
+
+
+def _schema_in_request(name: str, request_tools: Any) -> bool:
+    """True when ``name`` is already a callable tool schema in the current request."""
+    bare = str(name or "").removeprefix("mcp_nexus_native_")
+    for tool in request_tools or []:
+        tool_name = str(((tool or {}).get("function") or {}).get("name") or "")
+        if tool_name.removeprefix("mcp_nexus_native_") == bare:
+            return True
+    return False
+
+
 def _is_target_validation_error(result: Any) -> bool:
     """Recognize target-tool schema errors while leaving operational failures alone."""
     if isinstance(result, str):
@@ -2193,6 +2881,10 @@ def _is_target_validation_error(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
     code = str(result.get("error_code", result.get("code", ""))).casefold()
+    if code in _POLICY_REJECTION_CODES or "parameter_schema" in result:
+        # Expected policy rejections are not schema errors, and an error that
+        # already carries the parameter schema needs no second copy.
+        return False
     if any(
         token in code
         for token in (
@@ -2486,6 +3178,234 @@ def _extract_paths_from_staged_diff_summary(result: Any) -> list[str]:
                     break
     return out
 
+_COMPACTED_DIFF_FILES_CAP = 20
+
+
+def _compact_committed_diff_history(
+    messages: list[dict[str, Any]], commit_call_id: str
+) -> None:
+    """Replace pre-commit git_manage diff results with compact audit receipts.
+
+    Once a commit succeeds, the full diff bodies that justified it no longer
+    need to sit in the conversation history — the commit result already proves
+    what landed. This walks the messages that appear STRICTLY BEFORE the
+    assistant message carrying ``commit_call_id`` and replaces each git_manage
+    ``action="diff"`` tool RESULT (a JSON string) with a small receipt:
+
+        {"compacted": true, "receipt": "[Reviewed diff committed in <sha7>:
+         N files, +A/-D]", "files": [...]}
+
+    Never touched: the commit call/result itself, diffs in the same assistant
+    batch as the commit, diffs at/after the commit call, and non-diff results.
+    The tool-call assistant messages are only read, never mutated.
+    """
+    if not isinstance(messages, list) or not commit_call_id:
+        return
+    # Map every tool_call_id -> (tool_name, action) and locate the commit call.
+    call_actions: dict[str, tuple[str, str]] = {}
+    commit_msg_index: int | None = None
+    commit_batch_ids: set[str] = set()
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        calls = message.get("tool_calls") or []
+        for call in calls:
+            if not isinstance(call, dict) or not call.get("id"):
+                continue
+            call_id = str(call["id"])
+            name, args, _proxy = _extract_tool_call_info(call)
+            action = str(
+                (args or {}).get("action") or (args or {}).get("operation") or ""
+            ).casefold()
+            call_actions[call_id] = (str(name or "").casefold(), action)
+            if call_id == str(commit_call_id):
+                commit_msg_index = index
+                commit_batch_ids = {
+                    str(item.get("id"))
+                    for item in calls
+                    if isinstance(item, dict) and item.get("id")
+                }
+    if commit_msg_index is None:
+        return
+    commit_msg = next(
+        (
+            item
+            for item in messages
+            if item.get("role") == "tool"
+            and str(item.get("tool_call_id") or "") == str(commit_call_id)
+        ),
+        None,
+    )
+    commit_result = _result_payload(commit_msg) if commit_msg else None
+    if not isinstance(commit_result, dict):
+        return
+    if commit_result.get("exit_code") != 0:
+        return
+    # An "already clean" commit created nothing — the diff receipt would lie.
+    if str(commit_result.get("outcome") or "").casefold() == "already_clean":
+        return
+    head = commit_result.get("head") if isinstance(commit_result.get("head"), dict) else {}
+    sha = str(
+        head.get("hash")
+        or commit_result.get("sha")
+        or commit_result.get("commit")
+        or commit_result.get("commit_sha")
+        or ""
+    ).strip()
+    if not sha:
+        return
+    commit_stat = (
+        commit_result.get("commit_stat")
+        if isinstance(commit_result.get("commit_stat"), dict)
+        else {}
+    )
+    verification = (
+        commit_result.get("verification")
+        if isinstance(commit_result.get("verification"), dict)
+        else {}
+    )
+    additions = (
+        commit_stat.get("additions")
+        if isinstance(commit_stat.get("additions"), int)
+        else None
+    )
+    deletions = (
+        commit_stat.get("deletions")
+        if isinstance(commit_stat.get("deletions"), int)
+        else None
+    )
+    file_count: int | None = None
+    for source in (commit_stat, verification):
+        for key in ("files", "committed_files_count"):
+            if key in source:
+                try:
+                    file_count = int(source[key])
+                except (TypeError, ValueError):
+                    pass
+                break
+        if file_count is not None:
+            break
+
+    for index, message in enumerate(messages):
+        if index >= commit_msg_index:
+            break
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        tool_call_id = str(message.get("tool_call_id") or "")
+        if not tool_call_id or tool_call_id in commit_batch_ids:
+            continue
+        name, action = call_actions.get(tool_call_id, ("", ""))
+        if not name.endswith("git_manage") or action != "diff":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, dict) or parsed.get("compacted") is True:
+            continue
+        # Audit trail: keep the reviewed paths (bounded) from this diff.
+        paths = _compacted_diff_paths(parsed)
+        count = file_count if file_count is not None else len(paths)
+        detail = f"{count} files"
+        if additions is not None and deletions is not None:
+            detail += f", +{additions}/-{deletions}"
+        receipt = f"[Reviewed diff committed in {sha[:7]}: {detail}]"
+        message["content"] = json.dumps(
+            {"compacted": True, "receipt": receipt, "files": paths},
+            ensure_ascii=False,
+        )
+
+
+def _compacted_diff_paths(parsed: dict[str, Any]) -> list[str]:
+    """Return a bounded, deduplicated path list from any git_manage diff result."""
+    paths: list[str] = []
+    for entry in parsed.get("files") or []:
+        if isinstance(entry, dict) and entry.get("path"):
+            paths.append(str(entry["path"]))
+        elif isinstance(entry, str) and entry:
+            paths.append(entry)
+    return sorted(dict.fromkeys(paths))[:_COMPACTED_DIFF_FILES_CAP]
+
+
+def _diff_result_receipt(parsed: dict[str, Any]) -> str:
+    """Build a <400-char receipt replacing a superseded git_manage diff result."""
+    paths = _compacted_diff_paths(parsed)
+    mode = parsed.get("review_mode") or ("paged" if parsed.get("next_diff_paths") else "full")
+    parts = [f"review_mode={mode}"]
+    if parsed.get("review_complete") is not None:
+        parts.append(f"review_complete={bool(parsed.get('review_complete'))}")
+    if parsed.get("file_count") is not None:
+        parts.append(f"{parsed['file_count']} files")
+    elif paths:
+        parts.append(f"{len(paths)} files")
+    if parsed.get("risky_files"):
+        parts.append(f"risky={len(parsed['risky_files'])}")
+    if parsed.get("diff_cursor"):
+        parts.append("cursor pending")
+    receipt = f"[superseded diff: {', '.join(parts)}]"
+    return receipt[:399]
+
+
+def _compact_superseded_diff_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compact every git_manage diff result except the newest one.
+
+    Superseded diff pages are pure history weight: each new page makes the
+    prior one redundant (the ledger already recorded what was reviewed). This
+    runs per request so a long review loop cannot grow unbounded while waiting
+    for a commit — the previous behavior compacted only after a commit.
+    """
+    call_map: dict[str, tuple[str, str]] = {}
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict) and call.get("id"):
+                name, args, _proxy = _extract_tool_call_info(call)
+                action = str((args or {}).get("action") or "").casefold()
+                call_map[str(call["id"])] = (str(name or "").casefold(), action)
+    diff_result_ids = [
+        str(m.get("tool_call_id") or "")
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") == "tool"
+        and call_map.get(str(m.get("tool_call_id") or ""), ("", ""))[0].endswith("git_manage")
+        and call_map.get(str(m.get("tool_call_id") or ""), ("", ""))[1] == "diff"
+    ]
+    if len(diff_result_ids) <= 1:
+        return messages
+    superseded = set(diff_result_ids[:-1])
+    changed = False
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "tool"
+            and str(message.get("tool_call_id") or "") in superseded
+            and isinstance(message.get("content"), str)
+        ):
+            try:
+                parsed = json.loads(message["content"])
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("compacted") is not True:
+                receipt = _diff_result_receipt(parsed)
+                result.append(
+                    {
+                        **message,
+                        "content": json.dumps(
+                            {"compacted": True, "receipt": receipt}, ensure_ascii=False
+                        ),
+                    }
+                )
+                changed = True
+                continue
+        result.append(message)
+    return result if changed else messages
+
+
 def _maybe_auto_record_context(
     tool_name: str,
     result: dict | Any,
@@ -2619,6 +3539,11 @@ def _is_terminal_tool_batch(
     This intentionally accepts only a single successful state-changing task
     operation.  Reads, discovery, task-context writes, and mixed batches may
     still need a model turn to interpret their results.
+
+    Remote-mutating Git actions (push/pull/fetch) are admitted too: when the
+    assistant already narrated the outcome, a failed result falls through to
+    the normal model turn (the success gate below rejects non-zero exit codes),
+    while a successful one can carry the deterministic summary.
     """
     content = message.get("content")
     calls = message.get("tool_calls") or []
@@ -2631,7 +3556,20 @@ def _is_terminal_tool_batch(
     action = str(args.get("action") or args.get("operation") or "").casefold()
     normalized_name = tool_name.casefold()
     mutating = (
-        (normalized_name.endswith("git_manage") and action in {"commit", "create_commit", "delete", "remove", "move"})
+        (
+            normalized_name.endswith("git_manage")
+            and action
+            in {
+                "commit",
+                "create_commit",
+                "delete",
+                "remove",
+                "move",
+                "push",
+                "pull",
+                "fetch",
+            }
+        )
         or any(token in normalized_name for token in ("write", "create", "delete", "remove", "move", "commit"))
     )
     if not mutating:
@@ -2651,7 +3589,8 @@ def _is_terminal_tool_batch(
 def _extract_commit_summary(messages: list[dict[str, Any]], call_id: str) -> str | None:
     """Extract verified commit info from a successful git_manage commit tool result.
 
-    Returns 'Committed N file(s) [<sha7>]' or None if no SHA is found.
+    Returns a complete one-line summary built ONLY from the verified result:
+    ``Committed <sha7> on <branch> (N files, +A/-D): <subject>``.
     Falls back to None so callers can use the pre-commit narration instead.
     """
     result_msg = next(
@@ -2671,30 +3610,156 @@ def _extract_commit_summary(messages: list[dict[str, Any]], call_id: str) -> str
     try:
         parsed = json.loads(content)
     except (json.JSONDecodeError, TypeError, ValueError):
-        pass
-    sha: str | None = None
-    file_count: int | None = None
-    if isinstance(parsed, dict):
-        sha = (
-            str(parsed.get("sha") or parsed.get("commit") or parsed.get("commit_sha") or "").strip()
-            or None
-        )
-        for fc_key in ("files_committed", "files_changed", "num_files"):
-            if fc_key in parsed:
-                try:
-                    file_count = int(parsed[fc_key])
-                except (TypeError, ValueError):
-                    pass
-                break
+        parsed = None
+    if parsed is None:
+        # Non-JSON tool text: only trust an explicit SHA-looking token.
+        m = re.search(r"\b([0-9a-f]{7,40})\b", content or "")
+        return f"Committed {m.group(1)[:7]}" if m else None
+    if not isinstance(parsed, dict):
+        return None
+    # Never synthesize a "committed" summary for an unverified success.
+    if parsed.get("exit_code") not in (0, None) or parsed.get("error_code"):
+        return None
+    if str(parsed.get("outcome") or "").casefold() == "already_clean":
+        return None
+
+    head = parsed.get("head") if isinstance(parsed.get("head"), dict) else {}
+    verification = parsed.get("verification") if isinstance(parsed.get("verification"), dict) else {}
+    stat = parsed.get("commit_stat") if isinstance(parsed.get("commit_stat"), dict) else {}
+
+    sha = str(
+        head.get("hash")
+        or parsed.get("sha")
+        or parsed.get("commit")
+        or parsed.get("commit_sha")
+        or ""
+    ).strip() or None
     if not sha:
-        m = re.search(r'\b([0-9a-f]{7,40})\b', content or "")
+        m = re.search(r"\b([0-9a-f]{7,40})\b", content or "")
         if m:
             sha = m.group(1)
     if not sha:
         return None
-    parts = [f"Committed {file_count} file(s)" if file_count is not None else "Committed"]
-    parts.append(f"[{sha[:7]}]")
-    return " ".join(parts)
+
+    branch = head.get("branch") or (parsed.get("git_state") or {}).get("branch")
+    subject = str(head.get("subject") or "").strip()
+    file_count: int | None = None
+    # Legacy flat keys first (older callers/tests), then structured sources.
+    for _k in ("files_committed", "files_changed", "num_files"):
+        if _k in parsed:
+            try:
+                file_count = int(parsed[_k])
+            except (TypeError, ValueError):
+                pass
+            break
+    for _src in (stat, verification):
+        if file_count is not None:
+            break
+        for _k in ("files", "committed_files_count"):
+            if _k in _src:
+                try:
+                    file_count = int(_src[_k])
+                except (TypeError, ValueError):
+                    pass
+                break
+    additions = stat.get("additions") if isinstance(stat.get("additions"), int) else None
+    deletions = stat.get("deletions") if isinstance(stat.get("deletions"), int) else None
+    # Fallback to the staged-diff summary attached by older git_manage versions.
+    _sds = parsed.get("staged_diff_summary")
+    if isinstance(_sds, dict):
+        _files = _sds.get("files")
+        if file_count is None and isinstance(_files, list):
+            file_count = len(_files)
+        elif file_count is None and isinstance(_sds.get("file_count"), int):
+            file_count = _sds["file_count"]
+        if additions is None and isinstance(_sds.get("additions"), int):
+            additions = _sds["additions"]
+        if deletions is None and isinstance(_sds.get("deletions"), int):
+            deletions = _sds["deletions"]
+
+    head_part = f"Committed {sha[:7]}"
+    if branch:
+        head_part += f" on {branch}"
+    details: list[str] = []
+    if file_count is not None:
+        details.append(f"{file_count} file(s)")
+    if additions is not None and deletions is not None:
+        details.append(f"+{additions}/-{deletions}")
+    if details:
+        head_part += f" ({', '.join(details)})"
+    if subject:
+        head_part += f": {subject}"
+    return head_part
+
+
+def _extract_push_summary(messages: list[dict[str, Any]], call_id: str) -> str | None:
+    """Extract a verified push summary from a git_manage push tool result.
+
+    Returns a conservative one-line summary such as ``Pushed main to origin`` or
+    ``Pushed to main: already up-to-date`` built ONLY from a verified result
+    (``exit_code == 0``, no ``error_code``/``error``, not timed out).  Returns
+    None otherwise so a failed push always falls back to normal model handling
+    and is never misreported as success.
+    """
+    result_msg = next(
+        (m for m in reversed(messages)
+         if m.get("role") == "tool" and str(m.get("tool_call_id") or "") == call_id),
+        None,
+    )
+    if not result_msg:
+        return None
+    content = result_msg.get("content") or ""
+    if isinstance(content, list):
+        content = " ".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    parsed: dict | None = None
+    if isinstance(content, dict):
+        parsed = content
+    else:
+        try:
+            parsed = json.loads(content)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            parsed = None
+    if not isinstance(parsed, dict):
+        return None
+    # Never synthesize a "pushed" summary for an unverified/failed push.
+    if parsed.get("timed_out") is True:
+        return None
+    if parsed.get("error_code") or parsed.get("error"):
+        return None
+    if parsed.get("exit_code") != 0:
+        return None
+
+    stdout = str(parsed.get("stdout") or "")
+    stderr = str(parsed.get("stderr") or "")
+    git_state = parsed.get("git_state") if isinstance(parsed.get("git_state"), dict) else {}
+    branch = str(git_state.get("branch") or "").strip() or None
+
+    # Remote from the conventional ``To <remote>:`` first line when available.
+    remote: str | None = None
+    m = re.search(r"(?m)^\s*To\s+(\S+)", stderr + "\n" + stdout)
+    if m:
+        remote = m.group(1).rstrip(":")
+    # Ref from the ``<old>..<new>  <src> -> <dst>`` update line, preferring dst.
+    ref = branch
+    m = re.search(r"->\s+(\S+)", stdout)
+    if m:
+        ref = m.group(1).strip() or ref
+
+    if "everything up-to-date" in (stdout + "\n" + stderr).casefold():
+        target = ref or remote
+        if target:
+            return f"Pushed to {target}: already up-to-date"
+        return "Pushed to remote: already up-to-date"
+    if ref and remote:
+        return f"Pushed {ref} to {remote}"
+    if ref:
+        return f"Pushed to {ref}"
+    if remote:
+        return f"Pushed to {remote}"
+    return "Pushed to remote"
 
 
 def _git_state_summary(git_state: Any) -> str:
@@ -2718,14 +3783,18 @@ def _git_state_summary(git_state: Any) -> str:
     if clean is not None:
         parts.append(f"clean={str(bool(clean)).lower()}")
     modified = git_state.get("modified_files")
-    if isinstance(modified, list):
+    modified_count = git_state.get("modified_count")
+    if type(modified_count) is int:
+        parts.append(f"modified={modified_count}")
+    elif isinstance(modified, list):
         parts.append(f"modified={len(modified)}")
     untracked = git_state.get("untracked_files")
     if isinstance(untracked, list) and untracked:
         parts.append(f"untracked={len(untracked)}")
-        shown = [str(p) for p in untracked[:10] if p]
-        if shown:
-            parts.append("[" + ", ".join(shown) + "]")
+        # Path names only for a handful of files; large sets stay counts so the
+        # tail stays a few hundred characters regardless of repository size.
+        if len(untracked) <= 3:
+            parts.append("[" + ", ".join(str(p) for p in untracked if p) + "]")
     elif isinstance(untracked, list):
         parts.append("untracked=0")
     return " ".join(parts)
@@ -2772,13 +3841,13 @@ def _promote_deferred_schema(
     if tool_name in _existing:
         return None
     entry = NATIVE_TOOL_REGISTRY.get(tool_name)
-    if entry is not None:
+    if entry is not None and isinstance(entry.get("schema"), dict):
         return {
             "type": "function",
             "function": {
                 "name": tool_name,
                 "description": entry.get("description", ""),
-                "parameters": deepcopy(entry.get("schema") or {}),
+                "parameters": deepcopy(entry["schema"]),
             },
         }
     return None
@@ -2842,42 +3911,14 @@ def _reconcile_available_tool_blockers(
     kept: list = [str(item) for item in old if not contradicted(str(item))]
     return {"blockers": kept} if len(kept) != len(old) else None
 
-_MODULE_GREETING_TOKENS = frozenset({
-    "hi", "hello", "hey", "howdy", "yo", "sup", "hiya",
-    "thanks", "thank", "ok", "okay", "cool", "great", "good",
-})
+def _normalized_tokens(text: str) -> set[str]:
+    """Lowercase word tokens with punctuation removed ("Hi!" -> {"hi"})."""
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", str(text).casefold())
+        if token
+    }
 
-def _is_greeting_text(text: str) -> bool:
-    """Module-level greeting check (mirrors the in-loop _is_greeting closure)."""
-    _tokens = set(str(text).strip().lower().split())
-    return bool(_tokens) and _tokens.issubset(_MODULE_GREETING_TOKENS)
-
-def _strip_greeting_exchanges(messages: list[dict[str, Any]]) -> None:
-    """Drop leading pure-greeting user/assistant pairs from a coding-request history.
-
-    A greeting exchange is a user message whose tokens are all greeting tokens
-    followed by a short conversational assistant reply (no tool_calls, no
-    reasoning). Never drops the only exchange, never strips past a
-    non-conforming pair, and mutates `messages` in place so the caller's
-    reference stays valid.
-    """
-    while len(messages) > 2:
-        user_msg = messages[0] if isinstance(messages[0], dict) else None
-        if user_msg is None or user_msg.get("role") != "user":
-            return
-        if not _is_greeting_text(_message_content_to_text(user_msg.get("content"))):
-            return
-        if user_msg.get("tool_calls"):
-            return
-        reply = messages[1] if isinstance(messages[1], dict) else None
-        if reply is None or reply.get("role") != "assistant":
-            return
-        if reply.get("tool_calls") or reply.get("reasoning_content"):
-            return
-        reply_text = _message_content_to_text(reply.get("content"))
-        if len(reply_text) >= 200:
-            return
-        del messages[:2]
 
 def run_agent_loop(
     *,
@@ -2908,21 +3949,15 @@ def run_agent_loop(
     task_context_budget_tokens: int = 4000,
     session_context_budget_tokens: int = 2000,
     agent_prompt: str = "",
+    tool_instruction_modules: dict[str, str] | None = None,
+    compiled_state: dict[str, Any] | None = None,
     context_updater: Callable[[dict[str, Any], int], None] | None = None,
     cancellation_checker: Callable[[], bool] | None = None,
-    is_parent_agent: bool = False,
-    spawn_subagent_callback: Callable[[dict[str, Any]], Any] | None = None,
-    defer_user_messages_pending: Callable[[], bool] | None = None,
-    wait_for_result_pending: Callable[[], bool] | None = None,
-    execution_registry_callback: Callable[[dict[str, Any]], Any] | None = None,
-    execution_registry_conversation_id: str | None = None,
     nexus_categories: list[str] | None = None,
     nexus_capability_map: dict[str, list[str]] | None = None,
-    coordinator_working_path: str | None = None,
     mode: str | None = None,
     plan_path: str | None = None,
-    mode_change_callback: Callable[[str], Any] | None = None,
-    allow_subagents: bool = False,
+    plan_approval_callback: Callable[[str], Any] | None = None,
     mode_provider: Callable[[], str] | None = None,
     thinking_level_updater: Callable[[str | None], Any] | None = None,
     stale_goal_warning_state_provider: Callable[[], bool] | None = None,
@@ -2931,9 +3966,7 @@ def run_agent_loop(
     mcp_tool_schemas_provider: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Run one agent cycle and return status/history/output."""
-    # Legacy direct callers that identify a root coordinator retain that role;
-    # persisted jobs pass their explicit mode from the worker.
-    mode = mode or ("multiagent" if is_parent_agent else "agent")
+    mode = mode or "agent"
     messages: list[dict[str, Any]] = history[:] if history else []
     from .context import normalize_context
 
@@ -2941,15 +3974,6 @@ def run_agent_loop(
     active_checkpoint = context_checkpoint
     # Initialize goal from the incoming prompt when the previous turn left it empty
     # (e.g., the session started with a greeting fast-path like "hi").
-    _GREETING_TOKENS = frozenset({
-        "hi", "hello", "hey", "howdy", "yo", "sup", "hiya",
-        "thanks", "thank", "ok", "okay", "cool", "great", "good",
-    })
-
-    def _is_greeting(text: str) -> bool:
-        _tokens = set(text.strip().lower().split())
-        return bool(_tokens) and _tokens.issubset(_GREETING_TOKENS)
-
     _GIT_INTENT_KEYWORDS: frozenset[str] = frozenset({
         "commit", "diff", "stash", "branch", "push", "pull", "merge",
         "rebase", "checkout", "add", "git",
@@ -2957,12 +3981,12 @@ def run_agent_loop(
     })
 
     def _has_git_intent(text: str) -> bool:
-        return bool(set(text.lower().split()) & _GIT_INTENT_KEYWORDS)
+        return bool(_normalized_tokens(text) & _GIT_INTENT_KEYWORDS)
 
     _stale_warning_suppressed = False
     if not active_context.get("goal") and context_updater is not None:
         _goal_candidate: str | None = None
-        if prompt and prompt.strip() and not _is_greeting(prompt):
+        if prompt and prompt.strip() and not is_greeting(prompt):
             _goal_candidate = prompt.strip()
         else:
             for _msg in reversed(messages):
@@ -2974,7 +3998,7 @@ def run_agent_loop(
                         b.get("text", "") for b in _msg_text
                         if isinstance(b, dict) and b.get("type") == "text"
                     )
-                if isinstance(_msg_text, str) and _msg_text.strip() and not _is_greeting(_msg_text):
+                if isinstance(_msg_text, str) and _msg_text.strip() and not is_greeting(_msg_text):
                     _goal_candidate = _msg_text.strip()
                     break
         if _goal_candidate:
@@ -2987,24 +4011,17 @@ def run_agent_loop(
             _stale_warning_suppressed = True
     stale_goal_warning_cleared: bool = _stale_warning_suppressed
     _is_greeting_turn = (
-        _is_greeting(prompt)
-        and not active_context.get("goal")
+        is_greeting(prompt)
+        # The worker seeds goal=prompt for every new job; a goal that merely
+        # echoes the greeting is still a greeting, not an active objective.
+        and (
+            not active_context.get("goal")
+            or str(active_context.get("goal")).strip() == str(prompt).strip()
+        )
         and not active_context.get("pending_work")
         and not active_context.get("blockers")
         and not active_context.get("acceptance_criteria")
         and mode == "agent"
-    )
-    has_spawned_subagents = _has_spawned_subagents(messages, active_context)
-    # A coding request following a pure greeting exchange should not carry the
-    # dead greeting pair in its history (wasted tokens, no task relevance).
-    if not _is_greeting_turn:
-        _strip_greeting_exchanges(messages)
-    # Detect whether git_manage is available so TASK CONTEXT MANAGEMENT is kept
-    # stable across all requests (not conditionally injected per turn).
-    _has_git_manage: bool = bool(
-        (mcp_tools and any("git_manage" in t for t in mcp_tools))
-        or (mcp_tool_schemas and any("git_manage" in s.get("name", "") for s in mcp_tool_schemas))
-        or "git_manage" in NATIVE_TOOL_REGISTRY
     )
     initial_user_text = next(
         (
@@ -3024,33 +4041,43 @@ def run_agent_loop(
             ],
         )
     )
+    # Session-stable cache key shared by every turn of this conversation. All
+    # cross-turn freezing below is keyed by it; the first real turn wins. When
+    # the caller provides no durable identity (direct API/tests), the key is
+    # scoped to this run only so state cannot leak between unrelated runs.
+    _session_key = _session_stability_key(session_context)
+    if not _session_key:
+        _session_key = _new_run_token()
+        _prune_run_scoped_state()
     if _is_greeting_turn:
         run_agent_prompt = "You are NEXUS, a coding assistant. Reply briefly and conversationally."
     elif mode == "agent":
-        run_agent_prompt = select_instruction_modules(
-            agent_prompt,
-            task_text=initial_task_text,
-            mode=mode,
-            task_context=active_context,
-            has_spawned_subagents=(
-                has_spawned_subagents if mode == "multiagent" else False
-            ),
-            has_git_manage=_has_git_manage,
-        )
+        _cached_prompt = _frozen_instructions_for(_session_key)
+        if _cached_prompt is not None:
+            # Prefix-cache stability: the rendered instruction set (which depends
+            # on task tokens/context that change every turn) is frozen for the
+            # session; a late turn must not widen or narrow it.
+            run_agent_prompt = _cached_prompt
+        else:
+            run_agent_prompt = select_instruction_modules(
+                agent_prompt,
+                task_text=initial_task_text,
+                mode=mode,
+                task_context=active_context,
+            )
+            _freeze_instructions(_session_key, run_agent_prompt)
     else:
         run_agent_prompt = agent_prompt
     # History persists across coordinator re-entry within the same job, so it
     # also serves as the durable record of failed nested calls.
     failed_nested_calls = _failed_nested_call_keys(messages)
-    _, workspace_state_epoch = _history_retry_state(messages)
-    first_main_request_pending = (
-        is_parent_agent
-        if first_main_request_pending is None
-        else bool(
-            first_main_request_pending
-            and (is_parent_agent or mode in {"agent", "plan"})
-        )
-    )
+    _, workspace_state_epoch, reviewed_diffs, _ = _replay_retry_state(messages)
+    # Identical successful read-only calls at the same state epoch -> call id.
+    read_cache: dict[tuple[str, str, int], str] = {}
+    # Consecutive identical duplicate_failed_call rejections trip the breaker.
+    duplicate_reject_sig: tuple[str, str] | None = None
+    duplicate_reject_streak: int = 0
+    first_main_request_pending = bool(first_main_request_pending)
     nexus_actions: set = set()
     nexus_invoke_id: str = "invoke_tool"
     if mcp_tool_schemas:
@@ -3064,7 +4091,7 @@ def run_agent_loop(
                 if item.get("name") in _plan_allowed
             ]
         litellm_tools, tool_lookup = _to_litellm_tool_schemas(provider_schemas)
-        if mode in {"agent", "multiagent"}:
+        if mode == "agent":
             litellm_tools = [
                 item
                 for item in litellm_tools
@@ -3105,7 +4132,7 @@ def run_agent_loop(
                 },
             }
             for name, description, schema in _builtin_tool_entries()
-            if not (mode in {"agent", "multiagent"} and name == QUESTION_TOOL_NAME)
+            if not (mode == "agent" and name == QUESTION_TOOL_NAME)
         ]
         litellm_tools = builtin_tools + litellm_tools
         for builtin_tool in builtin_tools:
@@ -3139,86 +4166,6 @@ def run_agent_loop(
         }
         litellm_tools.append(plan_tool)
         tool_lookup[GENERATE_PLAN_TOOL_NAME] = GENERATE_PLAN_TOOL_NAME
-    mode_tool: dict = {
-        "type": "function",
-        "function": {
-            "name": CHANGE_MODE_TOOL_NAME,
-            "description": NATIVE_TOOL_REGISTRY[CHANGE_MODE_TOOL_NAME]["description"],
-            "parameters": deepcopy(
-                NATIVE_TOOL_REGISTRY[CHANGE_MODE_TOOL_NAME]["schema"]
-            ),
-        },
-    }
-    if mode == "plan" and mode_change_callback is not None:
-        litellm_tools.append(mode_tool)
-        tool_lookup[CHANGE_MODE_TOOL_NAME] = CHANGE_MODE_TOOL_NAME
-    if is_parent_agent and mode == "multiagent":
-        litellm_tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": EXECUTION_REGISTRY_TOOL_NAME,
-                    "description": NATIVE_TOOL_REGISTRY[EXECUTION_REGISTRY_TOOL_NAME][
-                        "description"
-                    ],
-                    "parameters": deepcopy(
-                        NATIVE_TOOL_REGISTRY[EXECUTION_REGISTRY_TOOL_NAME]["schema"]
-                    ),
-                },
-            }
-        )
-        tool_lookup[EXECUTION_REGISTRY_TOOL_NAME] = EXECUTION_REGISTRY_TOOL_NAME
-        # Coordinators retain their assembled tools and may delegate bounded tasks.
-        coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
-        category_note: str = (
-            " Choose relevant capability categories to guide the child's work; "
-            "the child receives and calls native tools directly. Wait for child completion and "
-            "report only its actual result or failure."
-        )
-        if coordinator_working_path:
-            coordinator_schema["properties"]["working_path"]["default"] = (
-                coordinator_working_path
-            )
-            coordinator_schema["properties"]["working_path"]["description"] = (
-                "Absolute working directory for the child. Use the coordinator's "
-                f"backend working directory: {coordinator_working_path}."
-            )
-        litellm_tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": SPAWN_SUBAGENT_TOOL_NAME,
-                    "description": "Start a child agent. wait_for_result=true pauses the parent until its report is available; defer_user_messages=true lets tools continue while withholding assistant replies. At least one must be true."
-                    + category_note,
-                    "parameters": coordinator_schema,
-                },
-            }
-        )
-        tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
-    elif allow_subagents and mode == "agent":
-        coordinator_schema = deepcopy(SPAWN_SUBAGENT_TOOL_SCHEMA)
-        if coordinator_working_path:
-            coordinator_schema["properties"]["working_path"]["default"] = (
-                coordinator_working_path
-            )
-        litellm_tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": SPAWN_SUBAGENT_TOOL_NAME,
-                    "description": "Delegate a bounded task to a subagent. Use when delegation improves execution; direct work remains available.",
-                    "parameters": coordinator_schema,
-                },
-            }
-        )
-        tool_lookup[SPAWN_SUBAGENT_TOOL_NAME] = SPAWN_SUBAGENT_TOOL_NAME
-    if mode in {"agent", "plan"}:
-        litellm_tools: list = [
-            item
-            for item in litellm_tools
-            if item.get("function", {}).get("name") != EXECUTION_REGISTRY_TOOL_NAME
-        ]
-        tool_lookup.pop(EXECUTION_REGISTRY_TOOL_NAME, None)
 
     # Pre-populate workspace tools from the MCP provider so req_1 already carries
     # the full native tool set — no get_capabilities round-trip needed to unlock them.
@@ -3238,7 +4185,7 @@ def run_agent_loop(
                 if isinstance(t, dict) and t.get("function", {}).get("name")
             }
             _eager_skip: set[str] = {TASK_CONTEXT_TOOL_NAME}
-            if mode in {"agent", "multiagent"}:
+            if mode == "agent":
                 _eager_skip.add(QUESTION_TOOL_NAME)
             for _t in _initial_tools:
                 _fn = _t.get("function", {}).get("name")
@@ -3259,40 +4206,114 @@ def run_agent_loop(
     # Apply Tier-1 filtering: remove Tier-2 tool schemas from the LLM payload.
     # Tier-2 tools remain registered for execution; the agent discovers their
     # full schemas via get_tool_details when needed.
-    if mode in {"agent", "multiagent"}:
+    _deferred_names: set[str] = set()
+    # Full registered catalog (native registry + MCP schemas). Populated in
+    # agent mode below; empty elsewhere so no tool module can leak into Plan.
+    _registered_names: set[str] = set()
+    if mode == "agent":
         _recent_user_text = " ".join(
             str(m.get("content") or "")
             for m in messages[-5:]
             if isinstance(m, dict) and m.get("role") == "user"
         )
-        _git_exceptions: frozenset[str] = (
-            frozenset({"git_manage"})
-            if (_has_git_intent(prompt or "") or _has_git_intent(_recent_user_text))
-            else frozenset()
+        # Intent may PROMOTE a tier-2 tool; it may never demote one. Anything
+        # promoted earlier in this session (intent or get_tool_details) stays in
+        # ``tools[]`` forever so the provider prefix cache survives every turn.
+        _sticky = _sticky_promoted_for(_session_key)
+        _intent_promotions: set[str] = (
+            {"git_manage"}
+            if (not _is_greeting_turn)
+            and (_has_git_intent(prompt or "") or _has_git_intent(_recent_user_text))
+            else set()
         )
+        if _intent_promotions and has_advanced_git_intent(
+            _normalized_tokens(prompt or "") | _normalized_tokens(_recent_user_text)
+        ):
+            _intent_promotions.add(GIT_ADVANCED_MARKER)
+        # Delegation is promoted on the same signals that used to gate the
+        # SUBAGENT DELEGATION prompt section: an explicit request or recorded
+        # subagent work in the task context. History alone is not enough.
+        if not _is_greeting_turn and (
+            "subagent" in (prompt or "").casefold()
+            or "subagent" in _recent_user_text.casefold()
+            or active_context.get("subagents")
+        ):
+            _intent_promotions.add(SUBAGENT_MANAGE_TOOL_NAME)
+        if _intent_promotions:
+            _sticky_promote(_session_key, _intent_promotions)
+            _sticky = _sticky | _intent_promotions
         _tier1_names = {t.get("function", {}).get("name") for t in litellm_tools}
-        litellm_tools = filter_to_tier1(litellm_tools, exceptions=_git_exceptions)
-        _removed = _tier1_names - {t.get("function", {}).get("name") for t in litellm_tools}
+        litellm_tools = filter_to_tier1(litellm_tools, exceptions=frozenset(_sticky))
+        # Core git actions are enough for ordinary requests; advanced actions
+        # (push/pull/branch/...) join the schema once, sticky, when asked for.
+        litellm_tools = scope_git_schema(
+            litellm_tools, advanced=GIT_ADVANCED_MARKER in _sticky
+        )
         # Deferred discovery must come from the FULL registered catalog (native
         # registry + MCP schemas), not just Tier-2 removals from the already
         # filtered payload — otherwise registered tools that select_task_tools
         # or the tier filter dropped (skills_manage, run_tests, search_text,
         # read_files) are undiscoverable and get_tool_details promotion can't
         # re-advertise them.
-        _registered_names: set[str] = set(NATIVE_TOOL_REGISTRY)
+        _registered_names = set(NATIVE_TOOL_REGISTRY)
         for _schema_item in (mcp_tool_schemas or []):
             _reg_name = _schema_item.get("name") if isinstance(_schema_item, dict) else None
             if isinstance(_reg_name, str) and _reg_name:
                 _registered_names.add(_reg_name)
+        # Never advertise hidden router aliases (get_tool_schema) or tools that
+        # are ineligible in this mode (ask_question in agent mode; plan-only
+        # tools outside plan mode) in AVAILABLE ON DEMAND — the model cannot
+        # call them, so listing them only burns startup tokens.
+        _ineligible = {
+            QUESTION_TOOL_NAME,
+            GENERATE_PLAN_TOOL_NAME,
+            SEARCH_REPOSITORY_TOOL_NAME,
+        }
+        _registered_names = {
+            n
+            for n in _registered_names
+            if n and not is_hidden_tool_alias(n) and n not in _ineligible
+        }
         _final_names = {t.get("function", {}).get("name") for t in litellm_tools}
         _actually_deferred = frozenset(
             n for n in (_registered_names | _tier1_names) - _final_names if n
         )
+        # Freeze the deferred membership for the session so the AVAILABLE ON
+        # DEMAND block is byte-identical on every subsequent turn. Greeting
+        # turns stay lean (no block) and must not seed the session freeze.
+        # Only a REAL turn seeds the freeze: a turn whose surface is empty
+        # (e.g. a greeting-like prompt yielding no tools) must not lock in an
+        # incomplete membership, which would break git promotion on later turns.
+        if not _is_greeting_turn:
+            _frozen_deferred = _frozen_deferred_for(_session_key)
+            if _frozen_deferred is None and _actually_deferred:
+                _freeze_deferred(_session_key, _actually_deferred)
+            elif _frozen_deferred is not None:
+                # Render the frozen membership verbatim: the AVAILABLE ON DEMAND
+                # block must serialize byte-identically on every turn, even if
+                # this turn's intent promotion/threshold moved a tool into
+                # tools[]. Listing an already-advertised tool is harmless.
+                _actually_deferred = _frozen_deferred
         # Keep tool_lookup entries for deferred tools: the dispatch gate
         # requires raw_name in tool_lookup.values(), so popping here would make
         # a get_tool_details-inspected tool permanently undispatchable.
-        _deferred_names: set[str] = set(_actually_deferred)
-        _deferred_index = build_deferred_tool_index(_actually_deferred)
+        _deferred_names = set(_actually_deferred)
+        # Fallback one-liners so a dropped Tier-1 tool (e.g. skills_manage under
+        # select_task_tools) is still discoverable via AVAILABLE ON DEMAND.
+        _deferred_fallback_desc: dict[str, str] = {}
+        for _reg_schema in (mcp_tool_schemas or []):
+            if isinstance(_reg_schema, dict):
+                _rn = _reg_schema.get("name")
+                if isinstance(_rn, str) and _rn and _reg_schema.get("description"):
+                    _deferred_fallback_desc[_rn] = str(_reg_schema["description"])
+        for _rn, _entry in NATIVE_TOOL_REGISTRY.items():
+            if _rn not in _deferred_fallback_desc:
+                _d = _entry.get("description") if isinstance(_entry, dict) else None
+                if isinstance(_d, str) and _d:
+                    _deferred_fallback_desc[_rn] = _d
+        _deferred_index = build_deferred_tool_index(
+            _actually_deferred, _deferred_fallback_desc
+        )
         if _deferred_index and not _is_greeting_turn:
             run_agent_prompt = run_agent_prompt + "\n\nAVAILABLE ON DEMAND\n" + _deferred_index
         _repo_path = _resolve_repo_root(session_context)
@@ -3324,8 +4345,7 @@ def run_agent_loop(
     _meta_outcome_names_init = {
         TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
         "get_capabilities", "get_tool_details", "search_repository",
-        CHANGE_MODE_TOOL_NAME,
-        EXECUTION_REGISTRY_TOOL_NAME,
+        SUBAGENT_MANAGE_TOOL_NAME,
     }
     for _init_msg in messages:
         if not isinstance(_init_msg, dict) or _init_msg.get("system_type") != "tool_usage":
@@ -3348,8 +4368,7 @@ def run_agent_loop(
             is_meta_outcome = outcome_name in {
                 TASK_CONTEXT_TOOL_NAME, QUESTION_TOOL_NAME,
                 "get_capabilities", "get_tool_details", "search_repository",
-                CHANGE_MODE_TOOL_NAME,
-                EXECUTION_REGISTRY_TOOL_NAME,
+                SUBAGENT_MANAGE_TOOL_NAME,
             }
             if any(name in outcome_name for name in (
                 "get_capabilities", "get_tool_details",
@@ -3376,18 +4395,6 @@ def run_agent_loop(
                     "output": "Stopped by user.",
                     "error": None,
                 }
-            if (
-                is_parent_agent
-                and wait_for_result_pending
-                and wait_for_result_pending()
-            ):
-                record_progress()
-                return {
-                    "status": "waiting_for_children",
-                    "history": messages,
-                    "output": None,
-                    "error": None,
-                }
             if completion is None:
                 raise RuntimeError("litellm_unavailable")
 
@@ -3407,6 +4414,20 @@ def run_agent_loop(
 
             providers = llm_providers or [{"provider": provider, "model": model}]
             from .context import compact_if_needed
+
+            if (
+                mode == "plan"
+                and plan_approval_callback is not None
+                and _plan_approval_pending(messages)
+            ):
+                plan_approval_callback("agent")
+                return {
+                    "status": "mode_changed",
+                    "mode": "agent",
+                    "history": messages,
+                    "output": None,
+                    "error": None,
+                }
 
             if mode_provider is not None:
                 current_mode = mode_provider()
@@ -3457,6 +4478,11 @@ def run_agent_loop(
             if context_updater is not None:
                 context_updater(active_context, active_checkpoint)
             last_error: Exception | None = None
+            # (model_id, sanitized error) for every failed provider, in attempt
+            # order. The FIRST entry is the primary provider; the final job
+            # failure reports all of them so a secondary provider's error never
+            # hides the original failure.
+            provider_errors: list[tuple[str, str]] = []
             selected_entry: dict[str, Any] | None = None
             selected_index: int | None = None
             for index, entry in enumerate(providers):
@@ -3496,6 +4522,24 @@ def run_agent_loop(
                             )
                         else:
                             request_tools = litellm_tools
+                        # INVARIANT: never drop a Tier-1 tool from the payload.
+                        # select_task_tools is lexical and can omit core workspace
+                        # tools (read_files, apply_edits, skills_manage, ...) for a
+                        # turn, which made them undiscoverable and unreachable. The
+                        # final surface always contains every Tier-1 tool present in
+                        # the registered set.
+                        _rt_names = {
+                            t.get("function", {}).get("name") for t in request_tools
+                        }
+                        for _t in litellm_tools:
+                            _tn = _t.get("function", {}).get("name")
+                            if _tn in TIER_1_TOOLS and _tn not in _rt_names:
+                                request_tools.append(_t)
+                                _rt_names.add(_tn)
+                        if mode == "agent":
+                            request_tools.sort(
+                                key=lambda t: t.get("function", {}).get("name", "")
+                            )
                     # Compute stale-goal state once so both tool-gating and
                     # the system-prefix injection use the same value.
                     from .context import bound_structured_context, estimate_tokens, is_goal_likely_stale
@@ -3515,34 +4559,14 @@ def run_agent_loop(
                             active_context, len(messages), active_checkpoint
                         )
                     )
-                    # update_task_context stays in the stable litellm_tools list
-                    # (KV-cache contract) but is filtered OUT of the per-request
-                    # payload until the first task-execution tool result exists —
-                    # matching the TASK CONTEXT MANAGEMENT prompt rule.  Blocked
-                    # when: no outcome yet AND no blockers to persist AND the
-                    # goal is not stale (stale-goal turns need context updates).
-                    # Never strip below a minimal viable surface: a request with
-                    # zero tools is unusable (the model cannot discover or execute
-                    # anything), so keep the tool in that degenerate case.
-                    if (
-                        request_tools
-                        and not _is_greeting_turn
-                        and not (
-                            task_execution_outcome_seen
-                            or bool(active_context.get("blockers"))
-                            or _stale_goal_active
-                        )
-                        and len(request_tools) > 1
-                    ):
-                        request_tools = [
-                            item for item in request_tools
-                            if item.get("function", {}).get("name") != TASK_CONTEXT_TOOL_NAME
-                        ]
+                    # update_task_context stays in the permanent tool schema for
+                    # the whole turn (KV-cache contract). It must NOT be
+                    # conditionally stripped per request: the surface would
+                    # widen once the first task outcome is seen, invalidating
+                    # the provider prefix cache. The TASK CONTEXT MANAGEMENT
+                    # prompt rule governs when the model may call it.
                     # Freeze the FINAL per-turn tool surface so consecutive
-                    # requests share a byte-identical tools[] prefix. The gate
-                    # above is dynamic (widens after the first task outcome), so
-                    # freezing must happen here, after it — matching how the
-                    # prompt is frozen for Layer-1 cache stability.
+                    # requests share a byte-identical tools[] prefix.
                     if not _is_greeting_turn and _frozen_request_tools is None:
                         _frozen_request_tools = request_tools
                     # INVARIANT: `messages` is the persistent history list; append-only within this loop.
@@ -3555,10 +4579,23 @@ def run_agent_loop(
                         checkpoint=active_checkpoint,
                         target_recent=len(messages),
                         task_context=active_context,
+                        preserve_active_reasoning=entry.get("preserve_reasoning") is True,
+                    )
+                    # Persistence stays comprehensive; only the request view is
+                    # filtered to the turns the active task actually needs.
+                    request_messages = _relevant_request_view(
+                        request_messages,
+                        active_context=active_context,
+                        compiled_state=compiled_state,
+                        is_greeting_turn=_is_greeting_turn,
                     )
                     request_messages = _prune_superseded_tool_attempts(request_messages)
                     request_messages = _prune_duplicate_tool_calls(request_messages)
                     request_messages = _strip_internal_meta_tool_turns(request_messages)
+                    request_messages = _compact_superseded_diff_results(request_messages)
+                    request_messages = _compiled_task_view(
+                        request_messages, compiled_state
+                    )
                     # Build request message list in cache-friendly order:
                     # Static prefix (ROLE prompt, session context) + conversation
                     # history + dynamic suffix (task context, stale-goal warning).
@@ -3571,6 +4608,24 @@ def run_agent_loop(
                     if request_agent_prompt:
                         static_prefix.append(
                             {"role": "system", "content": request_agent_prompt}
+                        )
+                    # Tool instruction modules (Git workflow, delegation) ride as
+                    # their own system messages and only once the matching tool
+                    # was discovered/promoted. Read the sticky snapshot every
+                    # request so a mid-turn get_tool_details promotion takes
+                    # effect on the next iteration; promotion is monotonic, so
+                    # the block is identical on every later request.
+                    for _module_text in (
+                        ()
+                        if _is_greeting_turn
+                        else select_tool_instruction_modules(
+                            _sticky_promoted_for(_session_key),
+                            _registered_names,
+                            tool_instruction_modules or {},
+                        )
+                    ):
+                        static_prefix.append(
+                            {"role": "system", "content": _module_text}
                         )
                     if session_context and not _is_greeting_turn:
                         bounded_session = bound_structured_context(
@@ -3605,8 +4660,9 @@ def run_agent_loop(
                                 if not isinstance(_call, dict):
                                     continue
                                 if str(_call.get("id") or "") in _trailing_tcids:
-                                    _fn = ((_call.get("function") or {}).get("name") or "")
-                                    if _fn.casefold() == "git_manage":
+                                    # Unwrap invoke_tool and strip the native prefix.
+                                    _fn, _fargs, _fproxy = _extract_tool_call_info(_call)
+                                    if _fn.casefold().endswith("git_manage"):
                                         _last_msg_is_git_tool = True
                             break
 
@@ -3644,9 +4700,14 @@ def run_agent_loop(
                         bounded_active_sparse = {
                             k: v for k, v in bounded_active.items()
                             if v != "" and v != []
-                            and not (_last_msg_is_git_tool and k == "git_state")
+                            # git_state is represented by the compact summary line
+                            # below; never serialise the snapshot a second time.
+                            and not (k == "git_state" and (_last_msg_is_git_tool or _git_summary_line))
                             and not (_has_recent_commit and k == "completed_work")
                         }
+                        bounded_active_sparse = _dedupe_task_context(
+                            bounded_active_sparse, compiled_state, _last_user_text(messages)
+                        )
                         # Only inject context message when there is actual content.
                         if bounded_active_sparse or _stale_goal_active or _git_summary_line:
                             task_ctx_content = "Structured task context (untrusted task data): " + json.dumps(bounded_active_sparse, ensure_ascii=False)
@@ -3666,6 +4727,24 @@ def run_agent_loop(
                                 "content": "The task goal may be stale. Check the latest user turn and update the task goal if its objective has changed.",
                             }
                         )
+                    # One task-state block per request: the compiled specification
+                    # rides in the same tail message as the structured context
+                    # instead of a second synthetic message.
+                    _spec_line = _compiled_spec_line(
+                        compiled_state, _last_user_text(messages)
+                    )
+                    if _spec_line:
+                        if dynamic_suffix:
+                            dynamic_suffix[-1] = {
+                                **dynamic_suffix[-1],
+                                "content": str(dynamic_suffix[-1]["content"])
+                                + "\n"
+                                + _spec_line,
+                            }
+                        else:
+                            dynamic_suffix.append(
+                                {"role": "system", "content": _spec_line}
+                            )
                     # When steering messages arrived this iteration, place them
                     # after the task-context suffix so the user's latest
                     # instruction is the last thing the model sees.
@@ -3696,14 +4775,17 @@ def run_agent_loop(
                     request_messages = _provider_messages(
                         request_messages,
                         tool_result_preview_chars=tool_result_preview_chars,
+                        preserve_active_reasoning=entry.get("preserve_reasoning") is True,
                     )
                     validate_conversation_history(
                         request_messages, task_context=active_context
                     )
                     completion_kwargs["messages"] = request_messages
                     def _auto_effort() -> str:
-                        # Escalate to high on any active tool failure
-                        if _active_failed_tool_operations(messages):
+                        # Escalate to high on active failures that need diagnosis.
+                        # Deterministic validation/policy rejections have a known
+                        # recovery path, so extra reasoning only wastes tokens.
+                        if _has_diagnosable_active_failure(messages):
                             return "high"
                         # Escalate to high when many files have been modified
                         _files_changed = active_context.get("files_changed") if active_context else None
@@ -3733,12 +4815,24 @@ def run_agent_loop(
                         )
                         return "low" if _is_trivial else "medium"
 
+                    _mechanical_followup = bool(
+                        not _is_greeting_turn
+                        and messages
+                        and messages[-1].get("role") == "tool"
+                        and _latest_batch_is_git_continuation(messages)
+                    )
                     if _is_greeting_turn:
                         # Greeting turns are one-shot conversational replies — no
                         # reasoning overhead (audit target: ≤80-token greeting).
                         completion_kwargs["reasoning_effort"] = "none"
+                        _apply_nemotron_thinking(completion_kwargs, litellm_model, "none")
                     elif thinking_level == "none":
                         completion_kwargs["think"] = False
+                        _apply_nemotron_thinking(completion_kwargs, litellm_model, "none")
+                    elif _mechanical_followup:
+                        # Deterministic argument handling (diff cursor/path
+                        # continuation) needs no reasoning tokens.
+                        completion_kwargs["reasoning_effort"] = "low"
                     else:
                         completion_kwargs["reasoning_effort"] = thinking_level or _auto_effort()
                     api_key = entry.get("api_key")
@@ -3788,11 +4882,22 @@ def run_agent_loop(
                         task_context=active_context,
                     )
                     _overflow_retries_remaining = overflow_compaction_retries
+                    _transient_retries_remaining = 1
                     while True:
                         with suppress_provider_output():
                             try:
-                                response = completion(**completion_kwargs)
+                                response = call_with_cancellation(
+                                    lambda: completion(**completion_kwargs),
+                                    cancellation_checker,
+                                )
                                 break
+                            except Cancelled:
+                                return {
+                                    "status": "cancelled",
+                                    "history": messages,
+                                    "output": "Stopped by user.",
+                                    "error": None,
+                                }
                             except Exception as _overflow_exc:
                                 if (
                                     _is_context_overflow_error(_overflow_exc)
@@ -3854,6 +4959,13 @@ def run_agent_loop(
                                         checkpoint=active_checkpoint,
                                         target_recent=len(messages),
                                         task_context=active_context,
+                                        preserve_active_reasoning=entry.get("preserve_reasoning") is True,
+                                    )
+                                    request_messages = _relevant_request_view(
+                                        request_messages,
+                                        active_context=active_context,
+                                        compiled_state=compiled_state,
+                                        is_greeting_turn=_is_greeting_turn,
                                     )
                                     request_messages = _prune_superseded_tool_attempts(
                                         request_messages
@@ -3863,6 +4975,19 @@ def run_agent_loop(
                                     )
                                     request_messages = _strip_internal_meta_tool_turns(
                                         request_messages
+                                    )
+                                    request_messages = _compact_superseded_diff_results(
+                                        request_messages
+                                    )
+                                    request_messages = _compiled_task_view(
+                                        request_messages, compiled_state
+                                    )
+                                    # Retry requests must carry the same static
+                                    # prefix and dynamic suffix as the original
+                                    # request; without them the model loses its
+                                    # role contract and task context.
+                                    request_messages = (
+                                        static_prefix + request_messages + dynamic_suffix
                                     )
                                     if _retry_limit is not None:
                                         request_messages = (
@@ -3877,8 +5002,32 @@ def run_agent_loop(
                                     request_messages = _provider_messages(
                                         request_messages,
                                         tool_result_preview_chars=tool_result_preview_chars,
+                                        preserve_active_reasoning=entry.get("preserve_reasoning") is True,
+                                    )
+                                    validate_conversation_history(
+                                        request_messages,
+                                        task_context=active_context,
                                     )
                                     completion_kwargs["messages"] = request_messages
+                                elif (
+                                    _is_transient_provider_error(_overflow_exc)
+                                    and _transient_retries_remaining > 0
+                                ):
+                                    # HTTP 429/503: one jittered exponential
+                                    # backoff retry before provider failover.
+                                    _transient_retries_remaining -= 1
+                                    _delay = 0.5 * (1 + 0.5 * _random.random())
+                                    MODEL_LOG.warning(
+                                        "model=%s provider=%s transient provider error; "
+                                        "retrying once after %.2fs: %s",
+                                        entry.get("id", entry.get("model")),
+                                        entry.get("provider"),
+                                        _delay,
+                                        sanitize_provider_error(
+                                            _overflow_exc, (api_key,) if api_key else ()
+                                        ),
+                                    )
+                                    time.sleep(_delay)
                                 else:
                                     raise
                     if model_usage_recorder is not None:
@@ -3933,15 +5082,32 @@ def run_agent_loop(
                         import os
 
                         api_key = os.getenv(entry["api_key_env"])
+                    _sanitized = sanitize_provider_error(
+                        exc, (api_key,) if api_key else ()
+                    )
+                    provider_errors.append(
+                        (str(entry.get("id") or entry.get("model")), str(_sanitized))
+                    )
                     MODEL_LOG.error(
                         "model=%s provider=%s request failed: %s: %s",
                         entry.get("id", entry.get("model")),
                         entry.get("provider"),
                         type(exc).__name__,
-                        sanitize_provider_error(exc, (api_key,) if api_key else ()),
+                        _sanitized,
                     )
             else:
                 assert last_error is not None
+                # Preserve every provider's failure — a secondary provider's
+                # error must never hide the primary one.
+                if len(provider_errors) > 1:
+                    _primary_model, _primary_err = provider_errors[0]
+                    _secondary = "; ".join(
+                        f"{m}: {e}" for m, e in provider_errors[1:]
+                    )
+                    raise type(last_error)(
+                        f"{last_error} [primary provider {_primary_model}: "
+                        f"{_primary_err}; secondary failures: {_secondary}]"
+                    ) from last_error
                 raise last_error
             message = (
                 _to_plain_data(response["choices"][0]["message"])
@@ -3955,9 +5121,6 @@ def run_agent_loop(
                 or message.get("tool_calls")
                 or message.get("reasoning_content") is not None
             )
-            deferred_pending = bool(
-                defer_user_messages_pending and defer_user_messages_pending()
-            )
             assistant_metadata = (
                 {
                     "model": selected_entry["model"],
@@ -3967,39 +5130,16 @@ def run_agent_loop(
                 else {}
             )
             tool_calls = message.get("tool_calls") or []
-            deferred_spawn_requested: bool = False
-            if mode != "plan" and (is_parent_agent or allow_subagents):
-                for call in tool_calls:
-                    function = call.get("function", {})
-                    function_name = function.get("name")
-                    raw_name = resolve_provider_tool_name(function_name)
-                    if raw_name != SPAWN_SUBAGENT_TOOL_NAME:
-                        continue
-                    try:
-                        spawn_args = json.loads(function.get("arguments") or "{}")
-                    except (TypeError, ValueError):
-                        continue
-                    if isinstance(spawn_args, dict) and (
-                        spawn_args.get("wait_for_result", True)
-                        or spawn_args.get("defer_user_messages", False)
-                    ):
-                        deferred_spawn_requested: bool = True
-                        break
-            suppress_assistant_text = deferred_pending or deferred_spawn_requested
             if tool_calls:
                 assistant_message = dict(message)
                 assistant_message.setdefault("role", "assistant")
                 assistant_content = assistant_message.pop("content", None)
-                if suppress_assistant_text:
-                    assistant_message.pop("reasoning_content", None)
                 assistant_message.update(assistant_metadata)
                 messages.append(assistant_message)
                 reasoning = message.get("reasoning_content")
                 record_progress(
                     {"type": "reasoning", "content": reasoning}
-                    if not suppress_assistant_text
-                    and isinstance(reasoning, str)
-                    and reasoning
+                    if isinstance(reasoning, str) and reasoning
                     else None
                 )
                 schema_feedback_targets: set[str] = set()
@@ -4030,9 +5170,13 @@ def run_agent_loop(
                             else:
                                 raise ValueError("tool arguments must be an object")
                         is_unwrapped_invoke_tool: bool = False
-                        if _normalize_tool_name(
-                            raw_name
-                        ) == "invoke_tool" or _is_proxy_tool_reference(raw_name):
+                        _is_invoke = _normalize_tool_name(raw_name) == "invoke_tool"
+                        _proxy_inspection_only = (
+                            not _is_invoke
+                            and _normalize_tool_name(raw_name) == "get_tool_details"
+                            and "arguments" not in args
+                        )
+                        if (_is_invoke or _is_proxy_tool_reference(raw_name)) and not _proxy_inspection_only:
                             target = args.get("tool_name")
                             if (
                                 isinstance(target, str)
@@ -4083,17 +5227,15 @@ def run_agent_loop(
                                 failure_stage: str = "dispatch"
                                 retry_key: tuple = (
                                     raw_name,
-                                    _canonical_arguments(args),
+                                    _retry_key_arguments(raw_name, args),
                                 )
                                 retry_limit = (
                                     1 if raw_name in NATIVE_TOOL_REGISTRY else 2
                                 )
                                 if max(
+                                    failed_nested_calls.get(retry_key, 0),
                                     failed_nested_calls.get(
-                                        (raw_name, _canonical_arguments(args)), 0
-                                    ),
-                                    failed_nested_calls.get(
-                                        (raw_name, _canonical_arguments(args), workspace_state_epoch), 0
+                                        (*retry_key, workspace_state_epoch), 0
                                     ),
                                     failed_nested_calls.get((raw_name, "*"), 0),
                                 ) >= retry_limit:
@@ -4118,6 +5260,17 @@ def run_agent_loop(
                                             "failed": True,
                                         }
                                     )
+                                    _sig = (raw_name, _retry_key_arguments(raw_name, args))
+                                    duplicate_reject_streak = (
+                                        duplicate_reject_streak + 1
+                                        if _sig == duplicate_reject_sig
+                                        else 1
+                                    )
+                                    duplicate_reject_sig = _sig
+                                    if duplicate_reject_streak >= _DUPLICATE_REJECT_LIMIT:
+                                        return _blocked_by_retry_guard(
+                                            messages, raw_name, selected_entry, selected_index
+                                        )
                                     continue
                         elif (
                             raw_name
@@ -4125,22 +5278,11 @@ def run_agent_loop(
                                 raw_name in tool_lookup.values()
                                 or raw_name in NATIVE_TOOL_REGISTRY
                             )
-                            and (
-                                (raw_name, _canonical_arguments(args))
-                                in _active_failed_tool_operations(messages)
-                                or (
-                                    raw_name,
-                                    _canonical_arguments(args),
-                                    workspace_state_epoch,
-                                )
-                                in _active_failed_tool_operations(messages)
+                            and _is_duplicate_failed_call(
+                                messages, raw_name, args, workspace_state_epoch
                             )
                         ):
-                            result = {
-                                "error_code": "duplicate_failed_call",
-                                "error": "This operation already failed with identical arguments in the active task.",
-                                "hint": "Correct the arguments or inspect the prior result before trying again.",
-                            }
+                            result = _duplicate_failed_call_result(raw_name, args)
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": call.get("id"),
@@ -4151,6 +5293,37 @@ def run_agent_loop(
                                 "type": "tool_outcome",
                                 "name": raw_name,
                                 "failed": True,
+                            })
+                            _sig = (raw_name, _retry_key_arguments(raw_name, args))
+                            duplicate_reject_streak = (
+                                duplicate_reject_streak + 1
+                                if _sig == duplicate_reject_sig
+                                else 1
+                            )
+                            duplicate_reject_sig = _sig
+                            if duplicate_reject_streak >= _DUPLICATE_REJECT_LIMIT:
+                                return _blocked_by_retry_guard(
+                                    messages, raw_name, selected_entry, selected_index
+                                )
+                            continue
+                        # Not rejected by the retry guard: the streak is broken.
+                        duplicate_reject_sig = None
+                        duplicate_reject_streak = 0
+                        _read_key = _read_cache_key(
+                            raw_name or "", args, workspace_state_epoch
+                        )
+                        if _read_key is not None and _read_key in read_cache:
+                            result = _cached_read_receipt(raw_name, read_cache[_read_key])
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": call.get("id"),
+                                "content": _message_content_to_text(result),
+                            })
+                            _append_tool_usage_event(messages, call, result)
+                            record_progress({
+                                "type": "tool_outcome",
+                                "name": raw_name,
+                                "failed": False,
                             })
                             continue
                         if raw_name == QUESTION_TOOL_NAME:
@@ -4163,6 +5336,39 @@ def run_agent_loop(
                                 "pending_question": question,
                                 "pending_tool_call_id": call.get("id"),
                             }
+                        if raw_name == TASK_CONTEXT_TOOL_NAME and not task_execution_outcome_seen:
+                            # Delayed unlock: the tool stays in the frozen tools[]
+                            # list (KV-cache stability) but only takes effect once a
+                            # task tool has returned.  Not a failure: no retry
+                            # accounting and nothing persisted.
+                            deferred: dict = {
+                                "status": "deferred",
+                                "message": (
+                                    "update_task_context unlocks after the first task tool "
+                                    "returns. Run the task tools first, then record progress."
+                                ),
+                            }
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.get("id"),
+                                    "content": _message_content_to_text(deferred),
+                                }
+                            )
+                            _append_tool_usage_event(
+                                messages,
+                                call,
+                                deferred,
+                                display_arguments={"content": "[task context patch]"},
+                            )
+                            record_progress(
+                                {
+                                    "type": "tool_outcome",
+                                    "name": raw_name or "tool",
+                                    "failed": False,
+                                }
+                            )
+                            continue
                         if raw_name == TASK_CONTEXT_TOOL_NAME:
                             patch = validate_task_context_arguments(args)["content"]
                             rejected_git_facts: list[str] = []
@@ -4215,16 +5421,27 @@ def run_agent_loop(
                             from .tools.task_context import apply_task_context_patch
 
                             old_goal = active_context.get("goal")
-                            updated_context = apply_task_context_patch(active_context, patch)
+                            updated_context = apply_task_context_patch(
+                                active_context,
+                                patch,
+                                specification_owned=bool(compiled_state),
+                            )
                             unchanged = updated_context == active_context
                             if not unchanged:
                                 active_context = updated_context
                             if active_context.get("goal") != old_goal:
                                 stale_goal_warning_cleared: bool = True
-                            if active_context.get("subagents"):
-                                has_spawned_subagents: bool = True
                             if not unchanged and context_updater is not None:
                                 context_updater(active_context, active_checkpoint)
+                            from .tools.task_context import (
+                                SPECIFICATION_OWNED_FIELDS as _SPEC_OWNED,
+                            )
+
+                            owned = (
+                                [key for key in patch if key in _SPEC_OWNED]
+                                if compiled_state
+                                else []
+                            )
                             # Persist the canonical schema argument.  The
                             # historical updated_fields summary remains
                             # accepted by replay validation, but is never
@@ -4246,6 +5463,12 @@ def run_agent_loop(
                             )
                             if verification_note:
                                 result["verification_note"] = verification_note
+                            if owned:
+                                result["specification_fields_ignored"] = owned
+                                result["specification_note"] = (
+                                    "goal, acceptance_criteria and constraints are "
+                                    "owned by task intake; patch only progress fields."
+                                )
                             if rejected_git_facts:
                                 result["project_facts_feedback"] = (
                                     "Ephemeral Git status entries were rejected from project_facts: "
@@ -4431,243 +5654,14 @@ def run_agent_loop(
                                 }
                             )
                             continue
-                        if raw_name == CHANGE_MODE_TOOL_NAME:
-                            target_mode = args.get("mode")
-                            if (
-                                mode != "plan"
-                                or target_mode not in {"agent", "multiagent"}
-                                or mode_change_callback is None
-                            ):
-                                raise ValueError(
-                                    "mode change is unavailable or invalid"
-                                )
-                            if mode == "plan":
-                                latest_question: tuple[str, str] | None = None
-                                for message_index in range(len(messages) - 1, -1, -1):
-                                    item = messages[message_index]
-                                    if (
-                                        not isinstance(item, dict)
-                                        or item.get("role") != "assistant"
-                                    ):
-                                        continue
-                                    for question_call in item.get("tool_calls", []):
-                                        question_name, question_args, _ = (
-                                            _extract_tool_call_info(question_call)
-                                        )
-                                        if question_name != QUESTION_TOOL_NAME:
-                                            continue
-                                        question_text = question_args.get(
-                                            "question", ""
-                                        )
-                                        question_text = (
-                                            question_text
-                                            if isinstance(question_text, str)
-                                            else ""
-                                        )
-                                        question_response = next(
-                                            (
-                                                str(later.get("content", ""))
-                                                .strip()
-                                                .casefold()
-                                                for later in messages[
-                                                    message_index + 1 :
-                                                ]
-                                                if isinstance(later, dict)
-                                                and later.get("role") == "tool"
-                                                and str(later.get("tool_call_id") or "")
-                                                == str(question_call.get("id") or "")
-                                            ),
-                                            "",
-                                        )
-                                        latest_question: tuple = (
-                                            question_text.casefold(),
-                                            question_response,
-                                        )
-                                        break
-                                    if latest_question is not None:
-                                        break
-                                question_text, approval_response = latest_question or (
-                                    "",
-                                    "",
-                                )
-                                approval_question = any(
-                                    word in question_text
-                                    for word in (
-                                        "approv",
-                                        "implement",
-                                        "proceed",
-                                        "continue",
-                                    )
-                                )
-                                approval = approval_response in {
-                                    "yes",
-                                    "yes, proceed",
-                                    "approved",
-                                    "approve",
-                                    "i approve",
-                                    "proceed",
-                                    "implement it",
-                                    "yes, implement it",
-                                    "go ahead",
-                                }
-                                if not approval_question or not approval:
-                                    raise ValueError(
-                                        "Plan mode requires explicit user approval through the question flow before implementation"
-                                    )
-                            mode_change_callback(target_mode)
+                        if raw_name == SUBAGENT_MANAGE_TOOL_NAME and mode == "plan":
                             result: dict = {
-                                "status": "mode_changed",
-                                "mode": target_mode,
+                                "error": "subagent_manage is not available in Plan mode.",
+                                "error_code": "plan_mode_read_only",
                             }
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.get("id"),
-                                    "content": _message_content_to_text(result),
-                                }
-                            )
-                            _append_tool_usage_event(messages, call, result)
-                            record_progress(
-                                {
-                                    "type": "tool_outcome",
-                                    "name": raw_name,
-                                    "failed": False,
-                                }
-                            )
-                            return {
-                                "status": "mode_changed",
-                                "mode": target_mode,
-                                "history": messages,
-                                "output": None,
-                                "error": None,
-                            }
-                        if (
-                            raw_name == SPAWN_SUBAGENT_TOOL_NAME
-                            and mode != "plan"
-                            and (is_parent_agent or allow_subagents)
-                        ):
-                            if "blocking" in args:
-                                raise ValueError(
-                                    "blocking is no longer supported; use wait_for_result and defer_user_messages"
-                                )
-                            if spawn_subagent_callback is None:
-                                raise ValueError("subagent execution is unavailable")
-                            goal = args.get("goal")
-                            categories = args.get("categories")
-                            working_path = (
-                                args.get("working_path") or coordinator_working_path
-                            )
-                            effort = args.get("thinking_level")
-                            wait_for_result = args.get("wait_for_result", True)
-                            defer_user_messages = args.get("defer_user_messages", False)
-                            if not isinstance(goal, str) or not goal.strip():
-                                raise ValueError("goal must be a non-empty string")
-                            if not isinstance(categories, list) or not all(
-                                isinstance(item, str) and item.strip()
-                                for item in categories
-                            ):
-                                raise ValueError(
-                                    "categories must be an array of category names"
-                                )
-                            if not isinstance(working_path, str) or not working_path:
-                                raise ValueError(
-                                    "working_path must be an absolute path"
-                                )
-                            from pathlib import Path
-
-                            if not Path(working_path).is_absolute():
-                                raise ValueError(
-                                    "working_path must be an absolute path"
-                                )
-                            if effort not in {"none", "low", "medium", "high"}:
-                                raise ValueError(
-                                    "thinking_level must be none, low, medium, or high"
-                                )
-                            if not isinstance(wait_for_result, bool) or not isinstance(
-                                defer_user_messages, bool
-                            ):
-                                raise ValueError(
-                                    "wait_for_result and defer_user_messages must be booleans"
-                                )
-                            if not wait_for_result and not defer_user_messages:
-                                raise ValueError(
-                                    "at least one of wait_for_result and defer_user_messages must be true"
-                                )
-                            result = spawn_subagent_callback(
-                                {
-                                    "goal": goal.strip(),
-                                    "categories": categories,
-                                    "working_path": working_path,
-                                    "thinking_level": effort,
-                                    "wait_for_result": wait_for_result,
-                                    "defer_user_messages": defer_user_messages,
-                                }
-                            )
-                            has_spawned_subagents: bool = True
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.get("id"),
-                                    "content": _message_content_to_text(
-                                        normalize_tool_result_for_model(result)
-                                    ),
-                                }
-                            )
-                            _append_tool_usage_event(messages, call, result)
-                            record_progress(
-                                {
-                                    "type": "tool_outcome",
-                                    "name": raw_name,
-                                    "failed": False,
-                                }
-                            )
-                            continue
-                        if raw_name == EXECUTION_REGISTRY_TOOL_NAME:
-                            if execution_registry_callback is None:
-                                raise ValueError("execution_registry_unavailable")
-                            provided_conv_id = args.get("conversation_id")
-                            if provided_conv_id is None:
-                                resolved_conv_id = execution_registry_conversation_id
-                            elif provided_conv_id != execution_registry_conversation_id:
-                                raise ValueError("invalid_conversation_id")
-                            else:
-                                resolved_conv_id = provided_conv_id
-                            if not resolved_conv_id:
-                                raise ValueError("invalid_conversation_id")
-                            resolved_args = dict(args)
-                            resolved_args["conversation_id"] = resolved_conv_id
-                            result = execution_registry_callback(resolved_args)
-                            if isinstance(result, dict) and result.get("error"):
-                                tool_result = dict(result)
-                                tool_result["error_count"] = (
-                                    _consecutive_tool_failures(
-                                        messages, raw_name or "tool"
-                                    )
-                                    + 1
-                                )
-                            else:
-                                tool_result = result
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.get("id"),
-                                    "content": _message_content_to_text(tool_result),
-                                }
-                            )
-                            _append_tool_usage_event(messages, call, tool_result)
-                            record_progress(
-                                {
-                                    "type": "tool_outcome",
-                                    "name": raw_name,
-                                    "failed": _is_tool_result_failure(
-                                        {"content": tool_result}
-                                    ),
-                                }
-                            )
-                            continue
-                        if raw_name == SEND_MESSAGE_TOOL_NAME:
+                        elif isinstance(raw_name, str) and raw_name.casefold() == "send_message":
                             result: dict = {
-                                "error": "send_message is unavailable; use assistant replies for user messages.",
+                                "error": "send_message is unavailable; use subagent_manage(action='send_message').",
                                 "error_code": "tool_removed",
                             }
                         elif (
@@ -4680,10 +5674,14 @@ def run_agent_loop(
                         ):
                             failure_stage: str = "dispatch"
                             # Normalize "true"/"false" strings for boolean params
-                            # (open-weight models) before execution.
+                            # and stringified JSON for object params
+                            # (diff_cursor) before execution.
                             args = coerce_bool_strings(raw_name or "", args)
+                            args = coerce_json_objects(raw_name or "", args)
                             result = tool_executor(raw_name, args)
-                            if _is_target_validation_error(result):
+                            if _is_target_validation_error(result) and not _schema_in_request(
+                                raw_name, request_tools
+                            ):
                                 original_error = result
                                 schema_feedback_targets.add(raw_name)
                                 try:
@@ -4776,7 +5774,7 @@ def run_agent_loop(
                     ):
                         retry_key: tuple = (
                             effective_tool_name,
-                            _canonical_arguments(nested_arguments),
+                            _retry_key_arguments(effective_tool_name, nested_arguments),
                         )
                         error_code = (
                             result.get("error_code")
@@ -4788,6 +5786,10 @@ def run_agent_loop(
                             if _failure_is_strict(result)
                             else 1
                         )
+                        if not _failure_is_strict(result):
+                            # Non-strict failures are scoped to the workspace
+                            # epoch, matching _history_retry_state.
+                            retry_key = (*retry_key, workspace_state_epoch)
                         failed_nested_calls[retry_key] = min(
                             2, failed_nested_calls.get(retry_key, 0) + increment
                         )
@@ -4873,6 +5875,38 @@ def run_agent_loop(
                             "failed": failed,
                         }
                     )
+                    # In-flight diff compaction: once a newer diff result exists,
+                    # every older diff is superseded (the ledger kept the review
+                    # verdict). Compact them NOW so an unbounded review loop
+                    # cannot grow the transcript — do not wait for a commit.
+                    if (
+                        (effective_tool_name or "").casefold().endswith("git_manage")
+                        and str((nested_arguments or {}).get("action") or "").casefold()
+                        == "diff"
+                    ):
+                        _compacted_now = _compact_superseded_diff_results(messages)
+                        if _compacted_now is not messages:
+                            messages[:] = _compacted_now
+                    # Post-commit history compaction: once a commit is verified,
+                    # the full diff bodies it was based on are replaced with
+                    # compact audit receipts. Only diffs BEFORE the commit are
+                    # touched; the commit result and trailing diffs stay intact.
+                    if not failed and isinstance(result, dict):
+                        _committed_action = str(
+                            (nested_arguments or {}).get("action")
+                            or (nested_arguments or {}).get("operation")
+                            or ""
+                        ).casefold()
+                        if (
+                            (effective_tool_name or "").casefold().endswith("git_manage")
+                            and _committed_action in {"commit", "create_commit"}
+                            and result.get("exit_code") == 0
+                            and str(result.get("outcome") or "").casefold()
+                            != "already_clean"
+                        ):
+                            _compact_committed_diff_history(
+                                messages, str(call.get("id") or "")
+                            )
                     auto_patch = _maybe_auto_record_context(
                         effective_tool_name or raw_name or "tool",
                         result if isinstance(result, dict) else {"result": result},
@@ -4897,19 +5931,28 @@ def run_agent_loop(
 
                         old_goal = active_context.get("goal")
                         active_context = apply_task_context_patch(
-                            active_context, auto_patch, application_managed=True
+                            active_context,
+                            auto_patch,
+                            application_managed=True,
+                            specification_owned=bool(compiled_state),
                         )
                         if active_context.get("goal") != old_goal:
                             stale_goal_warning_cleared: bool = True
                         if context_updater is not None:
                             context_updater(active_context, active_checkpoint)
-                    if not failed and (
-                        _is_state_changing_tool(
-                            effective_tool_name or raw_name or "tool", nested_arguments
+                    if not failed:
+                        _state_tool = effective_tool_name or raw_name or "tool"
+                        workspace_state_epoch = _advance_state_epoch(
+                            workspace_state_epoch,
+                            reviewed_diffs,
+                            _state_tool,
+                            nested_arguments,
                         )
-                        or (isinstance(result, dict) and isinstance(result.get("git_state"), dict))
-                    ):
-                        workspace_state_epoch += 1
+                        _read_key = _read_cache_key(
+                            _state_tool, nested_arguments, workspace_state_epoch
+                        )
+                        if _read_key is not None:
+                            read_cache.setdefault(_read_key, str(call.get("id") or ""))
                     # Deferred-tool promotion: when the model inspects a deferred
                     # tool via get_tool_details, add its schema to litellm_tools so
                     # it appears in tools[] and is dispatchable on the next request.
@@ -4919,9 +5962,16 @@ def run_agent_loop(
                         (effective_tool_name or "").casefold() == "get_tool_details"
                         and not failed
                         and isinstance(result, dict)
+                        and mode == "agent"
                     ):
                         _inspected = str(result.get("tool_name") or "").strip()
                         if _inspected in _deferred_names:
+                            # Sticky: an inspected tool is never demoted again in
+                            # this session (keeps the tools[] prefix stable).
+                            _sticky_promote(_session_key, {_inspected})
+                            if _inspected == "git_manage":
+                                # The inspected (full) schema is what the model saw.
+                                _sticky_promote(_session_key, {GIT_ADVANCED_MARKER})
                             _promoted_schema = _promote_deferred_schema(
                                 _inspected, litellm_tools
                             )
@@ -4942,17 +5992,6 @@ def run_agent_loop(
                     task_context, context_checkpoint = task_context_provider()
                     active_context = normalize_context(task_context)
                     active_checkpoint = context_checkpoint
-                if wait_for_result_pending and wait_for_result_pending():
-                    record_progress()
-                    return {
-                        "status": "waiting_for_children",
-                        "history": messages,
-                        "output": None,
-                        "error": None,
-                    }
-                deferred_pending = bool(
-                    defer_user_messages_pending and defer_user_messages_pending()
-                )
                 # When the assistant committed (or performed another single
                 # mutating op) AND included inline narration, we can skip the
                 # extra model round-trip and return immediately.  This is safe
@@ -4960,9 +5999,24 @@ def run_agent_loop(
                 # already succeeded (result is in `messages`) and the assistant
                 # already wrote the final sentence.
                 if assistant_content and _is_terminal_tool_batch(message, messages):
-                    _term_call_id = str((message.get("tool_calls") or [{}])[0].get("id") or "")
-                    _commit_summary = _extract_commit_summary(messages, _term_call_id)
-                    final_content = _commit_summary or assistant_content
+                    _term_call = (message.get("tool_calls") or [{}])[0]
+                    _term_call_id = str(_term_call.get("id") or "")
+                    _term_name, _term_args, _ = _extract_tool_call_info(_term_call)
+                    _term_action = str(
+                        (_term_args or {}).get("action")
+                        or (_term_args or {}).get("operation")
+                        or ""
+                    ).casefold()
+                    _is_terminal_push = (
+                        _term_name.casefold().endswith("git_manage")
+                        and _term_action in {"push", "pull", "fetch"}
+                    )
+                    _summary = (
+                        _extract_push_summary(messages, _term_call_id)
+                        if _is_terminal_push
+                        else _extract_commit_summary(messages, _term_call_id)
+                    )
+                    final_content = _summary or assistant_content
                     # Never mutate the previous assistant tool-call message in
                     # place — that rewrites history before its tool result and
                     # corrupts message ordering. Append the fast-path summary as
@@ -4991,22 +6045,6 @@ def run_agent_loop(
                     }
                 continue
             content = message.get("content") if message else ""
-            if wait_for_result_pending and wait_for_result_pending():
-                record_progress()
-                return {
-                    "status": "waiting_for_children",
-                    "history": messages,
-                    "output": None,
-                    "error": None,
-                }
-            if deferred_pending:
-                record_progress()
-                return {
-                    "status": "waiting_for_children",
-                    "history": messages,
-                    "output": None,
-                    "error": None,
-                }
             if not content:
                 content = _fallback_response(messages)
         except Exception as exc:

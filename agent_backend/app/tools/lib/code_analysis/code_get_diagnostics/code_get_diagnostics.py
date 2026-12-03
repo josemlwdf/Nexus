@@ -42,7 +42,7 @@ CandidateRunner = Callable[[], dict]
 def _configured_check_command(name: str, command: list[str], base: Path) -> list[str]:
     """Resolve configured diagnostics binaries from workspace-local locations when needed."""
     if name == "ruff":
-        root = Path(support.ROOT)
+        root = support.get_root()
         venv_dirs: tuple = (root / ".venv" / "bin", root / "venv" / "bin")
         if os.name == "nt":
             venv_dirs += (root / ".venv" / "Scripts", root / "venv" / "Scripts")
@@ -161,15 +161,15 @@ def _resolve_shellcheck_binary(base: Path) -> str | None:
         return located
     candidates: list = [
         base / "external_bin" / "shellcheck",
-        Path(support.ROOT) / "external_bin" / "shellcheck",
+        support.get_root() / "external_bin" / "shellcheck",
     ]
     if os.name == "nt":
         candidates.extend(
             [
                 base / "external_bin" / "shellcheck.exe",
                 base / "external_bin" / "shellcheck.cmd",
-                Path(support.ROOT) / "external_bin" / "shellcheck.exe",
-                Path(support.ROOT) / "external_bin" / "shellcheck.cmd",
+                support.get_root() / "external_bin" / "shellcheck.exe",
+                support.get_root() / "external_bin" / "shellcheck.cmd",
             ]
         )
     for candidate in candidates:

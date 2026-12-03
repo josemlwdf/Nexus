@@ -11,13 +11,7 @@ from typing import Annotated
 from pydantic import Field
 from ...utils import support
 from ...utils import code_index
-from ...utils.subagents.resolve import (
-    resolve_backend,
-    resolve_continue,
-    resolve_continue_models,
-)
 from ...utils.support import describe
-from ...utils.tool_router import _continue_client
 from ...skills.skills_manage.skills_manage import _list_skills
 from ...web.capture_url_screenshot.capture_url_screenshot import gowitness_available
 from ...build_test.build_project.build_project import _python_build_runtime
@@ -132,7 +126,7 @@ def _tool_usage_signature(name: str) -> str:
         
         # Add constraint hint for git_manage message parameter
         if name == "git_manage" and arg == "message":
-            arg_signature += " (required for commit; must not contain word 'commit')"
+            arg_signature += " (required for commit; trivial subjects like 'update' or 'wip' are rejected)"
         
         arguments.append(arg_signature)
     return "(" + ", ".join(arguments) + ")"
@@ -272,7 +266,7 @@ def get_capabilities(
     python_build_python = python_build_ok = None
     if requested["build_test"]:
         python_build_python, python_build_ok = _python_build_runtime()
-        workspace = Path(support.ROOT)
+        workspace = support.get_root()
         venv_python = workspace / ".venv" / "bin" / "python"
         if os.name == "nt":
             venv_python = workspace / ".venv" / "Scripts" / "python.exe"
@@ -302,8 +296,6 @@ def get_capabilities(
                 "worker_alive": None,
                 "message": str(exc),
             }
-    subagent_backend: None = None
-    continue_info: None = None
 
     metadata: dict = {
         "read_files": {"available": True, "note": "always enabled"},
@@ -317,10 +309,6 @@ def get_capabilities(
         "skills_manage": {
             "available": True,
             "note": "list, get, or save skills; base dir: NEXUS_SKILLS_DIR",
-        },
-        "orchestrator": {
-            "available": True,
-            "note": "orchestrate tasks; actions: bootstrap, update_task_status",
         },
         "run_tests": {
             "available": pytest_ok,
@@ -393,7 +381,7 @@ def get_capabilities(
     if tools_result:
         result["tools"] = tools_result
     if requested["workspace_context"]:
-        result["workspace_root"] = str(support.ROOT)
+        result["workspace_root"] = str(support.get_root())
     selected_categories: set = {
         category for category, selected in requested.items() if selected
     }

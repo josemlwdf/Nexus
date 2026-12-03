@@ -1,6 +1,8 @@
 """Module documentation."""
 
-import fnmatch
+import codecs
+import concurrent.futures
+import contextvars
 import json
 import logging
 import os
@@ -69,6 +71,123 @@ _ADD_FOLLOWUP_HINT: str = (
     "all changes (do not use diff_stat=true or name_only=true — read the actual diff hunks), "
     "then derive a meaningful commit message from the reviewed behavior."
 )
+_STAGING_BLOCKED_NOTE: str = (
+    "Files with a sensitive FILENAME (.env, keys, ...) are always blocked and "
+    "cannot be overridden by any parameter. A sensitive CONTENT finding may be "
+    "authorized only per path via allow_risky_paths, after diff showed the "
+    "offending lines and they were reviewed as a false positive."
+)
+_AUTHORIZE_ACTION: str = (
+    "If a content finding is a reviewed false positive (e.g. a documented dummy "
+    "fixture), re-run with allow_risky_paths=[<path>] (requires the path's risk to "
+    "have been shown by diff in this session and its content/HEAD unchanged)."
+)
+_STAGING_BLOCKED_ACTIONS: tuple[str, ...] = (
+    "Remove sensitive content from the blocked files before staging.",
+    "Use exclude_paths to skip non-sensitive files you don't need to stage now.",
+    "Add files to .gitignore to prevent future detection.",
+    "Re-run the git_manage call after resolving blocked files.",
+)
+
+
+def _head_sha(git: str, root: Path) -> str:
+    """Current HEAD commit SHA, or '' for an unborn branch."""
+    r = _run_git_parsed([git, "rev-parse", "--verify", "-q", "HEAD"], cwd=root)
+    return (r.get("stdout") or "").strip() if r.get("exit_code") == 0 else ""
+
+
+def _resolve_authorized_risky(
+    git: str, root: Path, paths: list[str] | None
+) -> tuple[list[str], dict[str, str]]:
+    """Validate ``allow_risky_paths`` against the review ledger.
+
+    Returns ``(authorized, rejected)``; ``rejected`` maps path -> reason. A path
+    is authorized only when a diff in this session showed its content risk and
+    both the blob SHA and HEAD still match; sensitive filenames never qualify.
+    """
+    from ...utils.staging_validation.patterns import is_sensitive_filename
+    from ...utils.staging_validation.risk_report import normalize_rel_path
+
+    wanted = sorted({normalize_rel_path(p) for p in (paths or []) if p})
+    if not wanted:
+        return [], {}
+    rejected: dict[str, str] = {}
+    session_id = str(support.SESSION_ID or "")
+    if not session_id:
+        return [], {p: "no review session; run diff first" for p in wanted}
+    from .review_ledger import get_review_ledger
+
+    ledger = get_review_ledger(session_id)
+    head = _head_sha(git, root)
+    wt = _path_blob_shas(git, root, wanted, worktree=True)
+    ix = _path_blob_shas(git, root, wanted, worktree=False)
+    authorized: list[str] = []
+    for p in wanted:
+        if is_sensitive_filename(Path(p).name)[0]:
+            rejected[p] = "sensitive filenames can never be authorized"
+            continue
+        current = {s for s in (wt.get(p), ix.get(p)) if s}
+        reason = ledger.risk_authorization(p, current_sha=current, current_head=head)
+        if reason is None:
+            authorized.append(p)
+        else:
+            rejected[p] = reason
+    if authorized:
+        logger.warning("allow_risky_paths authorized (reviewed content risk): %s", authorized)
+    return authorized, rejected
+
+
+def _diff_review_recorded(git: str, root: Path) -> bool:
+    """True when this session's ledger already covers every staged path."""
+    session_id = str(support.SESSION_ID or "")
+    if not session_id:
+        return False
+    from .review_ledger import get_review_ledger
+
+    ledger = get_review_ledger(session_id)
+    if ledger.is_empty():
+        return False
+    staged = _run_git_parsed([git, "diff", "--cached", "--name-only", "-z"], cwd=root)
+    paths = [p for p in (staged.get("stdout") or "").split("\0") if p]
+    if staged.get("exit_code") != 0 or not paths:
+        return False
+    shas = _path_blob_shas(git, root, paths, worktree=False)
+    return not ledger.unreviewed_paths(
+        paths, current_shas=shas, current_head=_head_sha(git, root)
+    )
+
+
+def _staging_blocked_response(
+    blocked_files: list[Any],
+    excluded_files: Any = None,
+    outcome: str = "blocked",
+    rejected_authorizations: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Structured ``validation_failed`` payload shared by ``add`` and ``commit``."""
+    from ...utils.staging_validation.risk_report import classification_is_content_sensitive
+
+    actions = list(_STAGING_BLOCKED_ACTIONS)
+    if any(classification_is_content_sensitive(f) for f in blocked_files):
+        actions.insert(1, _AUTHORIZE_ACTION)
+    response = {
+        "supported": True,
+        "error": "validation_failed",
+        "error_code": "staging_blocked",
+        "outcome": outcome,
+        "blocked_files": [
+            f.to_dict() if hasattr(f, "to_dict") else {"path": str(f)}
+            for f in blocked_files
+        ],
+        "excluded_files": excluded_files or [],
+        "note": _STAGING_BLOCKED_NOTE,
+        "suggested_actions": actions,
+        "exit_code": 1,
+    }
+    if rejected_authorizations:
+        response["unauthorized_risky_paths"] = dict(rejected_authorizations)
+    return response
+
+
 _GENERIC_COMMIT_SUBJECTS: set = {
     "wip",
     "update",
@@ -83,7 +202,29 @@ _GENERIC_COMMIT_SUBJECTS: set = {
     "temp",
     "commit",
 }
-_DISALLOWED_COMMIT_WORD = re.compile(r"\bcommit\b", re.IGNORECASE)
+# Subjects that carry no information; rejected outright (other generic subjects
+# in _GENERIC_COMMIT_SUBJECTS only get a hint).
+_TRIVIAL_COMMIT_SUBJECTS: frozenset = frozenset(
+    {"commit", "update", "updates", "wip", "changes", "misc", "tmp", "temp"}
+)
+# Tool parameter names the model sometimes echoes into the message body.
+_PSEUDO_TRAILER_RE = re.compile(
+    r"^[ \t]*(?:stage_all|diff_reviewed|allow_risky_paths|exclude_paths|action|message)"
+    r"[ \t]*[:=].*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _sanitize_commit_message(message: str) -> str:
+    """Drop parameter pseudo-trailers (e.g. ``stage_all: true``) from a message."""
+    cleaned = _PSEUDO_TRAILER_RE.sub("", message)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _is_trivial_commit_subject(message: str) -> bool:
+    subject = message.strip().splitlines()[0].strip().rstrip(".!:").casefold()
+    return subject in _TRIVIAL_COMMIT_SUBJECTS
+
 
 def _is_empty(val: Any) -> bool:
     """Return True if val represents an empty argument (None, empty string, empty collection)."""
@@ -109,7 +250,7 @@ def _pending_change_summaries_for_paths(
 
     untracked_paths = set(paths)
     try:
-        repo_prefix = repo_root.resolve().relative_to(Path(support.ROOT).resolve())
+        repo_prefix = repo_root.resolve().relative_to(support.get_root())
     except (OSError, ValueError):
         repo_prefix = Path()
     if str(repo_prefix) != ".":
@@ -302,10 +443,10 @@ def _tool_description() -> str:
         "ACTION-TO-ARGUMENT MAPPING (supplying a field not listed for the chosen action raises an error):\n"
         "  status   — (no action-specific fields)\n"
         "  init     — (no action-specific fields; repo_path names the target dir, defaults to workspace root)\n"
-        "  add      — all: bool, add_paths: list[str]  (all=true stages all; add_paths selects files; omit add_paths to stage all for compatibility; do not pass CLI flags such as --all as add_paths)\n"
+        "  add      — all: bool, add_paths: list[str], preview_only: bool, risk_policy: 'balanced'|'strict', exclude_paths: list[str], allow_risky: list[str], allow_risky_paths: list[str], diff_reviewed: bool  (all=true stages all, add_paths selects files; no CLI flags like --all as paths; exclude_paths skips globs; allow_risky_paths authorizes reviewed content false positives)\n"
         "  unstage  — add_paths: list[str]  (remove selected paths from the index; worktree files are unchanged)\n"
-        "  commit   — message: str  (required; use message NOT mode), stage_all: bool, diff_reviewed: bool, exclude_paths: list[str]  (stage_all=true stages all changes; diff_reviewed=True bypasses CRLF gate; exclude_paths excludes paths from staging)\n"
-        "  diff     — mode: 'unstaged'|'staged'|'both' (default unstaged), diff_paths: list[str], diff_stat: bool, name_only: bool  (diff_paths filters files; add_paths applies only to add)\n"
+        "  commit   — message: str (required; use message NOT mode), stage_all: bool, diff_reviewed: bool, exclude_paths: list[str], allow_risky_paths: list[str], allow_risky: list[str], risk_policy: 'balanced'|'strict'  (stage_all=true stages all changes first; diff_reviewed=true bypasses the CRLF gate; exclude_paths skips globs when staging; allow_risky_paths authorizes reviewed content false positives shown in diff `risk`, never sensitive filenames; never write these fields inside message)\n"
+        "  diff     — mode: 'unstaged'|'staged'|'both' (default unstaged), diff_paths: list[str], diff_stat: bool, name_only: bool, include_status: bool, diff_cursor: str  (diff_paths filters files; add_paths applies only to add)\n"
         "  checkout — ref: str  (branch, tag, or commit; required)\n"
         "  branch   — branch: str  (name to create; omit to list existing branches)\n"
         "  push     — remote: str, ref: str, set_upstream: bool, force_with_lease: bool, tags: bool, dry_run: bool\n"
@@ -318,17 +459,12 @@ def _tool_description() -> str:
     )
     return describe(
         "Run a validated workspace Git action: status, diff, log, add, unstage, commit, push, pull, merge, rebase, checkout, branch, stash, blame, or init. "
-        f"{action_map} "
-        "For add, all=true stages all repository changes; alternatively provide add_paths to stage only selected paths. For compatibility, omitting add_paths also stages all. Do not pass CLI flags such as --all as path values; use all=true. "
-        "Correct invalid_argument responses by fixing the supplied fields or values; do not retry unchanged arguments. For transient Git failures, retry with backoff. If a commit outcome is ambiguous, inspect git_manage status and the recent log before retrying to avoid creating a duplicate commit. "
-        "For commit, first run git_manage(action='diff', mode='both', include_status=true) to review all changes (tracked and untracked), then provide a meaningful message that accurately summarizes the reviewed changes; a missing or blank message skips the commit and returns a staged-diff summary for review. The word 'commit' (case-insensitive, whole word) is forbidden in the message — use an imperative verb phrase instead (e.g. 'add login validation'). A successful commit also returns uncommitted_changes, with staged and unstaged tracked file names and change counts plus untracked file names. To remove files from the index without touching worktree files, use action='unstage' with add_paths. "
-        "Successful init creates test/ and tmp/, maintains the repository .gitignore, stages these repository defaults, and creates a `chore: add repository defaults` commit when defaults changed. add updates .gitignore before staging. "
-        "These updates preserve existing content, add .nexus/ and tmp/, and ignore standard generated directories (node_modules, __pycache__, dist, build, virtual environments, caches, and common build outputs) whether or not they currently exist. "
-        "Status returns structured staged/working-tree and untracked summaries, including matching pending change summaries from the session state directory; diff preserves raw text and accepts mode unstaged/staged/both plus repository-relative diff_paths. "
-        "Log includes recent commit history. pull accepts an optional remote and branch; merge/rebase require one or more refs. These three actions require a clean worktree (including untracked files). "
-        f"{state} init may target the workspace root or a subdirectory alongside other repositories, but cannot target a directory inside an existing repository. Use workspace-relative repo_path when selecting a repository. "
-        "When repo_path is given and has a .git marker, workspace scan is bypassed for faster execution. "
-        "When git exits non-zero, any output it printed to stdout is returned in stderr and stdout is empty. "
+        f"{action_map}\n"
+        "Review before commit: run diff(mode='both', include_status=true), then commit with a message that summarizes the reviewed changes (a blank message skips the commit; trivial subjects such as 'commit', 'update' or 'wip' are rejected). "
+        "Fix invalid_argument responses by correcting the fields; never retry unchanged arguments. If a commit outcome is ambiguous, check status and the recent log before retrying. "
+        "init creates test/ and tmp/, maintains .gitignore and commits repository defaults; add also updates .gitignore. pull/merge/rebase need a clean worktree. "
+        f"{state} Use workspace-relative repo_path to select a repository (a .git marker skips the workspace scan). "
+        "When git exits non-zero its stdout is returned in stderr. "
         "When to use: Review or manage local changes."
     )
 
@@ -411,61 +547,956 @@ def _commit_message_hint_for(message: str) -> str | None:
         return f"Commit message '{subject}' looks generic. {_COMMIT_MESSAGE_HINT}"
     return None
 
-def _staged_diff_summary(git: str, repo_path: Path) -> dict[str, Any]:
-    """Return a compact summary of the current index without patch contents."""
-    result = run_process([git, "diff", "--cached", "--numstat"], cwd=repo_path)
+# Machine-parsed git output (status -z, numstat -z, ls-files, hash-object) must
+# never be cut mid-record: a sliced NUL stream corrupts the structured parsers.
+_GIT_PARSE_MAX_BYTES = 64 * 1024 * 1024
+_DELETED_SHA = "<deleted>"
+
+
+def _run_git_parsed(
+    command: list[str], *, cwd: Path, stdin: str | None = None
+) -> dict:
+    """Run a git command whose stdout feeds a structured parser.
+
+    Uses a very large output limit and fails closed: if the output is still
+    truncated, a non-zero exit with an explicit error is returned instead of
+    partial stdout, so parsers never see a sliced record.
+    """
+    result = run_process(
+        command, cwd=cwd, max_output_bytes=_GIT_PARSE_MAX_BYTES, stdin=stdin
+    )
+    if result.get("stdout_truncated"):
+        return {
+            **result,
+            "stdout": "",
+            "exit_code": 1,
+            "error": (
+                f"git output exceeded {_GIT_PARSE_MAX_BYTES} bytes and was not "
+                f"parsed: {' '.join(command[:4])}"
+            ),
+        }
+    return result
+
+
+def _parse_numstat_records_z(stdout: str) -> list[tuple[str, str, str]]:
+    """Parse ``git diff --numstat -z`` into (added, deleted, path) tuples.
+
+    Rename records are ("A\\tD\\t", old_path, new_path); only the destination
+    path is kept. Binary files report ``-`` for both counts.
+    """
+    out: list[tuple[str, str, str]] = []
+    records = stdout.split("\0")
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if not rec:
+            continue
+        parts = rec.split("\t")
+        if len(parts) >= 3 and parts[2] == "":
+            if i + 1 >= len(records):
+                continue
+            path = records[i + 1]
+            i += 2
+        elif len(parts) >= 3:
+            path = "\t".join(parts[2:])
+        else:
+            continue
+        out.append((parts[0], parts[1], path))
+    return out
+
+
+# Per-file arrays beyond this size are replaced by counts so large change sets
+# are never serialised more than once in a tool result.
+_MAX_INLINE_FILES: int = 15
+
+
+def _inline_paths(key: str, paths: Any) -> dict[str, Any]:
+    """Return ``{key: paths}`` for small sets, else ``{key_count: n}`` only."""
+    items = list(paths or [])
+    if len(items) <= _MAX_INLINE_FILES:
+        return {key: items}
+    return {f"{key}_count": len(items)}
+
+
+def _staged_diff_summary(
+    git: str, repo_path: Path, max_files: int = _MAX_INLINE_FILES
+) -> dict[str, Any]:
+    """Return a compact summary of the current index without patch contents.
+
+    The per-file list is dropped above ``max_files`` (counts and totals remain).
+    """
+    result = _run_git_parsed([git, "diff", "--cached", "--numstat", "-z", "--ignore-cr-at-eol"], cwd=repo_path)
     files: list[dict[str, Any]] = []
     additions = deletions = 0
     if result.get("exit_code") == 0:
-        for line in result.get("stdout", "").splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
-                continue
-            added, deleted, path = parts
+        for added, deleted, path in _parse_numstat_records_z(result.get("stdout", "")):
             # Git reports binary file counts as '-'.
             if added.isdigit():
                 additions += int(added)
             if deleted.isdigit():
                 deletions += int(deleted)
             files.append({"file": path, "additions": added, "deletions": deleted})
-    return {
+    summary: dict[str, Any] = {
         "file_count": len(files),
         "additions": additions,
         "deletions": deletions,
-        "files": files,
     }
+    if len(files) <= max_files:
+        summary["files"] = files
+    return summary
 
-def _uncommitted_changes_summary(git: str, repo_path: Path) -> dict:
-    """Summarize remaining index/worktree changes without exposing patch text."""
+def _uncommitted_changes_summary(
+    git: str,
+    repo_path: Path,
+    status: dict[str, Any] | None = None,
+) -> dict:
+    """Summarize remaining index/worktree changes without exposing patch text.
+
+    When a parsed porcelain v2 snapshot is supplied it is reused for the
+    untracked list, avoiding a third status subprocess after the commit.
+    """
     summary: dict = {"staged": [], "unstaged": [], "untracked_files": []}
     for key, args in (
-        ("staged", ["diff", "--cached", "--numstat"]),
-        ("unstaged", ["diff", "--numstat"]),
+        ("staged", ["diff", "--cached", "--numstat", "-z", "--ignore-cr-at-eol"]),
+        ("unstaged", ["diff", "--numstat", "-z", "--ignore-cr-at-eol"]),
     ):
-        result = run_process([git, *args], cwd=repo_path)
+        result = _run_git_parsed([git, *args], cwd=repo_path)
         if result.get("exit_code") != 0:
             continue
-        for line in result.get("stdout", "").splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) == 3:
-                additions, deletions, path = parts
-                summary[key].append(
-                    {
-                        "file": path,
-                        "additions": additions,
-                        "deletions": deletions,
-                    }
-                )
-    status = run_process(
-        [git, "status", "--porcelain=v1", "--untracked-files=all"], cwd=repo_path
-    )
-    if status.get("exit_code") == 0:
-        summary["untracked_files"] = [
-            line[3:]
-            for line in status.get("stdout", "").splitlines()
-            if line.startswith("?? ")
-        ]
+        for _added, _deleted, path in _parse_numstat_records_z(result.get("stdout", "")):
+            summary[key].append(
+                {"file": path, "additions": _added, "deletions": _deleted}
+            )
+    if status is not None:
+        summary["untracked_files"] = list(status.get("untracked") or [])
+    else:
+        status = _run_git_parsed(
+            [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
+            cwd=repo_path,
+        )
+        if status.get("exit_code") == 0:
+            summary["untracked_files"] = _parse_status_v2_z(
+                status.get("stdout", "")
+            )["untracked"]
     return summary
+
+
+def _unquote_git_path(text: str) -> str:
+    """Decode a git C-quoted path (e.g. ``"caf\\303\\251.txt"``) to UTF-8 text."""
+    stripped = text.strip()
+    if len(stripped) < 2 or not (stripped.startswith('"') and stripped.endswith('"')):
+        return stripped
+    inner = stripped[1:-1]
+    try:
+        return codecs.escape_decode(inner.encode("latin-1"))[0].decode(
+            "utf-8", errors="replace"
+        )
+    except (ValueError, UnicodeEncodeError):
+        return inner
+
+
+def _path_from_diff_header(header_line: str) -> str | None:
+    """Return the destination path from a ``diff --git a/X b/Y`` header line."""
+    rest = header_line[len("diff --git "):].rstrip("\n")
+    if rest.startswith('"'):
+        # Quoted halves: find the closing quote of the a/ path.
+        _m = re.match(r'"(?:[^"\\]|\\.)*"\s+', rest)
+        if _m:
+            return _unquote_git_path(rest[_m.end():])[2:] or None
+    marker = " b/"
+    idx = rest.find(marker)
+    if idx == -1:
+        return None
+    return rest[idx + len(marker):].rstrip() or None
+
+
+def _parse_status_v2_z(stdout: str) -> dict[str, Any]:
+    """Parse `git status --porcelain=v2 --branch --untracked-files=all -z` output.
+
+    With -z, every record is NUL-terminated and paths are never quoted. Rename
+    (`2`) records carry TWO NUL-separated paths (the destination first, then the
+    original path). Returns the staged/unstaged/untracked file sets plus branch
+    facts, so one status snapshot replaces the separate name-only diff calls.
+    """
+    records = stdout.split("\0")
+    staged: set[str] = set()
+    unstaged: set[str] = set()
+    deleted: set[str] = set()
+    untracked: list[str] = []
+    branch = head = None
+    ahead = behind = None
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if not rec:
+            continue
+        if rec.startswith("# "):
+            if rec.startswith("# branch.head "):
+                val = rec[len("# branch.head "):].strip()
+                branch = None if val == "(detached)" else val
+            elif rec.startswith("# branch.oid "):
+                val = rec[len("# branch.oid "):].strip()
+                head = None if val in ("", "(initial)") else val
+            elif rec.startswith("# branch.ab "):
+                parts = rec.split()
+                if len(parts) >= 4:
+                    try:
+                        ahead = int(parts[2].lstrip("+"))
+                        behind = int(parts[3].lstrip("-"))
+                    except (TypeError, ValueError):
+                        pass
+            continue
+        tag = rec[0]
+        if tag in ("1", "2"):
+            # Format: XY SP ... SP <path> (and, for '2', SP <orig path> on the
+            # next NUL record). XY is the first two characters after the tag.
+            if len(rec) < 4:
+                continue
+            x, y = rec[2], rec[3]
+            _fields = rec.split(" ", 8)
+            _path = _fields[-1] if len(_fields) >= 9 else rec.rsplit(" ", 1)[-1]
+            if tag == "2" and " " in _path:
+                # Rename/copy records prefix the path with "<X><score> "
+                # (e.g. "R100 new.txt"); drop that token.
+                _path = _path.split(" ", 1)[1]
+            # In porcelain v2, '.' (not space) means "unmodified" for XY.
+            if x not in (" ", ".", "?"):
+                # Rename/copy records: the index path is the destination.
+                staged.add(_path)
+            if y not in (" ", ".", "?"):
+                unstaged.add(_path)
+            if "D" in (x, y):
+                deleted.add(_path)
+            if tag == "2":
+                # Consume (and ignore) the original-path record.
+                i += 1
+            continue
+        if tag == "?":
+            if len(rec) >= 3:
+                untracked.append(rec[2:])
+            continue
+        # 'u' (unmerged) and '!' (ignored) records carry no extra NUL records.
+    return {
+        "branch": branch,
+        "head": head,
+        "ahead": ahead,
+        "behind": behind,
+        "staged": staged,
+        "unstaged": unstaged,
+        "deleted": deleted,
+        "untracked": untracked,
+    }
+
+
+def _parse_status_v1_z(blob: str) -> dict[str, Any]:
+    """Parse `git status --porcelain=v1 -z --untracked-files=all` completely.
+
+    Returns every changed path exactly once, classified from the two status
+    columns only — never from diff text. Rename/copy records carry the source
+    path on the next NUL record; the destination is reported in ``renamed``.
+
+    Keys: ``staged``, ``modified``, ``deleted``, ``untracked``, ``renamed``.
+    A path is in ``modified`` only when the index or worktree column is ``M``
+    (or another non-deletion change), so a modified file can never be reported
+    as deleted.
+    """
+    records = blob.split("\0")
+    staged: set[str] = set()
+    modified: set[str] = set()
+    unstaged: set[str] = set()
+    deleted: set[str] = set()
+    untracked: list[str] = []
+    renamed: list[tuple[str, str]] = []
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if not rec or len(rec) < 3:
+            continue
+        x, y = rec[0], rec[1]
+        path = rec[3:] if len(rec) > 3 else ""
+        if not path:
+            continue
+        if rec[:2] == "??":
+            untracked.append(path)
+            continue
+        if rec[:2] == "!!":
+            continue
+        if x in ("R", "C"):
+            original = records[i] if i < len(records) else ""
+            i += 1
+            renamed.append((original, path))
+        if x not in (" ", "?"):
+            staged.add(path)
+        if "D" in (x, y):
+            deleted.add(path)
+        elif x == "?":
+            continue
+        else:
+            # Any non-deletion tracked change (M, T, type change, ...).
+            modified.add(path)
+            if y not in (" ", "?"):
+                unstaged.add(path)
+    return {
+        "staged": staged,
+        "modified": modified,
+        "unstaged": unstaged,
+        "deleted": deleted,
+        "untracked": untracked,
+        "renamed": renamed,
+    }
+
+
+def _status_snapshot(git: str, cwd: Path) -> dict[str, Any] | None:
+    """Read worktree status via the NUL-delimited parsers (rename-safe).
+
+    Returns the lists/branch facts consumed by ``_derive_git_state`` plus
+    ``renames`` as ``[{"old", "new"}]``; every path is a repo-relative path
+    (renames contribute their destination, never an "old -> new" string).
+    Returns None when git status could not be read.
+    """
+    v1 = _run_git_parsed(
+        [git, "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=cwd
+    )
+    v2 = _run_git_parsed(
+        [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"], cwd=cwd
+    )
+    if v1.get("exit_code") != 0 or v2.get("exit_code") != 0:
+        return None
+    parsed = _parse_status_v1_z(v1.get("stdout") or "")
+    branch, head, ahead, behind = _parse_git_branch_facts(
+        v2.get("stdout", ""), None, None, None, None
+    )
+    return {
+        "staged": sorted(parsed["staged"]),
+        # Worktree-column changes only (staged-only paths are in `staged`).
+        "modified": sorted(set(parsed["unstaged"]) - set(parsed["deleted"])),
+        "deleted": sorted(parsed["deleted"]),
+        "untracked_files": list(parsed["untracked"]),
+        "renames": [{"old": old, "new": new} for old, new in parsed["renamed"]],
+        "branch": branch,
+        "head": head,
+        "ahead": ahead,
+        "behind": behind,
+    }
+
+
+def _section_hunk_headers(section_text: str, limit: int = 3) -> list[str]:
+    """Return up to *limit* unique hunk context symbols, in diff order."""
+    headers: list[str] = []
+    for line in section_text.splitlines():
+        if not line.startswith("@@"):
+            continue
+        match = re.match(r"^@@ [^@]*@@ ?(.*)$", line)
+        context = (match.group(1).strip() if match else "")[:80]
+        if context and context not in headers:
+            headers.append(context)
+            if len(headers) >= limit:
+                break
+    return headers
+
+
+def _is_binary_diff_section(section_text: str) -> bool:
+    """Whether a file's diff section is a binary patch.
+
+    Only the metadata before the first ``@@`` hunk header is inspected, so
+    source lines that merely contain the marker text are never misclassified.
+    """
+    for line in section_text.splitlines():
+        if line.startswith("@@"):
+            return False
+        if line == "GIT binary patch" or (
+            line.startswith("Binary files ") and line.endswith(" differ")
+        ):
+            return True
+    return False
+
+
+from ...utils.staging_validation.patterns import (  # noqa: E402
+    match_exclude_pattern as _match_exclude_pattern,
+)
+from ...utils.staging_validation.risk_report import (  # noqa: E402
+    MAX_RISKY_LINES_PER_FILE as _MAX_RISKY_LINES_PER_FILE,
+    content_authorizable as _content_authorizable,
+    matching_risk_lines as _matching_risk_lines,
+)
+
+
+def _audit_digest_risks(
+    *,
+    repo_root: Path,
+    changed_paths: list[str],
+    sections_by_path: dict[str, str],
+    stat_info_map: dict[str, str],
+    untracked: set[str],
+    deleted: set[str],
+    crlf_only: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Run a deterministic host-side risk audit over the WHOLE change set.
+
+    Returns ``{path: {"reasons": [...], "risky_lines": [...]}}``. ``risky_lines``
+    carries the exact offending lines (with new-file line numbers) so the agent
+    can review ONLY those lines instead of the entire file. ``risky_lines`` is
+    None for whole-file risks (sensitive filename, binary payload) where no
+    single line is the concern.
+    """
+    from ...utils.staging_validation.patterns import is_sensitive_filename
+
+    risks: dict[str, dict[str, Any]] = {}
+    for path in changed_paths:
+        if path in deleted:
+            continue
+        reasons: list[str] = []
+        risky_lines: list[dict[str, Any]] | None = []
+        if is_sensitive_filename(Path(path).name)[0]:
+            reasons.append("sensitive_filename")
+        stat = stat_info_map.get(path, "")
+        if stat == "binary" or _is_binary_diff_section(sections_by_path.get(path, "")):
+            reasons.append("binary")
+            risky_lines = None  # binary content cannot be expressed as lines
+            # A binary payload is presented by the digest itself (path, stat,
+            # state); it cannot be paginated as text, so it never blocks.
+            _blocking_bin = [r for r in reasons if r != "binary"]
+            risks[path] = {
+                "reasons": reasons,
+                "risky_lines": risky_lines,
+                "presented": not _blocking_bin,
+                "blocking": _blocking_bin,
+            }
+            continue
+        if path in untracked:
+            try:
+                full = repo_root / path
+                if full.is_file():
+                    head = full.open("rb").read(256 * 1024)
+                    if b"\x00" in head[:8192]:
+                        reasons.append("binary")
+                        risky_lines = None
+                    else:
+                        numbered = [
+                            (i + 1, ln)
+                            for i, ln in enumerate(
+                                head.decode("utf-8", errors="replace").splitlines()
+                            )
+                        ]
+                        risky_lines = _matching_risk_lines(numbered)
+                        if risky_lines:
+                            reasons.append("sensitive_content")
+            except OSError:
+                pass
+        elif path not in crlf_only:
+            new_no: int | None = None
+            for line in sections_by_path.get(path, "").splitlines():
+                match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)", line)
+                if match:
+                    new_no = int(match.group(1))
+                    continue
+                if new_no is None:
+                    continue
+                if line.startswith("+"):
+                    if not line.startswith("+++"):
+                        risky_lines.extend(_matching_risk_lines([(new_no, line[1:])]))
+                    new_no += 1
+                elif line.startswith(" "):
+                    new_no += 1
+                # '-' deletions do not advance the new-file line counter.
+            risky_lines = risky_lines[:_MAX_RISKY_LINES_PER_FILE]
+            if risky_lines:
+                reasons.append("sensitive_content")
+        if reasons:
+            # Once the offending LINES are in the digest, the risky content has
+            # been presented in full — nothing more is required to review it.
+            # Only the sensitive-filename whole-file risk stays blocking;
+            # sensitive_content is satisfied by the shown lines and a binary
+            # payload by the digest entry itself.
+            blocking = [r for r in reasons if r not in ("sensitive_content", "binary")]
+            risks[path] = {
+                "reasons": reasons,
+                "risky_lines": risky_lines,
+                "presented": not blocking,
+                "blocking": blocking,
+            }
+    return risks
+
+
+def _risk_map(risks: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Single per-path risk structure shared by every diff response.
+
+    ``staging`` states what ``add``/``commit`` will do with the path:
+    ``blocked`` (sensitive filename, never authorizable) or ``blocked_unless_authorized``
+    (content finding; pass allow_risky_paths after reviewing the lines).
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for path, info in risks.items():
+        reasons = list(info.get("reasons") or [])
+        entry: dict[str, Any] = {"reasons": reasons}
+        if info.get("risky_lines"):
+            entry["lines"] = info["risky_lines"]
+        if "sensitive_filename" in reasons:
+            entry["staging"] = "blocked"
+        elif "sensitive_content" in reasons:
+            entry["staging"] = "blocked_unless_authorized"
+        out[path] = entry
+    return out
+
+
+def _split_diff_sections(unified_diff: str) -> dict[str, str]:
+    sections: dict[str, str] = {}
+    current: str | None = None
+    buf: list[str] = []
+    for line in unified_diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if current is not None:
+                sections[current] = "".join(buf)
+            current = _path_from_diff_header(line) or line.strip()
+            buf = [line]
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        sections[current] = "".join(buf)
+    return sections
+
+
+def _path_blob_shas(
+    git: str, repo_root: Path, paths: list[str], *, worktree: bool
+) -> dict[str, str]:
+    """Return path -> blob SHA from the worktree (or the index when not worktree).
+
+    Worktree mode hashes only paths that exist on disk (``hash-object
+    --stdin-paths`` aborts with 128 on a missing path); absent paths get the
+    ``_DELETED_SHA`` sentinel, so a deletion compares equal at record time and
+    at the commit gate. The index is never used as a fallback for worktree
+    reviews, so the two sides can never disagree on SHA source.
+    """
+    shas: dict[str, str] = {}
+    if not paths:
+        return shas
+    ordered = sorted(set(paths))
+    if worktree:
+        present: list[str] = []
+        for _p in ordered:
+            _full = repo_root / _p
+            if _full.is_file() or _full.is_symlink():
+                present.append(_p)
+            else:
+                shas[_p] = _DELETED_SHA
+        if present:
+            try:
+                _wt_r = _run_git_parsed(
+                    [git, "hash-object", "--stdin-paths"],
+                    cwd=repo_root,
+                    stdin="\n".join(present) + "\n",
+                )
+                if _wt_r.get("exit_code") == 0:
+                    for _p, _s in zip(present, (_wt_r.get("stdout") or "").splitlines()):
+                        _s = _s.strip()
+                        if _s:
+                            shas[_p] = _s
+            except Exception:  # noqa: BLE001
+                pass
+        return shas
+    _ls_r = _run_git_parsed([git, "ls-files", "--stage", "-z", "--"] + ordered, cwd=repo_root)
+    if _ls_r.get("exit_code") == 0:
+        for rec in (_ls_r.get("stdout") or "").split("\0"):
+            parts = rec.split("\t", 1)
+            if len(parts) == 2:
+                cols = parts[0].split()
+                if len(cols) >= 2:
+                    shas[parts[1]] = cols[1]
+    return shas
+
+
+def _build_diff_digest(
+    *,
+    git: str,
+    repo_root: Path,
+    mode: str,
+    unified_diff: str,
+    include_status: bool = False,
+) -> dict[str, Any]:
+    """Deterministic complete digest + risk audit for a large change set.
+
+    Every changed file is covered (path, +/- counts, state, up to a few hunk
+    headers) and the host-side risk audit runs over the entire set. When
+    ``risky_files`` is empty the review is complete and a commit may proceed;
+    risky files must be inspected with ``diff_paths``. This never requires
+    exhaustive unified-diff pagination.
+    """
+    unified_diff = unified_diff.replace("\r\n", "\n")
+
+    _status_r = _run_git_parsed(
+        [git, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=repo_root,
+    )
+    _status = _parse_status_v1_z(_status_r.get("stdout") or "") if _status_r.get("exit_code") == 0 else {
+        "staged": set(), "modified": set(), "unstaged": set(), "deleted": set(), "untracked": [], "renamed": [],
+    }
+    _untracked = list(_status.get("untracked") or [])
+    _deleted = set(_status.get("deleted") or ())
+    _rename_dest = {dest for _src, dest in (_status.get("renamed") or [])}
+
+    # Per-file sections, numstat and hunk headers from the captured patch.
+    _sections: dict[str, str] = {}
+    _order: list[str] = []
+    _current: str | None = None
+    _buf: list[str] = []
+    for line in unified_diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if _current is not None:
+                _sections[_current] = "".join(_buf)
+            _current = _path_from_diff_header(line) or line.strip()
+            _order.append(_current)
+            _buf = [line]
+        elif _current is not None:
+            _buf.append(line)
+    if _current is not None:
+        _sections[_current] = "".join(_buf)
+
+    _stat_info: dict[str, str] = {}
+    _numstat_cmds: list[list[str]] = []
+    if mode in ("staged", "both"):
+        _numstat_cmds.append([git, "diff", "--cached", "--numstat", "-z", "--ignore-cr-at-eol"])
+    if mode in ("unstaged", "both"):
+        _numstat_cmds.append([git, "diff", "--numstat", "-z", "--ignore-cr-at-eol"])
+    for _cmd in _numstat_cmds:
+        _numstat_r = _run_git_parsed(_cmd, cwd=repo_root)
+        if _numstat_r.get("exit_code") != 0:
+            continue
+        for added, deleted_n, path in _parse_numstat_records_z(_numstat_r.get("stdout") or ""):
+            _stat_info[path] = (
+                "binary" if added == "-" or deleted_n == "-"
+                else f"+{added}/-{deleted_n}"
+            )
+
+    _changed = sorted(
+        set(_order)
+        | {*_untracked}
+        | {*_deleted}
+        | {*_rename_dest}
+        | {*_status.get("staged", ())}
+        | {*_status.get("modified", ())}
+    )
+    _crlf_only: set[str] = set()
+    if not _deleted:
+        for _p in _changed:
+            _sec = _sections.get(_p, "")
+            if _sec and "@@" not in _sec and not _is_binary_diff_section(_sec):
+                _crlf_only.add(_p)
+
+    _risks = _audit_digest_risks(
+        repo_root=repo_root,
+        changed_paths=_changed,
+        sections_by_path=_sections,
+        stat_info_map=_stat_info,
+        untracked=set(_untracked),
+        deleted=_deleted,
+        crlf_only=_crlf_only,
+    )
+    # Blocking risks are whole-file concerns the digest cannot present (sensitive
+    # filename, binary). Files whose only risk is sensitive content are fully
+    # presented by the risky lines shown in the digest.
+    _blocking_files = sorted(p for p, info in _risks.items() if info.get("blocking"))
+    _risky_files = sorted(_risks)
+    _risky_files_set = set(_risky_files)
+    _blocking_set = set(_blocking_files)
+
+    _additions = 0
+    _deletions = 0
+    for _stat in _stat_info.values():
+        _m = re.fullmatch(r"\+(\d+)/-(\d+)", _stat)
+        if _m:
+            _additions += int(_m.group(1))
+            _deletions += int(_m.group(2))
+
+    _digest_lines: list[str] = [
+        f"=== change digest: {len(_changed)} files, +{_additions}/-{_deletions} "
+        f"(mode={mode}; files grouped under their directory; [state] only when "
+        "not tracked; ! = risky, see `risk`) ==="
+    ]
+    _current_dir: str | None = None
+    for path in _changed:
+        _dir, _, _name = path.rpartition("/")
+        _dir = f"{_dir}/" if _dir else "./"
+        if _dir != _current_dir:
+            _digest_lines.append(_dir)
+            _current_dir = _dir
+        if path in _untracked:
+            state = "untracked"
+        elif path in _crlf_only:
+            state = "crlf_only"
+        elif path in _deleted:
+            state = "deleted"
+        elif path in _rename_dest:
+            state = "renamed"
+        else:
+            state = "tracked"
+        stat = _stat_info.get(path, "")
+        headers = _section_hunk_headers(_sections.get(path, ""))
+        extra = f" | {', '.join(headers)}" if headers else ""
+        # Exact risky lines live only in `risk`; the digest just flags the path.
+        _risk_tag = " !" if path in _risks else ""
+        _state_tag = "" if state == "tracked" else f" [{state}]"
+        _digest_lines.append(f" {_name}{_state_tag} {stat}{_risk_tag}{extra}")
+    digest_text = "\n".join(_digest_lines)
+
+    result: dict[str, Any] = {
+        "mode": mode,
+        "stdout": digest_text,
+        "stderr": "",
+        "exit_code": 0,
+        "review_mode": "digest_complete",
+        "digest_complete": True,
+        # Files that still need action (whole-file risks the digest cannot show).
+        "risky_files": _blocking_files,
+        # One structure for every risk: reasons, the exact offending lines (these
+        # ARE the review of risky content) and what staging will do with the path.
+        "risk": _risk_map(_risks),
+        "file_count": len(_changed),
+        "additions": _additions,
+        "deletions": _deletions,
+        # `stdout` is the one per-file digest (every path grouped by directory,
+        # non-default state, stat, unique hunk symbols, a `!` marker for risky files). `files` lists ONLY the exceptions that need
+        # attention (non-default state or a review verdict other than "digest"),
+        # so no path is serialised twice just to say "tracked / digest".
+        "files": [
+            entry
+            for entry in (
+                {
+                    "path": path,
+                    "state": (
+                        "untracked" if path in _untracked
+                        else "crlf_only" if path in _crlf_only
+                        else "deleted" if path in _deleted
+                        else "renamed" if path in _rename_dest
+                        else "tracked"
+                    ),
+                    "stat": _stat_info.get(path, ""),
+                    "review_status": "omitted" if path in _blocking_set else "digest",
+                }
+                for path in _changed
+            )
+            if entry["state"] != "tracked" or entry["review_status"] != "digest"
+        ],
+        "next_diff_paths": [],
+        "diff_cursor": None,
+        "review_complete": not _blocking_files,
+        "truncated_files": [],
+        "response_budgeted": True,
+    }
+    # Full repository status (independent of the digest) when requested.
+    if include_status:
+        _sv2 = _run_git_parsed(
+            [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
+            cwd=repo_root,
+        )
+        _status_v2 = _parse_status_v2_z(_sv2.get("stdout") or "") if _sv2.get("exit_code") == 0 else {}
+        if _status_v2:
+            _mod = sorted(
+                (set(_status_v2.get("unstaged") or ()) | set(_status_v2.get("staged") or ()))
+                - set(_status_v2.get("deleted") or ())
+            )
+            _status_lists = {
+                "branch": _status_v2.get("branch"),
+                "ahead": _status_v2.get("ahead"),
+                "behind": _status_v2.get("behind"),
+                "staged": sorted(_status_v2.get("staged") or ()),
+                "modified": _mod,
+                "deleted": sorted(_status_v2.get("deleted") or ()),
+                "untracked_files": list(_status_v2.get("untracked") or []),
+            }
+            # Counts and branch facts only; the digest already lists every path.
+            result["status"] = {
+                "branch": _status_lists["branch"],
+                "ahead": _status_lists["ahead"],
+                "behind": _status_lists["behind"],
+                "staged_count": len(_status_lists["staged"]),
+                "modified_count": len(_mod),
+                "deleted_count": len(_status_lists["deleted"]),
+                "untracked_count": len(_status_lists["untracked_files"]),
+            }
+            result["git_state"] = _derive_git_state(
+                {**_status_lists, "head": _status_v2.get("head")},
+                _git_state_now_iso(),
+                None,
+                action="diff",
+            )
+
+    # Record digest coverage. Files whose risky LINES are shown in the digest are
+    # reviewed (the offending content is presented); only whole-file blocking
+    # risks (sensitive filename, binary) stay unreviewed.
+    _session_id = str(support.SESSION_ID or "")
+    if _session_id:
+        from .review_ledger import get_review_ledger
+
+        _ledger = get_review_ledger(_session_id)
+        _reviewed = [p for p in _changed if p not in _blocking_set]
+        _shas = _path_blob_shas(
+            git, repo_root, _reviewed, worktree=mode in ("unstaged", "both")
+        )
+        _head = _head_sha(git, repo_root)
+        if _reviewed:
+            _ledger.record_digest_reviewed(_reviewed, shas=_shas, head=_head)
+        _risk_paths = [p for p in _risks if p in _shas]
+        if _risk_paths:
+            _ledger.record_risks(
+                {p: _risks[p] for p in _risk_paths}, shas=_shas, head=_head
+            )
+        if _blocking_files:
+            _ledger.record_omitted(_blocking_files, "truncated")
+        _ledger.set_digest_risky(_blocking_files)
+        _ledger.set_pending_page([], None)
+    if _blocking_files:
+        result["hint"] = (
+            f"Digest complete for {len(_changed)} files. {len(_blocking_files)} file(s) need "
+            "a targeted look (binary or sensitive filename): call diff(diff_paths=risky_files) "
+            "before committing. Risky content lines are already listed in `risk`."
+        )
+    else:
+        result["hint"] = (
+            f"Digest complete: all {len(_changed)} changed files summarized and risk-audited"
+            + (
+                f" ({len(_risky_files)} file(s) had risky content, listed in `risk`; "
+                "commit is blocked for them unless reviewed false positives are passed "
+                "via allow_risky_paths)"
+                if _risky_files
+                else ""
+            )
+            + ". Commit with diff_reviewed=True."
+        )
+    return result
+
+
+def _parse_name_status_z(blob: str) -> list[tuple[str, str]]:
+    """Parse `git diff --name-status -z` into (status_code, path) tuples.
+
+    Rename/copy records carry the original path on the next NUL record; only
+    the destination path is returned (its status is R/C).
+    """
+    records = blob.split("\0")
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(records):
+        code = records[i]
+        i += 1
+        if not code:
+            continue
+        if i >= len(records):
+            break
+        path = records[i]
+        i += 1
+        if code[:1] in ("R", "C"):
+            # Next record is the destination path.
+            if i < len(records):
+                path = records[i]
+                i += 1
+        out.append((code, path))
+    return out
+
+
+def _parse_raw_paths_z(blob: str) -> list[str]:
+    """Return every path from `--raw -z` records in a combined capture.
+
+    Raw records look like ``:<o> <n> <osha> <nsha> <status>\\0<path>\\0`` (or
+    three NUL fields for renames). Unlike --numstat they include CRLF-only
+    changes, so path-scoped pages keep those files reviewable.
+    """
+    records = blob.split("\0")
+    paths: list[str] = []
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if not rec.startswith(":"):
+            continue
+        status = rec.rsplit(" ", 1)[-1]
+        if i >= len(records):
+            break
+        first = records[i]
+        i += 1
+        if status[:1] in ("R", "C") and i < len(records):
+            paths.append(records[i])
+            i += 1
+        else:
+            paths.append(first)
+    return [p for p in paths if p]
+
+
+def _parse_numstat_z(blob: str) -> tuple[dict[str, str], str]:
+    """Split `git diff --numstat -z ... -p` output into (stats, patch).
+
+    Returns a mapping of path -> stat text and the raw patch body, from a single
+    capture. With `-z` every record is NUL-terminated and paths are unquoted
+    (full paths, never abbreviated like `--stat` can be), so stats cannot
+    mismatch the file sections. Rename entries are `A\tD\t\0<old>\0<new>` and
+    are keyed by the destination path, matching the `diff --git` section key.
+    """
+    stats, _stat_text, patch = _parse_combined_diff_capture(blob)
+    return stats, patch
+
+
+def _parse_combined_diff_capture(blob: str) -> tuple[dict[str, str], str, str]:
+    """Parse a `--numstat -z --stat -p` capture into (stats, stat_text, patch).
+
+    Record framing with -z: NUL-terminated numstat entries (renames use the
+    `A\\tD\\t\\0<old>\\0<new>` form), then one NUL-terminated human `--stat`
+    block, then the patch text (which contains no NULs and starts with
+    `diff --git `).
+    """
+    stats: dict[str, str] = {}
+    if not blob:
+        return stats, "", ""
+    records = blob.split("\0")
+    stat_records: list[str] = []
+    patch_records: list[str] = []
+    i = 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if rec.startswith("diff --git "):
+            patch_records.append(rec)
+            continue
+        if not rec:
+            continue
+        if rec.startswith(":"):
+            # Raw record (path-scoped captures): its path(s) follow on the next
+            # one or two NUL records. Not part of the numstat/stat/patch payload.
+            _raw_status = rec.rsplit(" ", 1)[-1]
+            if _raw_status[:1] in ("R", "C"):
+                i += 2
+            else:
+                i += 1
+            continue
+        parts = rec.split("\t")
+        if len(parts) < 2:
+            stat_records.append(rec)
+            continue
+        added, deleted = parts[0], parts[1]
+        if not (added.isdigit() or added == "-") or not (
+            deleted.isdigit() or deleted == "-"
+        ):
+            # Not a numstat record — this is the human --stat block.
+            stat_records.append(rec)
+            continue
+        # For renames this record is (marker, old_path, new_path); otherwise
+        # there is no blank field and the path is the third tab column.
+        is_rename_marker = len(parts) >= 3 and parts[2] == ""
+        if is_rename_marker:
+            if i + 1 >= len(records):
+                continue
+            # The patch body lists only the destination path for renames.
+            _old_path, path = records[i], records[i + 1]
+            i += 2
+        else:
+            path = "\t".join(parts[2:])
+        if not path:
+            continue
+        if added == "-" or deleted == "-":
+            stats[path] = "binary"
+        else:
+            stats[path] = f"{added} insertions(+), {deleted} deletions(-)"
+    return stats, "\n".join(stat_records).strip(), "\0".join(patch_records)
 
 def _parse_positive_int(option: str, value: str) -> int:
     """Parse and validate a positive integer option value."""
@@ -555,7 +1586,7 @@ def git_manage(
         Field(
             description=(
                 "Git operation to run. Each action accepts ONLY action-specific fields; unsupported fields raise an error. add: all, add_paths. unstage: add_paths. commit: message. diff: mode, diff_paths, diff_stat, name_only. checkout: ref. branch: branch. push: remote, ref, set_upstream, force_with_lease, tags, dry_run. pull: remote, branch. merge/rebase: refs. stash: stash_operation, stash_message. log: count, oneline, decorate, all_refs, path_regex, max_candidates, per_file_diffs. blame: blame_path. status/init: no action-specific fields. "
-                "Checkout requires one branch, tag, or commit and rejects file paths with error_code not_a_ref. Commit requires a meaningful message; the word 'commit' (whole word, case-insensitive) is forbidden in the message — use an imperative verb phrase (e.g. 'add login validation'). pull accepts optional remote/branch; merge and rebase require refs and a clean worktree. (Required: True)"
+                "Checkout requires one branch, tag, or commit and rejects file paths with error_code not_a_ref. Commit requires a meaningful message; trivial subjects such as 'commit', 'update' or 'wip' are rejected — use an imperative verb phrase (e.g. 'add login validation'). pull accepts optional remote/branch; merge and rebase require refs and a clean worktree. (Required: True)"
             )
         ),
     ],
@@ -599,6 +1630,16 @@ def git_manage(
             description="Show only changed file names. Valid only for action='diff'. (Required: False)"
         ),
     ] = None,
+    diff_cursor: Annotated[
+        dict | None,
+        Field(
+            description=(
+                "Pagination continuation. Pass the `diff_cursor` value returned by a previous "
+                "diff call verbatim to receive the next page of an oversized file. Valid only "
+                "for action='diff'. (Required: False)"
+            )
+        ),
+    ] = None,
     include_status: Annotated[
         bool | None,
         Field(
@@ -625,7 +1666,7 @@ def git_manage(
     message: Annotated[
         str | None,
         Field(
-            description="Summary of staged changes for action='commit', word 'commit' is not allowed. Missing or blank skips the commit and returns guidance. Use a descriptive verb phrase instead (e.g. 'add login form validation'). (Required: False)"
+            description="Summary of staged changes for action='commit'; trivial subjects ('commit', 'update', 'wip') are rejected. Missing or blank skips the commit and returns guidance. Use a descriptive verb phrase (e.g. 'add login form validation'). (Required: False)"
         ),
     ] = None,
     ref: Annotated[
@@ -745,13 +1786,19 @@ def git_manage(
     exclude_paths: Annotated[
         list[str] | None,
         Field(
-            description="Repository-relative glob patterns for files to exclude from staging during action='add' (e.g. ['*.log', 'temp/**']). Excluded files are listed in the response but not staged. (Required: False)"
+            description="Repository-relative glob patterns for files to exclude from staging during action='add' or action='commit' with stage_all=true (e.g. ['*.log', 'temp/**']). Excluded files are listed in the response but not staged. (Required: False)"
         ),
     ] = None,
     allow_risky: Annotated[
         list[str] | None,
         Field(
             description="Risk categories to promote from excluded to safe during action='add'. Allowed values: ['large-binary', 'unknown']. 'sensitive' can never be allowed. (Required: False)"
+        ),
+    ] = None,
+    allow_risky_paths: Annotated[
+        list[str] | None,
+        Field(
+            description="For action='add'/'commit': exact repo-relative paths whose CONTENT risk (e.g. a mock credential fixture) was shown by a prior diff and reviewed as a false positive. Valid only while file content and HEAD match that review; sensitive filenames (.env, keys) can never be authorized. Each use is logged and echoed as authorized_risky. (Required: False)"
         ),
     ] = None,
     diff_reviewed: Annotated[
@@ -794,6 +1841,20 @@ def git_manage(
                     pass
         return val
 
+    def _coerce_object(val: Any) -> Any:
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
+        return val
+
+    diff_cursor = _coerce_object(diff_cursor)
+
     include_status = _coerce_bool(include_status)
     stage_all = _coerce_bool(stage_all)
     diff_stat = _coerce_bool(diff_stat)
@@ -810,6 +1871,7 @@ def git_manage(
     add_paths = _coerce_list(add_paths)
     exclude_paths = _coerce_list(exclude_paths)
     allow_risky = _coerce_list(allow_risky)
+    allow_risky_paths = _coerce_list(allow_risky_paths)
     refs = _coerce_list(refs)
 
     # Normalize new staging-validation params
@@ -821,6 +1883,8 @@ def git_manage(
         exclude_paths: None = None
     if _is_empty(allow_risky):
         allow_risky: None = None
+    if _is_empty(allow_risky_paths):
+        allow_risky_paths: None = None
     if _is_empty(diff_reviewed):
         diff_reviewed: None = None
     if _is_empty(stage_all):
@@ -852,11 +1916,13 @@ def git_manage(
         "name_only": name_only,
         "mode": mode,
         "diff_paths": diff_paths,
+        "diff_cursor": diff_cursor,
         "include_status": include_status,
         "preview_only": preview_only,
         "risk_policy": risk_policy,
         "exclude_paths": exclude_paths,
         "allow_risky": allow_risky,
+        "allow_risky_paths": allow_risky_paths,
         "diff_reviewed": diff_reviewed,
         "stage_all": stage_all,
     }
@@ -868,10 +1934,14 @@ def git_manage(
             "risk_policy",
             "exclude_paths",
             "allow_risky",
+            "allow_risky_paths",
             "diff_reviewed",
         },
         "unstage": {"add_paths"},
-        "commit": {"message", "risk_policy", "allow_risky", "stage_all", "diff_reviewed", "exclude_paths"},
+        "commit": {
+            "message", "risk_policy", "allow_risky", "allow_risky_paths",
+            "stage_all", "diff_reviewed", "exclude_paths",
+        },
         "checkout": {"ref"},
         "push": {
             "remote",
@@ -898,7 +1968,9 @@ def git_manage(
         "blame": {"blame_path"},
     }
     if action == "diff":
-        applicable["diff"] = {"diff_stat", "name_only", "mode", "diff_paths", "include_status"}
+        applicable["diff"] = {
+            "diff_stat", "name_only", "mode", "diff_paths", "diff_cursor", "include_status",
+        }
     invalid: list = [
         name
         for name, value in supplied.items()
@@ -945,6 +2017,8 @@ def git_manage(
     elif action == "unstage":
         args = list(add_paths or [])
     elif action == "commit":
+        if message is not None:
+            message = _sanitize_commit_message(message)
         if message is None or not message.strip():
             return {
                 "supported": True,
@@ -1087,9 +2161,10 @@ def git_manage(
         commit_message = args[message_index + 1].strip()
         if not commit_message:
             raise ValueError("commit message cannot be blank")
-        if _DISALLOWED_COMMIT_WORD.search(commit_message):
+        if _is_trivial_commit_subject(commit_message):
             raise ValueError(
-                "commit message cannot contain the word 'commit'; use a meaningful message that summarizes staged changes"
+                f"commit message '{commit_message}' is too generic; describe what "
+                "changed with an imperative summary such as 'add login validation'"
             )
         commit_message_hint = _commit_message_hint_for(commit_message)
         if any(
@@ -1352,7 +2427,7 @@ def git_manage(
             run_process([git, "checkout", ref, "--"], cwd=selected_path)
         )
     if action in ("pull", "merge", "rebase"):
-        state = run_process(
+        state = _run_git_parsed(
             [git, "status", "--porcelain", "--untracked-files=all"], cwd=selected_path
         )
         if state["exit_code"] != 0:
@@ -1386,12 +2461,21 @@ def git_manage(
         elif mode == "both":
             # Both passes are combined below so staged and unstaged raw text is preserved.
             pass
-        if diff_paths:
+        # The cursor's file must always be included in the diff output even when
+        # the caller pages with diff_paths=next_diff_paths (which excludes it);
+        # otherwise a resumed tail can never be emitted or marked complete.
+        _cursor_path = (
+            diff_cursor.get("path") if isinstance(diff_cursor, dict) else None
+        )
+        _diff_paths_effective = list(diff_paths) if diff_paths else []
+        if isinstance(_cursor_path, str) and _cursor_path and _cursor_path not in _diff_paths_effective:
+            _diff_paths_effective.append(_cursor_path)
+        if _diff_paths_effective:
             separator = git_args.index("--") if "--" in git_args else len(git_args)
             git_args = git_args[:separator] + [
                 "--",
                 *(git_args[separator + 1 :] if separator < len(git_args) else []),
-                *diff_paths,
+                *_diff_paths_effective,
             ]
     path_indexes: list = []
     if action in ("add", "unstage") and not add_all:
@@ -1454,6 +2538,7 @@ def git_manage(
         # Both full-add and selected-path calls use the same policy gate.  A
         # selected path is passed as an inclusion set so validation cannot
         # accidentally stage unrelated files.
+        _auth_rejected: dict[str, str] = {}
         try:
             _policy = PolicyManager.parse_policy(risk_policy or "balanced")
             _policy_override = PolicyManager.load_override(selected_path)
@@ -1465,8 +2550,12 @@ def git_manage(
                 classifier=_classifier,
                 policy=_policy,
             )
+            _authorized_risky, _auth_rejected = _resolve_authorized_risky(
+                git, selected_path, allow_risky_paths
+            )
             _staging_result = _orchestrator.prepare_staging(
                 preview_only=bool(preview_only),
+                authorized_paths=_authorized_risky,
                 exclude_paths=list(exclude_paths) if exclude_paths else None,
                 allow_risky=list(allow_risky) if allow_risky else None,
                 include_paths=(
@@ -1500,7 +2589,7 @@ def git_manage(
                         "supported": True,
                         "preview": True,
                         "outcome": _staging_result.outcome,
-                        "safe_staging_set": _staging_result.safe_staging_set,
+                        **_inline_paths("safe_staging_set", _staging_result.safe_staging_set),
                         "excluded_files": _staging_result.excluded_files,
                         "files_requiring_review": [
                             f.to_dict() for f in _staging_result.files_requiring_review
@@ -1514,28 +2603,12 @@ def git_manage(
                     }
 
                 if not _staging_result.is_safe_to_stage():
-                    return {
-                        "supported": True,
-                        "error": "validation_failed",
-                        "error_code": "staging_blocked",
-                        "outcome": _staging_result.outcome,
-                        "blocked_files": [
-                            f.to_dict() for f in _staging_result.blocked_files
-                        ],
-                        "excluded_files": _staging_result.excluded_files,
-                        "note": (
-                            "Files in the 'sensitive' category are always blocked and cannot "
-                            "be overridden via exclude_paths, allow_risky, or any git_manage "
-                            "parameter. Do not offer options that would stage sensitive files."
-                        ),
-                        "suggested_actions": [
-                            "Remove sensitive content from the blocked files before staging.",
-                            "Use exclude_paths to skip non-sensitive files you don't need to stage now.",
-                            "Add files to .gitignore to prevent future detection.",
-                            "Re-run git_manage(action='add') after resolving blocked files.",
-                        ],
-                        "exit_code": 1,
-                    }
+                    return _staging_blocked_response(
+                        _staging_result.blocked_files,
+                        _staging_result.excluded_files,
+                        _staging_result.outcome,
+                        _auth_rejected,
+                    )
 
                 # Staging was already executed by orchestrator — skip raw git add below
                 _path_a_result: dict = {
@@ -1544,62 +2617,37 @@ def git_manage(
                     "stdout": "",
                     "stderr": "",
                     "outcome": _staging_result.outcome,
-                    "safe_staging_set": _staging_result.safe_staging_set,
+                    "staged_count": len(_staging_result.safe_staging_set or []),
                     "excluded_files": _staging_result.excluded_files,
                     "files_requiring_review": [
                         f.to_dict() for f in _staging_result.files_requiring_review
                     ],
+                    # Totals always; the per-file list only for small sets
+                    # (staged_diff_summary carries it exactly once).
+                    "staged_diff_summary": _staged_diff_summary(git, selected_path),
                 }
-                if not diff_reviewed:
+                if _orchestrator.authorized_risky:
+                    _path_a_result["authorized_risky"] = list(_orchestrator.authorized_risky)
+                if _auth_rejected:
+                    _path_a_result["unauthorized_risky_paths"] = dict(_auth_rejected)
+                if not diff_reviewed and not _diff_review_recorded(git, selected_path):
                     _path_a_result["hint"] = _ADD_FOLLOWUP_HINT
-                # Only include staged_diff_summary when there is actionable information
-                # (exclusions or files flagged for review).
-                if _staging_result.excluded_files or _staging_result.files_requiring_review:
-                    _path_a_result["staged_diff_summary"] = _staged_diff_summary(git, selected_path)
                 # Provide a git_state snapshot so task_context does not mark state stale.
                 try:
-                    _sv1 = run_process(
-                        [git, "status", "--porcelain=v1", "--untracked-files=all"],
-                        cwd=selected_path,
-                    )
-                    _sv2 = run_process(
-                        [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-                        cwd=selected_path,
-                    )
-                    if _sv1.get("exit_code") == 0 and _sv2.get("exit_code") == 0:
-                        _mod, _del, _stg, _unt = [], [], [], []
-                        for _ln in _sv1.get("stdout", "").splitlines():
-                            if len(_ln) < 4:
-                                continue
-                            _ix, _wt, _p = _ln[0], _ln[1], _ln[3:]
-                            if _ix not in (" ", "?"):
-                                _stg.append(_p)
-                            if "D" in (_ix, _wt):
-                                _del.append(_p)
-                            elif _wt not in (" ", "?"):
-                                _mod.append(_p)
-                            if _ix == "?":
-                                _unt.append(_p)
-                        _br, _hd, _ah, _bh = _parse_git_branch_facts(
-                            _sv2.get("stdout", ""), None, None, None, None
-                        )
+                    _snap = _status_snapshot(git, selected_path)
+                    if _snap is not None:
                         _path_a_result["git_state"] = _derive_git_state(
-                            {
-                                "modified": _mod, "deleted": _del,
-                                "staged": _stg, "untracked_files": _unt,
-                                "branch": _br, "head": _hd,
-                                "ahead": _ah, "behind": _bh,
-                            },
-                            _git_state_now_iso(),
-                            None,
-                            action="add",
+                            _snap, _git_state_now_iso(), None, action="add"
                         )
                 except Exception as _add_state_err:  # noqa: BLE001
                     logger.warning("post-add Git state refresh failed: %s", _add_state_err)
                 return _path_a_result
 
         except ValidationError as exc:
-            return exc.to_dict() | {"exit_code": 1, "supported": True}
+            # execute_staging raises when the outcome is blocked.
+            return _staging_blocked_response(
+                exc.blocked_files, rejected_authorizations=_auth_rejected
+            ) | {"reason": exc.reason}
         except Exception as exc:  # noqa: BLE001
             logger.exception("Staging validation error (failing closed): %s", exc)
             return {
@@ -1611,6 +2659,7 @@ def git_manage(
             }
 
     elif action == "commit":
+        _used_auth: set[str] = set()
         # --- Validation gate integration (Task 4.6) ---
         try:
             _policy = PolicyManager.parse_policy(risk_policy or "balanced")
@@ -1623,9 +2672,19 @@ def git_manage(
                 classifier=_classifier,
                 policy=_policy,
             )
-            _gate.validate_commit(allow_risky=list(allow_risky) if allow_risky else None)
+            _authorized_risky, _auth_rejected = _resolve_authorized_risky(
+                git, selected_path, allow_risky_paths
+            )
+            _gate.validate_commit(
+                allow_risky=list(allow_risky) if allow_risky else None,
+                authorized_paths=_authorized_risky,
+            )
+            _used_auth |= set(_gate.authorized_risky)
         except ValidationError as exc:
-            return exc.to_dict() | {"exit_code": 1, "supported": True}
+            _gate_resp = exc.to_dict() | {"exit_code": 1, "supported": True}
+            if _auth_rejected:
+                _gate_resp["unauthorized_risky_paths"] = dict(_auth_rejected)
+            return _gate_resp
         except Exception as exc:  # noqa: BLE001
             logger.exception("Validation gate internal error: %s", exc)
             return {
@@ -1648,46 +2707,123 @@ def git_manage(
             from .review_ledger import get_review_ledger
             _ledger = get_review_ledger(_session_id)
             _ledger_has_records = not _ledger.is_empty()
+            # An in-progress paginated review must be finished before committing,
+            # even when every file seen so far is complete.
+            _pending_page = _ledger.pending_page()
+            if _pending_page and (_pending_page.get("paths") or _pending_page.get("cursor")):
+                _pending_paths = list(_pending_page.get("paths") or [])
+                _pending_cursor = _pending_page.get("cursor") or {}
+                if isinstance(_pending_cursor, dict) and _pending_cursor.get("path"):
+                    _pending_paths = sorted(
+                        set(_pending_paths) | {_pending_cursor["path"]}
+                    )
+                # A file with a live diff_cursor means its tail was never shown;
+                # a next_diff_paths list may merely be digest leftovers. Only
+                # block on a cursor or on paths the ledger still reports
+                # unreviewed (so a completed digest never deadlocks). A digest
+                # review satisfies `review_status` as complete, so digest pages
+                # never block here even when next_diff_paths lingers.
+                _pending_unreviewed = [
+                    p
+                    for p in _pending_paths
+                    if _ledger.review_status(p) not in {"complete", "digest"}
+                ]
+                _cursor_path = (
+                    _pending_cursor.get("path")
+                    if isinstance(_pending_cursor, dict)
+                    else None
+                )
+                # A cursor only blocks when its file is still unreviewed. An
+                # oversized file already covered by a complete digest was
+                # inspected deliberately; a leftover cursor from that look must
+                # not re-open the gate.
+                _cursor_live = bool(
+                    _cursor_path
+                    and _ledger.review_status(_cursor_path) not in {"complete", "digest"}
+                )
+                if not _cursor_live and not _pending_unreviewed:
+                    _pending_page = None
+            if _pending_page and (_pending_page.get("paths") or _pending_page.get("cursor")):
+                _pending_paths = list(_pending_page.get("paths") or [])
+                _pending_cursor = _pending_page.get("cursor") or {}
+                if isinstance(_pending_cursor, dict) and _pending_cursor.get("path"):
+                    _pending_paths = sorted(
+                        set(_pending_paths) | {_pending_cursor["path"]}
+                    )
+                return {
+                    "supported": True,
+                    "error_code": "unreviewed_truncated_files",
+                    "error": (
+                        "unreviewed_truncated_files: diff review is paginated and "
+                        f"{len(_pending_paths)} path(s) remain unreviewed. Continue "
+                        "until next_diff_paths is null."
+                    ),
+                    "unreviewed_files": _pending_paths,
+                    "omitted_files": {p: "truncated" for p in _pending_paths},
+                    "next_diff_paths": list(_pending_page.get("paths") or []),
+                    "diff_cursor": _pending_page.get("cursor"),
+                    "hint": (
+                        "Continue the paginated review: call git_manage(action='diff', "
+                        "diff_paths=next_diff_paths, diff_cursor=<returned cursor>) until "
+                        "next_diff_paths is null and review_complete is true; then commit."
+                    ),
+                    "exit_code": 1,
+                }
             # Gate runs whenever the ledger has records (a diff ran). On an empty
             # ledger, only the legacy manual add+commit path (no stage_all, no
             # diff_reviewed) is gated — preserving fresh-session stage_all flows.
             if _ledger_has_records or (not diff_reviewed and not bool(stage_all)):
                 # Gather eligible paths: staged names, plus (for stage_all) the
                 # working-tree changed + untracked paths that staging would pick up.
-                _staged_r = run_process([git, "diff", "--cached", "--name-only"], cwd=selected_path)
+                _staged_r = _run_git_parsed(
+                    [git, "diff", "--cached", "--name-only", "-z"], cwd=selected_path
+                )
                 _eligible: set[str] = {
-                    f.strip() for f in (_staged_r.get("stdout") or "").splitlines() if f.strip()
+                    f for f in (_staged_r.get("stdout") or "").split("\0") if f
                 }
                 if bool(stage_all):
-                    _wt_r = run_process(
-                        [git, "status", "--porcelain=v1", "--untracked-files=all"],
+                    _wt_r = _run_git_parsed(
+                        [git, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
                         cwd=selected_path,
                     )
-                    for _wt_line in (_wt_r.get("stdout") or "").splitlines():
-                        if len(_wt_line) >= 4:
-                            _wt_path = _wt_line[3:].strip()
-                            if _wt_path:
-                                _eligible.add(_wt_path)
-                    _excluded = {str(p) for p in (exclude_paths or [])}
+                    if _wt_r.get("exit_code") != 0 or _staged_r.get("exit_code") != 0:
+                        return {
+                            "supported": True,
+                            "error_code": "git_state_unreadable",
+                            "error": (
+                                "Could not read the complete git status for the review "
+                                f"gate: {_wt_r.get('error') or _wt_r.get('stderr') or ''}"
+                            ).strip(),
+                            "exit_code": 1,
+                        }
+                    _wt_status = _parse_status_v1_z(_wt_r.get("stdout") or "")
+                    _eligible |= (
+                        set(_wt_status["staged"])
+                        | set(_wt_status["modified"])
+                        | set(_wt_status["deleted"])
+                        | set(_wt_status["untracked"])
+                        | {dest for _src, dest in _wt_status["renamed"]}
+                    )
+                    _eligible.discard("")
+                    # Same matcher the staging orchestrator uses, so the review
+                    # gate and staging always agree on what is excluded.
                     _eligible = {
                         p for p in _eligible
-                        if not any(fnmatch.fnmatch(p, pat) or p.startswith(pat.rstrip("/") + "/") for pat in _excluded)
+                        if _match_exclude_pattern(p, list(exclude_paths or [])) is None
                     }
                 if _eligible:
-                    # Gather current blob SHAs so the ledger can detect post-review modifications.
-                    _current_shas: dict[str, str] = {}
-                    _shas_r = run_process(
-                        [git, "ls-files", "--stage", "--"] + sorted(_eligible),
-                        cwd=selected_path,
+                    # Gather current blob SHAs so the ledger can detect post-review
+                    # modifications. For stage_all the reviewed content is the
+                    # WORKTREE (staging picks it up), so compare worktree blobs;
+                    # otherwise compare the index blob.
+                    _current_shas = _path_blob_shas(
+                        git, selected_path, sorted(_eligible), worktree=bool(stage_all)
                     )
-                    if _shas_r.get("exit_code") == 0:
-                        for _sha_line in (_shas_r.get("stdout") or "").splitlines():
-                            _sha_parts_full = _sha_line.split("\t", 1)
-                            if len(_sha_parts_full) == 2:
-                                _sha_cols = _sha_parts_full[0].split()
-                                if len(_sha_cols) >= 2:
-                                    _current_shas[_sha_parts_full[1].strip()] = _sha_cols[1]
-                    _unreviewed = _ledger.unreviewed_paths(_eligible, current_shas=_current_shas)
+                    _unreviewed = _ledger.unreviewed_paths(
+                        _eligible,
+                        current_shas=_current_shas,
+                        current_head=_head_sha(git, selected_path),
+                    )
                     _omitted = {
                         p: r for p, r in _ledger.omitted_paths().items() if p in _eligible
                     }
@@ -1708,9 +2844,11 @@ def git_manage(
                             "unreviewed_files": _unreviewed,
                             "omitted_files": _omitted,
                             "hint": (
-                                "Inspect ALL changes in a SINGLE call: git_manage(action='diff', "
-                                "mode='both', include_status=True, diff_paths=[ALL unreviewed/omitted "
-                                "paths in one call]); then commit with diff_reviewed=True."
+                                "Large change sets are reviewed automatically: call "
+                                "git_manage(action='diff', mode='both') to get a complete digest "
+                                "(review_mode='digest_complete') covering every changed file plus a "
+                                "risk audit. Inspect only risky_files with diff_paths, then commit "
+                                "with diff_reviewed=True. Never inspect every file one-by-one."
                             ),
                             "exit_code": 1,
                         }
@@ -1722,12 +2860,30 @@ def git_manage(
                 classifier=_classifier,
                 policy=_policy,
             )
-            _sa_result = _sa_orchestrator.prepare_staging(
-                preview_only=False,
-                exclude_paths=list(exclude_paths) if exclude_paths else None,
-                allow_risky=list(allow_risky) if allow_risky else None,
-                include_paths=None,
-            )
+            try:
+                _sa_result = _sa_orchestrator.prepare_staging(
+                    preview_only=False,
+                    exclude_paths=list(exclude_paths) if exclude_paths else None,
+                    allow_risky=list(allow_risky) if allow_risky else None,
+                    include_paths=None,
+                    authorized_paths=_authorized_risky,
+                )
+            except ValidationError as exc:
+                # execute_staging raises when the outcome is blocked; surface the
+                # same structured payload as `add` instead of a generic tool_error.
+                return _staging_blocked_response(
+                    exc.blocked_files, rejected_authorizations=_auth_rejected
+                ) | {"reason": exc.reason}
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("stage_all staging failed: %s", exc)
+                return {
+                    "supported": True,
+                    "error_code": "staging_failed",
+                    "message": f"Staging failed before commit: {exc}",
+                    "hint": "Inspect the repository state with git_manage(action='status') before retrying.",
+                    "exit_code": 1,
+                }
+            _used_auth |= set(_sa_orchestrator.authorized_risky)
             if _sa_result is None:
                 # Orchestrator declined — fall through to raw git add
                 _add_proc = run_process([git, "add", "-A"], cwd=selected_path)
@@ -1738,18 +2894,8 @@ def git_manage(
                         "exit_code": 1,
                         "supported": True,
                     }
-            elif not _sa_result.is_safe_to_stage():
-                # Orchestrator blocked staging
-                return {
-                    "supported": True,
-                    "error": "validation_failed",
-                    "error_code": "staging_blocked",
-                    "outcome": _sa_result.outcome,
-                    "blocked_files": [f.to_dict() for f in _sa_result.blocked_files],
-                    "excluded_files": _sa_result.excluded_files,
-                    "exit_code": 1,
-                }
-            # else: orchestrator staged successfully, proceed to commit
+            # else: orchestrator staged successfully (a blocked outcome raises
+            # ValidationError above), proceed to commit
 
         # Capture the exact staged snapshot before the commit empties the index.
         staged_diff_summary = _staged_diff_summary(git, selected_path)
@@ -1759,62 +2905,53 @@ def git_manage(
         # Uses --numstat --ignore-cr-at-eol to avoid materialising a full unified
         # diff (which can exceed the 256 KB cap for large files).
         if stage_all:
-            _chk_all = run_process(
-                [git, "diff", "--cached", "--name-only"],
+            # Two captures (down from four): --name-status -z lists EVERY staged
+            # path (CRLF-only files have no numstat entry) with its status code;
+            # --numstat -z --ignore-cr-at-eol lists paths with real non-CRLF
+            # content changes. Non-modify codes (A/D/R/C/T) are never CRLF-only.
+            _chk_name_status = _run_git_parsed(
+                [git, "diff", "--cached", "--name-status", "-z"],
                 cwd=selected_path,
             )
-            _chk_numstat_cr = run_process(
-                [git, "diff", "--cached", "--numstat", "--ignore-cr-at-eol"],
+            _chk_numstat_cr = _run_git_parsed(
+                [git, "diff", "--cached", "--numstat", "-z", "--ignore-cr-at-eol"],
                 cwd=selected_path,
             )
-            if _chk_all.get("exit_code") == 0 and _chk_numstat_cr.get("exit_code") == 0:
-                _all_staged = {
-                    l.strip() for l in (_chk_all.get("stdout") or "").splitlines() if l.strip()
-                }
-                # Files with real non-CRLF content changes appear with non-zero counts;
-                # binary files show "-" (always a real change, never CRLF-only).
-                _real_changed: set[str] = set()
-                for _ns_line in (_chk_numstat_cr.get("stdout") or "").splitlines():
-                    _ns_parts = _ns_line.split("\t", 2)
-                    if len(_ns_parts) == 3:
-                        _ns_add, _ns_del, _ns_path = _ns_parts
-                        if _ns_add == "-" or _ns_del == "-" or _ns_add != "0" or _ns_del != "0":
-                            _real_changed.add(_ns_path.strip())
-                # Identify newly Added files (untracked → staged); they are always real
-                # changes, not CRLF-only, even if --numstat --ignore-cr-at-eol shows zero
-                # counts (which happens when the entire new file has CRLF line endings).
-                _chk_name_status = run_process(
-                    [git, "diff", "--cached", "--name-status"],
-                    cwd=selected_path,
+            if _chk_name_status.get("exit_code") == 0 and _chk_numstat_cr.get("exit_code") == 0:
+                _name_status = _parse_name_status_z(
+                    _chk_name_status.get("stdout") or ""
                 )
-                _non_modify_files: set[str] = set()
-                if _chk_name_status.get("exit_code") == 0:
-                    for _ns_line in (_chk_name_status.get("stdout") or "").splitlines():
-                        _ns_line = _ns_line.strip()
-                        if not _ns_line:
-                            continue
-                        _status_code = _ns_line[0]
-                        # Exclude Added, Deleted, Renamed, Copied, Type-changed —
-                        # only Modified files with zero numstat counts are CRLF-only candidates.
-                        if _status_code in ("A", "D", "R", "C", "T"):
-                            _parts = _ns_line.split("\t")
-                            if len(_parts) >= 2:
-                                _non_modify_files.add(_parts[-1].strip())
-                _crlf_staged = sorted((_all_staged - _real_changed) - _non_modify_files)
-                # Also exclude mode-only changes (e.g., 100755 → 100644) from CRLF-only set
+                _all_staged = {p for _c, p in _name_status if p}
+                _crlf_numstat, _ = _parse_numstat_z(
+                    _chk_numstat_cr.get("stdout") or ""
+                )
+                # Files with real non-CRLF content changes appear with non-zero
+                # counts; binary files show "-" (always a real change).
+                _real_changed: set[str] = set()
+                for _ns_path, _ns_stat in _crlf_numstat.items():
+                    _ns_m = re.match(r"(\d+) insertions\(\+\), (\d+) deletions\(-\)", _ns_stat)
+                    if _ns_m is None or _ns_m.group(1) != "0" or _ns_m.group(2) != "0":
+                        _real_changed.add(_ns_path)
+                # Only Modified files with zero numstat counts are CRLF-only
+                # candidates. Mode-only changes surface as "M" in name-status,
+                # so consult --summary's mode-change lines when available.
+                _non_modify_files = {
+                    p for code, p in _name_status
+                    if p and code[:1] in ("A", "D", "R", "C", "T")
+                }
                 _chk_summary = run_process(
                     [git, "diff", "--cached", "--summary"],
                     cwd=selected_path,
                 )
                 if _chk_summary.get("exit_code") == 0:
-                    _mode_only_files: set[str] = set()
                     for _sum_line in (_chk_summary.get("stdout") or "").splitlines():
                         if "mode change" in _sum_line.lower():
                             _sum_parts = _sum_line.strip().split()
                             if _sum_parts:
-                                _mode_only_files.add(_sum_parts[-1])
-                    if _mode_only_files:
-                        _crlf_staged = sorted(set(_crlf_staged) - _mode_only_files)
+                                _non_modify_files.add(_unquote_git_path(_sum_parts[-1]))
+                _crlf_staged = sorted(
+                    f for f in (_all_staged - _real_changed - _non_modify_files) if f
+                )
                 if _crlf_staged and not diff_reviewed:
                     # Atomic: undo staging before returning so the index is unchanged.
                     _restore = run_process([git, "restore", "--staged", "."], cwd=selected_path)
@@ -1845,65 +2982,53 @@ def git_manage(
         _ACTIVE_DIFF_MAX_RESPONSE_CHARS = 24 * 1024  # whole-response hard cap
         _DIFF_FILE_PREVIEW_LINES = 80  # per-file section line cap
         _DIFF_FILE_PREVIEW_CHARS = 2000  # per-file section char cap
-        _UNTRACKED_PREVIEW_LIMIT = 10  # max untracked files getting previews
+        # Cap on untracked-file preview CONTENT size (not count). Every untracked
+        # file gets a preview entry so it is reviewable; only the preview text is
+        # bounded, so a large untracked set never deadlocks and never blows the
+        # response budget. (_UNTRACKED_PREVIEW_LIMIT is set after _untracked_all.)
+        _UNTRACKED_PREVIEW_TOTAL_CHARS = 12 * 1024
+        # Path-scoping args used by every diff capture ([] for a bulk review).
         _name_args_base = [arg for arg in git_args if arg != "--cached"]
+        # Path-scope detection: when no `--` separator is present the whole
+        # change set is in scope, so the status snapshot must drive the name
+        # sets. When explicit paths are supplied the diff --numstat header is
+        # the authority instead (git status ignores pathspecs), which also keeps
+        # cursor-resume semantics intact.
+        _path_scoped = "--" in git_args
 
-        # Step A: Collect all changed file names (without --ignore-cr-at-eol so CRLF-only files
-        # are included). CRLF-only classification happens after Step B by comparing this set
-        # against files that actually appear in the diff output (which uses --ignore-cr-at-eol).
-        # Note: --name-only --ignore-cr-at-eol still lists CRLF-only files; only the hunk
-        # output is suppressed. So the name-only comparison approach does not work.
-        _staged_names_set: set[str] = set()
-        if mode == "both":
-            _names_all_staged_r = run_process(
-                [git, "diff", "--cached", "--name-only", *_name_args_base], cwd=selected_path
-            )
-            _names_all_unstaged_r = run_process(
-                [git, "diff", "--name-only", *_name_args_base], cwd=selected_path
-            )
-            _staged_names_set = set(
-                filter(None, (_names_all_staged_r.get("stdout") or "").splitlines())
-            )
-            _names_all_r_combined = _staged_names_set | set(
-                filter(None, (_names_all_unstaged_r.get("stdout") or "").splitlines())
-            )
-        else:
-            if mode == "staged":
-                _names_all_staged_r = run_process(
-                    [git, "diff", "--cached", "--name-only", *_name_args_base], cwd=selected_path
-                )
-                _staged_names_set = set(filter(None, (_names_all_staged_r.get("stdout") or "").splitlines()))
-                _names_all_r_combined = set(_staged_names_set)
-            else:
-                _names_all_unstaged_r = run_process(
-                    [git, "diff", "--name-only", *_name_args_base], cwd=selected_path
-                )
-                _names_all_r_combined = set(filter(None, (_names_all_unstaged_r.get("stdout") or "").splitlines()))
-
-        # Step A2: Collect untracked file names up front (before any formatting) so the
-        # untracked_files metadata is always present and untracked previews can be built
-        # regardless of how large the tracked diff is. Reused by include_status below.
+        # Step A: one porcelain v2 status snapshot (names + branch facts +
+        # untracked). This replaces the separate `diff --name-only` calls for
+        # staged/unstaged and the standalone porcelain v1 status call.
         _untracked_all: list[str] = []
-        _status_v1_stdout = ""
-        _unt_r = run_process(
-            [git, "status", "--porcelain=v1", "--untracked-files=all"],
-            cwd=selected_path,
-        )
-        if _unt_r.get("exit_code") == 0:
-            _status_v1_stdout = _unt_r.get("stdout") or ""
-            for _ln in _status_v1_stdout.splitlines():
-                if len(_ln) >= 4 and _ln[0] == "?":
-                    _untracked_all.append(_ln[3:])
+        _status_v2: dict[str, Any] = {}
+        _staged_names_set: set[str] = set()
+        _unstaged_names_set: set[str] = set()
+        if not _path_scoped:
+            _status_r = _run_git_parsed(
+                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
+                cwd=selected_path,
+            )
+            if _status_r.get("exit_code") == 0:
+                _status_v2 = _parse_status_v2_z(_status_r.get("stdout") or "")
+                _untracked_all = list(_status_v2.get("untracked") or [])
 
-        # Step B: Run the semantic diff WITH --ignore-cr-at-eol.
-        # --stat -p in a single call eliminates 2-4 separate stat subprocesses.
-        def _split_stat_and_diff(combined: str) -> tuple[str, str]:
-            lines = combined.split("\n")
-            for i, line in enumerate(lines):
-                if line.startswith("diff --git "):
-                    return "\n".join(lines[:i]).strip(), "\n".join(lines[i:])
-            return combined.strip(), ""
-
+        # Step A2: run the diff captures. Both mode="both" passes run
+        # concurrently (two subprocesses), each capturing --numstat and the patch
+        # in one call. --numstat gives unquoted FULL paths, so stat_summary keys
+        # can never be truncated to an abbreviated `--stat` form.
+        # On path-scoped pages include --raw so CRLF-only files (absent from
+        # numstat, and therefore from the hunk output) are still named and
+        # classified exactly as the old --name-only derivation did.
+        _raw_args = ["--raw", "-z"] if _path_scoped else []
+        _diff_cmd_staged = [
+            git, "diff", "--cached", *_raw_args, "--numstat", "-z", "--stat", "-p",
+            "--ignore-cr-at-eol", "--diff-filter=d", *_name_args_base,
+        ]
+        _diff_cmd_unstaged = [
+            git, "diff", *_raw_args, "--numstat", "-z", "--stat", "-p",
+            "--ignore-cr-at-eol", "--diff-filter=d", *_name_args_base,
+        ]
+        stat_map: dict[str, dict[str, str]] = {"staged": {}, "unstaged": {}}
         stat_lines: list[str] = []
         if mode == "both":
             # Capture each pass fully: a per-pass byte cap silently drops files
@@ -1911,18 +3036,31 @@ def git_manage(
             # tail of the change set (the audit's core failure mode). The
             # structure-aware budgeter below is the single truncation authority.
             _half_max = _diff_max_bytes
-            staged = run_process(
-                [git, "diff", "--cached", "--stat", "-p", "--ignore-cr-at-eol", "--diff-filter=d", *_name_args_base],
-                cwd=selected_path,
-                max_output_bytes=_half_max,
+            # Capture the caller's context (workspace root + routed timeout) on
+            # this thread; pool threads start with an empty context, so copying
+            # it inside the worker would lose the context-local workspace root.
+            _caller_context = contextvars.copy_context()
+
+            def _run_capture(cmd: list[str]) -> dict:
+                return _caller_context.copy().run(
+                    run_process, cmd, cwd=selected_path, max_output_bytes=_half_max
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as _pool:
+                _fut_staged = _pool.submit(_run_capture, _diff_cmd_staged)
+                _fut_unstaged = _pool.submit(_run_capture, _diff_cmd_unstaged)
+                staged = _fut_staged.result()
+                unstaged = _fut_unstaged.result()
+            _staged_raw = staged.get("stdout") or ""
+            _unstaged_raw = unstaged.get("stdout") or ""
+            _staged_ns, _staged_stat, _staged_diff = _parse_combined_diff_capture(
+                _staged_raw
             )
-            unstaged = run_process(
-                [git, "diff", "--stat", "-p", "--ignore-cr-at-eol", "--diff-filter=d", *_name_args_base],
-                cwd=selected_path,
-                max_output_bytes=_half_max,
+            _unstaged_ns, _unstaged_stat, _unstaged_diff = _parse_combined_diff_capture(
+                _unstaged_raw
             )
-            _staged_stat, _staged_diff = _split_stat_and_diff(staged.get("stdout") or "")
-            _unstaged_stat, _unstaged_diff = _split_stat_and_diff(unstaged.get("stdout") or "")
+            stat_map["staged"] = _staged_ns
+            stat_map["unstaged"] = _unstaged_ns
             result: dict = {
                 "stdout": _staged_diff + _unstaged_diff,
                 "stderr": staged.get("stderr", "") + unstaged.get("stderr", ""),
@@ -1934,20 +3072,74 @@ def git_manage(
             if _unstaged_stat:
                 stat_lines.append("unstaged:\n" + _unstaged_stat)
         else:
+            _single_cmd = _diff_cmd_staged if mode == "staged" else _diff_cmd_unstaged
             result = run_process(
-                [git, action, "--stat", "-p", "--ignore-cr-at-eol", "--diff-filter=d", *git_args],
+                _single_cmd,
                 cwd=selected_path,
                 max_output_bytes=_diff_max_bytes,
             )
-            _extracted_stat, _extracted_diff = _split_stat_and_diff(result.get("stdout") or "")
+            _single_raw = result.get("stdout") or ""
+            _single_ns, _extracted_stat, _extracted_diff = _parse_combined_diff_capture(
+                _single_raw
+            )
+            if mode == "staged":
+                _staged_raw, _unstaged_raw = _single_raw, ""
+            else:
+                _staged_raw, _unstaged_raw = "", _single_raw
+            stat_map["staged" if mode == "staged" else "unstaged"] = _single_ns
             result["stdout"] = _extracted_diff
             if _extracted_stat:
                 stat_lines.append(_extracted_stat)
+
+        # Derive staged/unstaged name sets. Bulk (unscoped) reviews use the
+        # status snapshot; path-scoped/cursor reviews use the raw record list
+        # (numstat omits CRLF-only files) so only the requested files are
+        # considered while every in-scope file remains reviewable.
+        if _path_scoped:
+            _staged_names_set = set(_parse_raw_paths_z(_staged_raw))
+            _unstaged_names_set = set(_parse_raw_paths_z(_unstaged_raw))
+        else:
+            _staged_names_set = set(_status_v2.get("staged") or ())
+            _unstaged_names_set = set(_status_v2.get("unstaged") or ())
+        if mode == "both":
+            _names_all_r_combined = _staged_names_set | _unstaged_names_set
+        elif mode == "staged":
+            _names_all_r_combined = set(_staged_names_set)
+        else:
+            _names_all_r_combined = set(_unstaged_names_set)
+
+        # Every untracked file gets a preview entry; only total preview CONTENT is
+        # budgeted (see _UNTRACKED_PREVIEW_TOTAL_CHARS) so a large untracked set
+        # never deadlocks the review gate.
+        _UNTRACKED_PREVIEW_LIMIT = len(_untracked_all) + 1
+
         result = _route_failure_to_stderr(result)
         result["mode"] = mode
 
         unified_diff = (result.get("stdout") or "").replace("\r\n", "\n").replace("\r", "")
         result["stdout"] = unified_diff
+
+        # --- Adaptive digest review (large change sets) --------------------
+        # Full-diff pagination is unbounded: every page grows conversation
+        # history while the review gate demands exhausting it. When the whole
+        # unified diff exceeds the response budget, replace exhaustive review
+        # with ONE complete deterministic digest (every file: path, stat, state,
+        # hunk headers) plus a host-side risk audit that reports the exact risky
+        # lines. Runs only for a whole-change-set (unscoped) review and reuses
+        # the capture already taken above — no extra git calls.
+        if (
+            not diff_paths
+            and not (isinstance(diff_cursor, dict) and diff_cursor.get("path"))
+            and not _path_scoped
+            and len(unified_diff) > 24 * 1024
+        ):
+            return _build_diff_digest(
+                git=git,
+                repo_root=selected_path,
+                mode=mode or "unstaged",
+                unified_diff=unified_diff,
+                include_status=bool(include_status),
+            )
 
         # --- CRLF-only detection: replace pure line-ending churn with compact notices ---
         def _split_diff_into_file_sections(raw: str) -> list[tuple[str, str]]:
@@ -1958,8 +3150,7 @@ def git_manage(
                 if _dl.startswith("diff --git "):
                     if current_path is not None:
                         sections.append((current_path, "".join(current_lines)))
-                    _dparts = _dl.split(" b/", 1)
-                    current_path = _dparts[1].rstrip() if len(_dparts) == 2 else _dl.strip()
+                    current_path = _path_from_diff_header(_dl) or _dl.strip()
                     current_lines = [_dl]
                 elif current_path is not None:
                     current_lines.append(_dl)
@@ -1996,15 +3187,14 @@ def git_manage(
                     return False
             return [_a.rstrip("\r") for _a in adds] == dels
 
-        # Build a stat info lookup: file path → "+N -N" string from --stat output
+        # Stat lookup from --numstat (full, unquoted paths — no abbreviated
+        # `--stat` keys that can mismatch the file sections). Staged stats win
+        # when a path is both staged and has further unstaged edits.
         _stat_info_map: dict[str, str] = {}
-        for _st in stat_lines:
-            for _stl in _st.splitlines():
-                if "|" in _stl:
-                    _sp, _si = _stl.split("|", 1)
-                    _skey = _sp.strip()
-                    if _skey:
-                        _stat_info_map[_skey] = _si.strip()
+        for _group in ("unstaged", "staged"):
+            for _p, _s in stat_map[_group].items():
+                if _s and _p in _names_all_r_combined:
+                    _stat_info_map[_p] = _s
 
         # Build section map from the diff output (which suppressed CRLF-only hunks via
         # --ignore-cr-at-eol). Files absent from the diff but present in the name-only
@@ -2033,7 +3223,7 @@ def git_manage(
         _rename_args: list[str] = []
         if mode in ("staged", "both"):
             _rename_args.append("--cached")
-        _rename_r = run_process(
+        _rename_r = _run_git_parsed(
             [git, "diff", *_rename_args, "--diff-filter=R", "--name-status"],
             cwd=selected_path,
         )
@@ -2068,6 +3258,36 @@ def git_manage(
             [(p, t) for p, t in _all_sections if p in _requested]
             if _requested else _all_sections
         )
+        # Untracked files have no git diff; when explicitly requested, synthesize
+        # a full-content section so they can be reviewed (and paginated) exactly
+        # like tracked files.
+        _untracked_set = set(_untracked_all)
+        if _requested and (_requested & _untracked_set):
+            _sec_paths_now = {p for p, _ in _sections_iter}
+            for _upath in sorted(_requested & _untracked_set):
+                if _upath in _sec_paths_now:
+                    continue
+                try:
+                    _ufull = Path(selected_path) / _upath
+                    if not _ufull.is_file():
+                        continue
+                    _ubytes = _ufull.read_bytes()
+                    if b"\x00" in _ubytes[:8192]:
+                        _text = (
+                            f"diff --git a/{_upath} b/{_upath}\n"
+                            f"Binary untracked file added ({len(_ubytes)} bytes).\n"
+                        )
+                    else:
+                        _ulines = _ubytes.decode("utf-8", errors="replace").splitlines()
+                        _body = "".join(f"+{ln}\n" for ln in _ulines)
+                        _text = (
+                            f"diff --git a/{_upath} b/{_upath}\n"
+                            f"new file mode 100644\n--- /dev/null\n+++ b/{_upath}\n"
+                            f"@@ -0,0 +1,{len(_ulines)} @@\n" + _body
+                        )
+                    _sections_iter.append((_upath, _text))
+                except OSError:
+                    continue
         _crlf_notice_block = ""
         if _crlf_only_files:
             for _fpath in _crlf_only_files:
@@ -2075,7 +3295,11 @@ def git_manage(
                 _stat_part = f" ({_sinfo})" if _sinfo else ""
                 _crlf_notice_block += f"{_fpath}: line-ending/whitespace-only diff omitted{_stat_part}\n"
         _stat_header = ""
-        if stat_lines:
+        # On a diff_paths-scoped page omit the stat header: it repeats every
+        # changed path and, on a large change set, consumes the whole body budget
+        # (starving the very files being reviewed). Files are enumerated in the
+        # structured `files`/`next_diff_paths` fields instead.
+        if stat_lines and not _requested:
             _stat_header = (
                 "=== diff --stat ===\n"
                 + "\n".join(stat_lines)
@@ -2093,36 +3317,98 @@ def git_manage(
             if _multi_file else _stdout_budget
         )
         _explicit_preview_paths: list[str] = []
-        for _sec_path, _sec_text in _sections_iter:
-            _sec_lines = _sec_text.count("\n")
-            if len(_sec_text) <= _per_file_budget and _sec_lines <= _DIFF_FILE_PREVIEW_LINES:
-                _capped = _sec_text
-            else:
-                # Emit a bounded preview rather than dropping the file entirely.
-                _preview_lines = _sec_text.splitlines(keepends=True)[:_DIFF_FILE_PREVIEW_LINES]
-                _preview = "".join(_preview_lines)
-                if len(_preview) > _per_file_budget:
-                    _preview = _preview[:_per_file_budget].rsplit("\n", 1)[0] + "\n"
-                _extra_lines = max(0, _sec_lines - _DIFF_FILE_PREVIEW_LINES)
-                _marker = (
-                    f"... [+{_extra_lines} more lines — use diff_paths=['{_sec_path}']]\n"
-                    if _extra_lines > 0 else ""
+        # --- Deterministic pagination -----------------------------------
+        # On ANY diff (bulk or explicit diff_paths), continue from the previous
+        # page so arbitrarily large change sets can be fully reviewed in bounded
+        # batches instead of being silently truncated. A single oversized file
+        # continues mid-body via diff_cursor (offset into its canonical section).
+        _resume_path: str | None = None
+        _resume_offset = 0
+        if isinstance(diff_cursor, dict):
+            _rp = diff_cursor.get("path")
+            if isinstance(_rp, str):
+                _resume_path = _rp
+                try:
+                    _resume_offset = max(0, int(diff_cursor.get("offset") or 0))
+                except (TypeError, ValueError):
+                    _resume_offset = 0
+        _start_idx = 0
+        if _resume_path:
+            # The resume file must be emitted even when the caller supplied a
+            # diff_paths list that excludes it, so cursor continuation works
+            # across pages without re-listing the whole change set.
+            _sec_paths_sorted = [p for p, _ in _sections_iter]
+            if _resume_path in _sec_paths_sorted:
+                _start_idx = _sec_paths_sorted.index(_resume_path)
+                _sections_iter = _sections_iter[_start_idx:]
+            elif _resume_path in {p for p, _ in _all_sections}:
+                _resume_sec = next((s for s in _all_sections if s[0] == _resume_path), None)
+                _rest = [(p, t) for p, t in _sections_iter if p != _resume_path]
+                _sections_iter = (
+                    ([_resume_sec] + _rest) if _resume_sec is not None else _rest
                 )
-                _capped = _preview + _marker
+        _next_paths: list[str] = []
+        _next_cursor: dict | None = None
+        _path_shas: dict[str, str] = {}
+        # Paths whose complete canonical content was delivered in THIS page
+        # (including a resumed file's tail). Tracked explicitly so completeness
+        # does not depend on re-parsing the emitted stdout.
+        _page_complete: set[str] = set()
+        _deferred_whole: list[str] = []
+        for _i, (_sec_path, _sec_text) in enumerate(_sections_iter):
+            _sec_lines = _sec_text.count("\n")
+            _is_resume = _resume_path == _sec_path and _resume_offset > 0
+            _piece = (
+                f"diff --git a/{_sec_path} b/{_sec_path}\n" + _sec_text[_resume_offset:]
+                if _is_resume else _sec_text
+            )
+            _remaining = _stdout_budget - _cumulative
+            _fits = len(_piece) + 200 <= _remaining
+            _oversized_solo = not _is_resume and len(_piece) + 200 > _ACTIVE_DIFF_MAX_RESPONSE_CHARS
+            if _fits:
+                # Whole section fits this page.
+                _budgeted_sections.append((_sec_path, _piece))
+                _cumulative += len(_piece)
+                _page_complete.add(_sec_path)
+                continue
+            if _is_resume or _oversized_solo:
+                # A resumed tail that does not fit, or a file that alone exceeds
+                # the response cap: emit a bounded chunk and continue via cursor.
+                _cut = _piece.rfind("\n", 0, max(0, _remaining - 200))
+                if _cut <= 0:
+                    _cut = max(0, _remaining - 200)
+                    _unit = "char"
+                else:
+                    _cut = _cut + 1
+                    _unit = "line"
+                _chunk = _piece[:_cut]
+                _abs_offset = (_resume_offset + _cut) if _is_resume else _cut
+                _next_cursor = {"path": _sec_path, "offset": _abs_offset, "unit": _unit, "mode": mode}
+                _chunk += (
+                    f"\n... [file continues at char {_abs_offset} of {len(_sec_text)} — "
+                    f"pass diff_cursor back to continue]\n"
+                )
+                _budgeted_sections.append((_sec_path, _chunk))
+                _cumulative += len(_chunk)
                 _shortened.append(_sec_path)
-                # An explicit diff_paths review delivered a bounded excerpt of a
-                # REQUESTED file: that counts as a deliberate review. Bulk-diff
-                # previews (not explicitly requested) remain unreviewed.
                 if _requested and _sec_path in _requested:
                     _explicit_preview_paths.append(_sec_path)
-            if _cumulative + len(_capped) > _stdout_budget:
-                # Response budget exhausted (only with an extreme file count):
-                # remaining files stay visible via tracked_files/stat_summary.
                 break
-            _cumulative += len(_capped)
-            _budgeted_sections.append((_sec_path, _capped))
+            # A normal section that does not fit: leave it (and the rest) whole
+            # for a later page instead of cutting it.
+            _deferred_whole = [p for p, _ in _sections_iter[_i:]]
+            break
         _omitted_budget: list[str] = []
         _budgeted_paths = {p for p, _ in _budgeted_sections}
+        # Remaining sections in THIS call's scope that the page did not emit are
+        # offered on the next page. Scope is the current `_sections_iter` (which
+        # already starts at the cursor when resuming) — never the whole change
+        # set, or completing the last cursor file would re-list earlier files.
+        _cursor_path = _next_cursor["path"] if _next_cursor else None
+        _next_paths = sorted(
+            p for p, _ in _sections_iter
+            if p not in _budgeted_paths and p != _cursor_path
+        )[:64]
         _omitted_budget = [
             f for f in sorted(_names_all_r_combined)
             if f not in _budgeted_paths
@@ -2132,6 +3418,21 @@ def git_manage(
         _budgeted_diff = _stat_header + "".join(text for _, text in _budgeted_sections)
         if _crlf_notice_block:
             _budgeted_diff = _crlf_notice_block + _budgeted_diff
+        # Untracked files have no git diff. When include_status is off there are
+        # no previews, so advertise them for review (otherwise they would never
+        # be reviewable and the gate would deadlock). With include_status=True the
+        # previews below are the review channel.
+        if _untracked_all and not include_status:
+            _pending_untracked = sorted(
+                set(_untracked_all) - set(_budgeted_paths) - set(_page_complete)
+            )
+            if _pending_untracked:
+                _next_paths = sorted(set(_next_paths) | set(_pending_untracked))[:64]
+            _budgeted_diff += "".join(
+                f"diff --git a/{_u} b/{_u}\n(untracked new file — inspect via diff_paths['{_u}'] "
+                f"or include_status preview)\n"
+                for _u in _pending_untracked
+            )
         result["stdout"] = _budgeted_diff
         # A file shortened to a bounded preview in a BULK diff was not fully
         # presented — treat it as truncated for the contract (the commit gate
@@ -2177,94 +3478,194 @@ def git_manage(
         )
         result["truncation"] = {
             "budget_chars": _ACTIVE_DIFF_MAX_RESPONSE_CHARS,
-            "omitted_files": _absent,
             "shortened_files": _shortened_unreviewed,
         }
         result["response_budgeted"] = True
 
-        # Structured metadata (always preserved, exempt from output caps).
-        result["tracked_files"] = sorted(_names_all_r_combined)
-        result["stat_summary"] = [
-            {"path": f, "stat": _stat_info_map.get(f, ""), "staged": f in _staged_names_set}
-            for f in sorted(_names_all_r_combined)
-        ]
-        result["untracked_files"] = list(_untracked_all)
+        # Structured metadata. On a diff_paths-scoped page (pagination) omit the
+        # bulk file lists: they repeat the whole change set on every page, waste
+        # the response budget, and duplicate next_diff_paths. Files being resumed
+        # are already enumerated there.
+        # A single canonical `files` list (built below) is the ONLY per-path
+        # listing. The former tracked_files/stat_summary/untracked_files/
+        # omitted_files arrays repeated every changed path in several fields —
+        # several thousand wasted tokens on a large change set.
+        result.pop("tracked_files", None)
+        result.pop("stat_summary", None)
+        result.pop("untracked_files", None)
 
-        # Record visible paths in the per-session review ledger (with blob SHAs for
-        # staleness detection: if a file is modified after review the SHA changes).
+        # --- Review-ledger recording -------------------------------------
+        # SAFETY INVARIANT: a file is marked fully reviewed only when its whole
+        # section was emitted (not shortened by the per-file budget, not absent,
+        # and not trimmed by the final response cap below). Previewed/omitted
+        # paths are recorded but never count as complete. Recording must be
+        # computed here — BEFORE the final cap — but the cap then *downgrades*
+        # (never upgrades) any file it cut, so no cut section can look complete.
+        # Risk audit: the SAME content rules add/commit enforce, so diff shows
+        # exactly which paths staging would block (and the offending lines).
+        _risk_sections = _split_diff_sections(unified_diff)
+        _risk_untracked = {
+            u for u in _untracked_all if not _requested or u in _requested
+        }
+        _normal_risks = _audit_digest_risks(
+            repo_root=selected_path,
+            changed_paths=sorted(set(_risk_sections) | _risk_untracked),
+            sections_by_path=_risk_sections,
+            stat_info_map={},
+            untracked=_risk_untracked,
+            deleted=set(),
+            crlf_only=set(),
+        )
+        _normal_risks = {
+            p: info for p, info in _normal_risks.items()
+            if set(info.get("reasons") or ()) - {"binary"}
+        }
+        if _normal_risks:
+            result["risk"] = _risk_map(_normal_risks)
+        _head_now = _head_sha(git, selected_path)
         _session_id = str(support.SESSION_ID or "")
-        if _session_id and _visible_paths:
+        _ledger_obj = None
+        _path_shas: dict[str, str] = {}
+        if _session_id:
             from .review_ledger import get_review_ledger
             _ledger_obj = get_review_ledger(_session_id)
-            _path_shas: dict[str, str] = {}
-            _ls_r = run_process(
-                [git, "ls-files", "--stage", "--"] + sorted(_visible_paths),
-                cwd=selected_path,
+            _sha_targets = sorted(
+                set(_visible_paths)
+                | ({f for f in _names_all_r_combined} if _requested else set())
             )
-            if _ls_r.get("exit_code") == 0:
-                for _ls_line in (_ls_r.get("stdout") or "").splitlines():
-                    _ls_parts = _ls_line.split("\t", 1)
-                    if len(_ls_parts) == 2:
-                        _sha_parts = _ls_parts[0].split()
-                        if len(_sha_parts) >= 2:
-                            _path_shas[_ls_parts[1].strip()] = _sha_parts[1]
-            _ledger_obj.record_diff(_visible_paths, shas=_path_shas)
-            if _explicit_preview_paths:
-                # A bounded excerpt of a file explicitly requested via diff_paths
-                # is a deliberate review — do not hold the commit hostage to it.
-                _ledger_obj.record_previewed(_explicit_preview_paths)
-            _omitted_tracked = [f for f in _absent if f not in set(_untracked_all)]
-            _omitted_untracked = [f for f in _absent if f in set(_untracked_all)]
+            # For unstaged/both reviews, the reviewed content is the WORKTREE,
+            # not the index. Record the worktree blob SHA so a post-review edit
+            # (which does not change the index blob until staging) is detected as
+            # stale at the commit gate. Deleted paths get the shared sentinel.
+            if _sha_targets:
+                _path_shas = _path_blob_shas(
+                    git,
+                    selected_path,
+                    _sha_targets,
+                    worktree=mode in ("unstaged", "both"),
+                )
+            # Complete = every requested (or all changed) tracked path whose whole
+            # section is present in the budgeted stdout and was not shortened.
+            _scope = _requested or set(_names_all_r_combined)
+            _short_set = set(_shortened)
+            _complete_paths = {
+                f for f in (_page_complete | _visible_paths)
+                if f not in _short_set
+                and (f in _budgeted_paths or f in _page_complete)
+                and (not _requested or f in _requested or f == _resume_path)
+                and f not in set(_crlf_only_files)
+            }
+            # Lock the exact emitted text for the cap-downgrade step below.
+            result["_review_complete_paths"] = sorted(_complete_paths)
+            _omitted_tracked = [
+                f for f in _scope
+                if f not in _complete_paths
+                and f not in set(_untracked_all)
+                and f not in set(_crlf_only_files)
+            ]
+            _omitted_untracked = [
+                f for f in _scope if f in set(_untracked_all) and f not in _complete_paths
+            ]
+            # `_crlf_only_files` are acknowledged as complete (their churn is
+            # summarized explicitly) provided they were in scope.
+            _crlf_complete = [f for f in _crlf_only_files if not _requested or f in _requested]
+            if _complete_paths:
+                _ledger_obj.record_fully_reviewed(
+                    _complete_paths, shas=_path_shas, head=_head_now
+                )
+            if _crlf_complete:
+                _ledger_obj.record_fully_reviewed(
+                    _crlf_complete, shas=_path_shas, head=_head_now
+                )
+            if _normal_risks:
+                _risk_shas = _path_blob_shas(
+                    git,
+                    selected_path,
+                    sorted(_normal_risks),
+                    worktree=mode in ("unstaged", "both"),
+                )
+                _ledger_obj.record_risks(_normal_risks, shas=_risk_shas, head=_head_now)
+            # A bounded excerpt of a requested file is NOT review (full diffs are
+            # required for tracked files); the caller must page to completion via
+            # diff_cursor. Deliberately do not record a preview verdict here.
             if _omitted_tracked:
                 _ledger_obj.record_omitted(_omitted_tracked, "truncated")
             if _omitted_untracked:
                 _ledger_obj.record_omitted(_omitted_untracked, "untracked")
+            # A targeted diff_paths look at a digest-flagged risky file IS the
+            # inspection the digest asked for: accept it without requiring
+            # whole-file pagination (recorded AFTER the omission above so it is
+            # not immediately re-omitted).
+            _digest_risky_now = set(_ledger_obj.digest_risky())
+            if _requested and _digest_risky_now:
+                # Digest-risk clearance is independent of unified-diff
+                # pagination: a bounded look (even of a shortened oversized
+                # file) at an explicitly requested digest-risky path resolves
+                # the host-flagged whole-file risk.
+                _targeted_cover = {
+                    f
+                    for f in _requested
+                    if f in _digest_risky_now
+                    and f not in set(_crlf_only_files)
+                }
+                if _targeted_cover:
+                    _targeted_shas = _path_blob_shas(
+                        git,
+                        selected_path,
+                        sorted(_targeted_cover),
+                        worktree=mode in ("unstaged", "both"),
+                    )
+                    _ledger_obj.record_digest_reviewed(
+                        _targeted_cover, shas=_targeted_shas, head=_head_now
+                    )
+                    _ledger_obj.clear_digest_risky(_targeted_cover)
 
         if result.get("stdout_truncated") or _absent:
             result["truncated_files_hint"] = (
-                "Diff output was budgeted. "
-                "The stat_summary field lists all changed files. "
-                "Inspect ALL truncated_files in a SINGLE call: "
-                "diff_paths=[<list all truncated file paths here>]. "
-                "Do not issue one call per file."
+                "Diff output is paginated. Continue with next_diff_paths (whole files) "
+                "and/or diff_cursor (the tail of an oversized file) until review_complete "
+                "is true; then commit. Never commit with truncated_files or a live "
+                "next_diff_paths/diff_cursor."
             )
-        if include_status:
+        if include_status and not _requested and not _path_scoped:
+            # Reuse the single porcelain v2 snapshot captured in Step A. With
+            # path-scoped pagination calls, status would be unavailable and the
+            # structured file lists are deliberately omitted anyway.
             try:
-                _sv2 = run_process(
-                    [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-                    cwd=selected_path,
-                )
-                if _status_v1_stdout and _sv2.get("exit_code") == 0:
-                    _staged: list[str] = []
-                    _modified: list[str] = []
-                    _deleted: list[str] = []
-                    _untracked: list[str] = []
-                    for _ln in _status_v1_stdout.splitlines():
-                        if len(_ln) >= 4:
-                            _ix, _wt, _p = _ln[0], _ln[1], _ln[3:]
-                            if _ix not in (" ", "?"):
-                                _staged.append(_p)
-                            if "D" in (_ix, _wt):
-                                _deleted.append(_p)
-                            elif _wt not in (" ", "?"):
-                                _modified.append(_p)
-                            if _ix == "?":
-                                _untracked.append(_p)
-                    _br, _hd, _ah, _bh = _parse_git_branch_facts(
-                        _sv2.get("stdout", ""), None, None, None, None
+                if _status_v2:
+                    _staged = sorted(_status_v2.get("staged") or ())
+                    _deleted_set = set(_status_v2.get("deleted") or ())
+                    # `modified` is the full non-deletion changed set (staged and
+                    # unstaged), so it never under-reports against the
+                    # porcelain snapshot and never mislabels a deletion.
+                    _modified = sorted(
+                        (set(_status_v2.get("unstaged") or ()) | set(_staged))
+                        - _deleted_set
                     )
+                    _deleted = sorted(_deleted_set)
+                    _untracked = list(_status_v2.get("untracked") or [])
                     _status_payload = {
-                        "branch": _br,
-                        "ahead": _ah,
-                        "behind": _bh,
+                        "branch": _status_v2.get("branch"),
+                        "ahead": _status_v2.get("ahead"),
+                        "behind": _status_v2.get("behind"),
                         "staged": _staged,
                         "modified": _modified,
                         "deleted": _deleted,
                         "untracked_files": _untracked,
                     }
-                    result["status"] = _status_payload
+                    # `files` is the single per-file view; status carries counts
+                    # and branch facts only (never a second copy of every path).
+                    result["status"] = {
+                        "branch": _status_payload["branch"],
+                        "ahead": _status_payload["ahead"],
+                        "behind": _status_payload["behind"],
+                        "staged_count": len(_staged),
+                        "modified_count": len(_modified),
+                        "deleted_count": len(_deleted),
+                        "untracked_count": len(_untracked),
+                    }
                     result["git_state"] = _derive_git_state(
-                        {**_status_payload, "head": _hd},
+                        {**_status_payload, "head": _status_v2.get("head")},
                         _git_state_now_iso(),
                         None,
                         action="diff",
@@ -2275,50 +3676,81 @@ def git_manage(
         # --- Untracked file previews (include_status only) ---
         # Bounded previews give the model enough information to review untracked
         # files without ever reading them fully into the diff budget.
-        if include_status and _untracked_all:
+        if include_status and _untracked_all and not _requested:
             _previews: list[dict] = []
+            _preview_chars_used = 0
             for _upath in _untracked_all[:_UNTRACKED_PREVIEW_LIMIT]:
                 try:
                     _ufull = Path(selected_path) / _upath
                     if not _ufull.is_file():
                         continue
+                    _utotal = _ufull.stat().st_size
+                    if _preview_chars_used >= _UNTRACKED_PREVIEW_TOTAL_CHARS:
+                        # Content budget spent: still list the file (so it is
+                        # visible) but defer its preview to a diff_paths review.
+                        _previews.append({
+                            "path": _upath, "lines_total": None, "preview": "",
+                            "truncated": True,
+                        })
+                        continue
                     _uhead = _ufull.open("rb").read(8192)
                     if b"\x00" in _uhead:
-                        _previews.append({"path": _upath, "binary": True, "bytes": _ufull.stat().st_size})
+                        _previews.append({"path": _upath, "binary": True, "bytes": _utotal})
+                        _preview_chars_used += 32
                         continue
                     _utext = _uhead.decode("utf-8", errors="replace")
                     _ulines = _utext.splitlines()
-                    _utotal = _ufull.stat().st_size
-                    try:
-                        _uline_count = sum(1 for _ in _ufull.open("rb"))
-                    except OSError:
-                        _uline_count = len(_ulines)
+                    # Line count from the bounded head only — never a second
+                    # full-file read. For files larger than the head the total
+                    # is deferred to the diff_paths/cursor review channel.
+                    _uline_count = len(_ulines) if _utotal <= 8192 else None
                     _uprev = "\n".join(_ulines[:_DIFF_FILE_PREVIEW_LINES])
                     if len(_uprev) > _DIFF_FILE_PREVIEW_CHARS:
                         _uprev = _uprev[:_DIFF_FILE_PREVIEW_CHARS]
+                    _preview_chars_used += len(_uprev)
                     _previews.append({
                         "path": _upath,
                         "lines_total": _uline_count,
                         "preview": _uprev,
-                        "truncated": _uline_count > _DIFF_FILE_PREVIEW_LINES or _utotal > 8192 or len(_uprev) < len("\n".join(_ulines)),
+                        "truncated": (
+                            _utotal > 8192
+                            or (_uline_count or 0) > _DIFF_FILE_PREVIEW_LINES
+                            or len(_uprev) < len("\n".join(_ulines))
+                        ),
                     })
                 except OSError as _uerr:
                     _previews.append({"path": _upath, "preview_error": str(_uerr)})
             if _previews:
                 result["untracked_previews"] = _previews
-            # Untracked files never appear in `git diff`, so the preview IS their
-            # review. Mark complete previews reviewed and clear any prior omission
-            # so a stage_all commit can proceed after the model has seen them.
-            # Files beyond the preview limit or whose preview errored stay pending.
-            _reviewed_untracked = [
-                _p["path"] for _p in _previews
-                if "path" in _p and "preview_error" not in _p
-            ]
-            if _reviewed_untracked:
-                _session_id = str(support.SESSION_ID or "")
-                if _session_id:
-                    from .review_ledger import get_review_ledger
-                    get_review_ledger(_session_id).record_previewed(_reviewed_untracked)
+            # Untracked files never appear in `git diff`, so a COMPLETE (not
+            # truncated) preview IS their review. Truncated previews and files
+            # beyond the preview limit stay omitted so they cannot silently pass
+            # the gate. Review policy: full diffs are required for tracked files;
+            # a bounded preview is acceptable for untracked files.
+            _session_id = str(support.SESSION_ID or "")
+            if _session_id:
+                from .review_ledger import get_review_ledger
+                _ledger_u = get_review_ledger(_session_id)
+                _complete_untracked = [
+                    _p["path"] for _p in _previews
+                    if "path" in _p and "preview_error" not in _p
+                    and not _p.get("truncated")
+                ]
+                _truncated_untracked = [
+                    _p["path"] for _p in _previews
+                    if "path" in _p and ("preview_error" in _p or _p.get("truncated"))
+                ]
+                if _complete_untracked:
+                    _ledger_u.record_fully_reviewed(_complete_untracked, head=_head_now)
+                if _truncated_untracked:
+                    _ledger_u.record_omitted(_truncated_untracked, "untracked")
+                # Untracked files past the preview limit were never shown.
+                _over_limit = [
+                    _p for _p in _untracked_all[_UNTRACKED_PREVIEW_LIMIT:]
+                    if _p not in set(_complete_untracked) | set(_truncated_untracked)
+                ]
+                if _over_limit:
+                    _ledger_u.record_omitted(_over_limit, "untracked")
 
         # --- Final whole-response hard cap (24 KB) ---
         # Only stdout/stderr (the bulk payloads) may be sliced to fit. Structured
@@ -2329,7 +3761,12 @@ def git_manage(
             _resp_size = len(json.dumps(result, ensure_ascii=False))
         except (TypeError, ValueError):
             _resp_size = len(str(result))
-        if _resp_size > _ACTIVE_DIFF_MAX_RESPONSE_CHARS:
+        # Metadata (tracked_files/stat_summary/status/git_state) can exceed the
+        # body budget on a large change set. That overflow is handled by
+        # PAGINATION (next_diff_paths/diff_cursor), not by slicing file bodies —
+        # so only enforce the whole-response cap when this is the final page.
+        _pagination_pending = bool(_next_paths or _next_cursor)
+        if _resp_size > _ACTIVE_DIFF_MAX_RESPONSE_CHARS and not _pagination_pending:
             _over = _resp_size - _ACTIVE_DIFF_MAX_RESPONSE_CHARS
             _stdout_now = result.get("stdout") or ""
             if len(_stdout_now) > _over:
@@ -2342,11 +3779,189 @@ def git_manage(
                 result["stdout"] = result["stdout"][: _ACTIVE_DIFF_MAX_RESPONSE_CHARS // 2]
             result["stdout_truncated"] = True
             result["response_truncated"] = True
+            # The cut may have removed whole file sections. A path survives only
+            # if its ENTIRE budgeted section text is still present in the final
+            # stdout. Any path that no longer appears is added to truncated_files
+            # and downgraded in the ledger so the review contract never lies.
+            _final_stdout_capped = result.get("stdout") or ""
+            _budgeted_text_by_path = {p: t for p, t in _budgeted_sections}
+            _previously_complete = list(result.get("_review_complete_paths") or [])
+            _newly_cut = [
+                p for p in _previously_complete
+                if p not in set(_crlf_only_files)
+                and (
+                    _budgeted_text_by_path.get(p) is None
+                    or _budgeted_text_by_path[p] not in _final_stdout_capped
+                )
+            ]
             _absent = sorted(
                 set(result.get("truncated_files", []))
                 | set(_absent if isinstance(_absent, list) else ())
+                | set(_newly_cut)
             )
             result["truncated_files"] = _absent
+            result.pop("_review_complete_paths", None)
+            if _session_id and _newly_cut:
+                from .review_ledger import get_review_ledger
+                get_review_ledger(_session_id).force_omit(_newly_cut, "truncated")
+                # Keep the truncation metadata consistent with the final cut.
+                _trunc_meta = result.get("truncation")
+                if isinstance(_trunc_meta, dict):
+                    _trunc_meta["shortened_files"] = sorted(
+                        set(_trunc_meta.get("shortened_files") or []) | set(_newly_cut)
+                    )
+        result.pop("_review_complete_paths", None)
+        # Keep truncated_files truthful: a path completed on THIS call or a prior
+        # page is not truncated even if it was deferred mid-page. Drop any path
+        # the ledger now considers complete.
+        if _session_id:
+            from .review_ledger import get_review_ledger
+            _final_ledger = get_review_ledger(_session_id)
+            _scope_final = sorted(_requested) if _requested else sorted(_names_all_r_combined)
+            _complete_now = {
+                p for p in _scope_final if _final_ledger.is_fully_reviewed(p)
+            }
+            if _complete_now:
+                _tf = set(result.get("truncated_files") or []) - _complete_now
+                if _tf:
+                    result["truncated_files"] = sorted(_tf)
+                else:
+                    result.pop("truncated_files", None)
+        # --- Canonical per-file view (single source of truth) --------------
+        # Every file in this call's scope with its diff state and review verdict.
+        # Derived from the SAME page/budget/ledger data used by the fields above.
+        # `tracked_files`/`stat_summary` stay on bulk (non-requested) pages for
+        # backward compatibility, but `files` is the one structured list callers
+        # should consume. Kept compact: state and verdict are short enums.
+        _rename_dests: set[str] = set()
+        for _rline in result.get("renames") or []:
+            _parts = str(_rline).split("\t")
+            _dest = _parts[-1].strip() if _parts else ""
+            if not _dest and " -> " in str(_rline):
+                _dest = str(_rline).rsplit(" -> ", 1)[-1].strip()
+            if _dest:
+                _rename_dests.add(_dest)
+        # Deletions come from the porcelain snapshot only. Inspecting section
+        # text for "deleted file mode" mislabels a MODIFIED file whose content
+        # contains that string (e.g. this tool's own source), and
+        # --diff-filter=d already excludes real deletions from the sections.
+        _deleted_files: set[str] = set(_status_v2.get("deleted") or ())
+        _shortened_set = set(_shortened)
+        _absent_set = set(_absent) | set(result.get("truncated_files") or [])
+        _crlf_set = set(_crlf_only_files)
+        _untracked_all_set = set(_untracked_all)
+        _preview_by_path = {
+            str(_preview.get("path")): _preview
+            for _preview in (result.get("untracked_previews") or [])
+            if isinstance(_preview, dict) and _preview.get("path")
+        }
+        _ledger_view = None
+        if _session_id:
+            from .review_ledger import get_review_ledger
+            _ledger_view = get_review_ledger(_session_id)
+
+        if _requested:
+            # Path-scoped page: never re-enumerate the whole change set.
+            _files_scope = set(_requested)
+        else:
+            # Bulk page: everything this call observed, including files in the
+            # other index half (reported as not_requested for a mode scope).
+            _files_scope = set(_names_all_r_combined)
+            _files_scope |= _untracked_all_set
+            _files_scope |= _crlf_set
+            _files_scope |= set(_status_v2.get("staged") or ())
+            _files_scope |= set(_status_v2.get("unstaged") or ())
+        if _resume_path:
+            _files_scope.add(_resume_path)
+        _files_scope |= _shortened_set
+        _files_scope |= set(_page_complete)
+        if _requested:
+            _files_scope = {
+                f for f in _files_scope
+                if f in _requested or f == _resume_path
+            }
+
+        _files_view: list[dict[str, Any]] = []
+        for _fpath in sorted(_files_scope):
+            if not _fpath:
+                continue
+            if _fpath in _untracked_all_set:
+                _fstate = "untracked"
+            elif _fpath in _crlf_set:
+                _fstate = "crlf_only"
+            elif _fpath in _rename_dests:
+                _fstate = "renamed"
+            elif _fpath in _deleted_files:
+                _fstate = "deleted"
+            else:
+                _fstate = "tracked"
+            # Page-local verdict first: what THIS response delivered.
+            if _fpath in _shortened_set:
+                _verdict = "partial"
+            elif _fpath in _page_complete and _fpath not in _absent_set:
+                _verdict = "complete"
+            elif _fpath in _absent_set:
+                _verdict = "omitted"
+            elif _fstate == "crlf_only":
+                _verdict = "complete"
+            elif _fstate == "untracked":
+                _preview = _preview_by_path.get(_fpath)
+                if _preview is not None:
+                    _verdict = (
+                        "omitted"
+                        if ("preview_error" in _preview or _preview.get("truncated"))
+                        else "complete"
+                    )
+                else:
+                    _verdict = "omitted" if _requested else "not_requested"
+            else:
+                _verdict = (
+                    "not_requested"
+                    if _fpath not in _names_all_r_combined
+                    else "omitted"
+                )
+            # Prior pages: consult the session ledger only as a fallback so a
+            # file reviewed on an earlier page is not misreported as omitted.
+            if _verdict == "not_requested" and _ledger_view is not None:
+                _ledger_status = _ledger_view.review_status(_fpath)
+                if _ledger_status == "complete":
+                    _verdict = "complete"
+                elif _ledger_status in {"partial", "preview"}:
+                    _verdict = "partial"
+                elif _ledger_status in {"truncated", "untracked", "omitted"}:
+                    _verdict = "omitted"
+            _files_view.append({
+                "path": _fpath,
+                "state": _fstate,
+                "stat": _stat_info_map.get(_fpath, ""),
+                "review_status": _verdict,
+            })
+        result["files"] = _files_view
+
+        # Pagination continuation contract: when next_diff_paths or diff_cursor
+        # is non-null, the model must keep calling diff(diff_paths=..., diff_cursor=...)
+        # until next_diff_paths is null and review_complete is true. The commit
+        # gate independently blocks while either is non-null.
+        result["next_diff_paths"] = _next_paths
+        result["diff_cursor"] = _next_cursor
+        result["review_complete"] = not _next_paths and _next_cursor is None
+        if _session_id:
+            from .review_ledger import get_review_ledger
+            # A targeted diff_paths look at a digest-flagged risky file is the
+            # inspection the digest asked for; never leave a cursor behind for
+            # a file that is now digest-reviewed (its tail is covered by the
+            # digest stat, not the page).
+            _ledger_page = get_review_ledger(_session_id)
+            if (
+                _requested
+                and isinstance(_next_cursor, dict)
+                and _next_cursor.get("path") in set(_requested)
+                and _ledger_page.review_status(_next_cursor["path"]) in {"complete", "digest"}
+            ):
+                _next_cursor = None
+            # Always write the pending state (clears it on the final page) so a
+            # stale cursor cannot block the commit after pagination completes.
+            _ledger_page.set_pending_page(_next_paths, _next_cursor)
         return result
     if action == "unstage":
         command = [git, "restore", "--staged", "--", *git_args]
@@ -2373,45 +3988,14 @@ def git_manage(
     if action == "add" and result.get("exit_code") == 0:
         # staged_diff_summary omitted on the raw-add path: no exclusions or review
         # flags are present, so the summary carries no actionable information.
-        if not diff_reviewed:
+        if not diff_reviewed and not _diff_review_recorded(git, selected_path):
             result["hint"] = _ADD_FOLLOWUP_HINT
         # Provide a git_state snapshot so task_context does not mark state stale.
         try:
-            _sv1 = run_process(
-                [git, "status", "--porcelain=v1", "--untracked-files=all"],
-                cwd=selected_path,
-            )
-            _sv2 = run_process(
-                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-                cwd=selected_path,
-            )
-            if _sv1.get("exit_code") == 0 and _sv2.get("exit_code") == 0:
-                _mod, _del, _stg, _unt = [], [], [], []
-                for _ln in _sv1.get("stdout", "").splitlines():
-                    if len(_ln) < 4:
-                        continue
-                    _ix, _wt, _p = _ln[0], _ln[1], _ln[3:]
-                    if _ix not in (" ", "?"):
-                        _stg.append(_p)
-                    if "D" in (_ix, _wt):
-                        _del.append(_p)
-                    elif _wt not in (" ", "?"):
-                        _mod.append(_p)
-                    if _ix == "?":
-                        _unt.append(_p)
-                _br, _hd, _ah, _bh = _parse_git_branch_facts(
-                    _sv2.get("stdout", ""), None, None, None, None
-                )
+            _snap = _status_snapshot(git, selected_path)
+            if _snap is not None:
                 result["git_state"] = _derive_git_state(
-                    {
-                        "modified": _mod, "deleted": _del,
-                        "staged": _stg, "untracked_files": _unt,
-                        "branch": _br, "head": _hd,
-                        "ahead": _ah, "behind": _bh,
-                    },
-                    _git_state_now_iso(),
-                    None,
-                    action="add",
+                    _snap, _git_state_now_iso(), None, action="add"
                 )
         except Exception as _add_state_err:  # noqa: BLE001
             logger.warning("post-add Git state refresh failed: %s", _add_state_err)
@@ -2423,7 +4007,7 @@ def git_manage(
         _combined_out = (str(result.get("stdout") or "") + str(result.get("stderr") or "")).casefold()
         if "nothing to commit" in _combined_out or "nothing added to commit" in _combined_out:
             try:
-                _ntc_sv2 = run_process(
+                _ntc_sv2 = _run_git_parsed(
                     [git, "status", "--porcelain=v2", "--branch"],
                     cwd=selected_path,
                 )
@@ -2474,50 +4058,43 @@ def git_manage(
             + (commit_message_hint or _COMMIT_MESSAGE_HINT)
         )
     elif action == "commit" and result.get("exit_code") == 0:
-        result["uncommitted_changes"] = _uncommitted_changes_summary(git, selected_path)
+        # One porcelain v2 snapshot serves both the remaining-changes summary
+        # and the post-commit git_state (previously two v1/v2 status calls plus
+        # a third inside the summary).
+        _post_status: dict[str, Any] = {}
+        try:
+            _post_status_r = _run_git_parsed(
+                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
+                cwd=selected_path,
+            )
+            if _post_status_r.get("exit_code") == 0:
+                _post_status = _parse_status_v2_z(_post_status_r.get("stdout") or "")
+        except Exception as _post_status_err:  # noqa: BLE001
+            logger.warning("post-commit status snapshot failed: %s", _post_status_err)
+        result["uncommitted_changes"] = _uncommitted_changes_summary(
+            git, selected_path, status=_post_status or None
+        )
         result.pop("hint", None)
         # Return a fresh snapshot after the commit so callers do not have to
         # infer whether the index is now clean or what HEAD points to.
         try:
-            status_v1 = run_process(
-                [git, "status", "--porcelain=v1", "--untracked-files=all"],
-                cwd=selected_path,
-            )
-            status_v2 = run_process(
-                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-                cwd=selected_path,
-            )
-            if status_v1.get("exit_code") != 0 or status_v2.get("exit_code") != 0:
+            if not _post_status:
                 raise RuntimeError("post-commit git status failed")
-            modified: list[str] = []
-            deleted: list[str] = []
-            staged: list[str] = []
-            untracked_files: list[str] = []
-            for line in status_v1.get("stdout", "").splitlines():
-                if len(line) < 4:
-                    continue
-                index_status, worktree_status, path = line[0], line[1], line[3:]
-                if index_status not in (" ", "?"):
-                    staged.append(path)
-                if "D" in (index_status, worktree_status):
-                    deleted.append(path)
-                elif worktree_status not in (" ", "?"):
-                    modified.append(path)
-                if index_status == "?":
-                    untracked_files.append(path)
-            branch, head, ahead, behind = _parse_git_branch_facts(
-                status_v2.get("stdout", ""), None, None, None, None
-            )
+            _post_deleted = set(_post_status.get("deleted") or ())
             result["git_state"] = _derive_git_state(
                 {
-                    "modified": modified,
-                    "deleted": deleted,
-                    "staged": staged,
-                    "untracked_files": untracked_files,
-                    "branch": branch,
-                    "head": head,
-                    "ahead": ahead,
-                    "behind": behind,
+                    # Preserve the legacy split: deletions are reported only in
+                    # `deleted`, not duplicated in `modified`.
+                    "modified": sorted(
+                        set(_post_status.get("unstaged") or ()) - _post_deleted
+                    ),
+                    "deleted": sorted(_post_deleted),
+                    "staged": sorted(_post_status.get("staged") or ()),
+                    "untracked_files": list(_post_status.get("untracked") or ()),
+                    "branch": _post_status.get("branch"),
+                    "head": _post_status.get("head"),
+                    "ahead": _post_status.get("ahead"),
+                    "behind": _post_status.get("behind"),
                 },
                 _git_state_now_iso(),
                 None,
@@ -2527,7 +4104,7 @@ def git_manage(
             logger.warning("post-commit Git state refresh failed: %s", _state_error)
         # --- Post-commit verification (Task 4.7) ---
         try:
-            _verify_result = run_process(
+            _verify_result = _run_git_parsed(
                 [git, "show", "--name-only", "--format=", "HEAD"],
                 cwd=selected_path,
             )
@@ -2546,6 +4123,40 @@ def git_manage(
         except Exception as _ve:  # noqa: BLE001
             logger.warning("post-commit verification failed: %s", _ve)
             result["verification"] = {"status": "skipped", "reason": str(_ve)}
+        # Commit identity + diffstat metadata for deterministic completion. Only
+        # emitted on a verified successful commit (exit_code == 0 above).
+        try:
+            _meta_r = run_process(
+                [git, "show", "-s", "--format=%H%n%s", "HEAD"], cwd=selected_path
+            )
+            _meta_lines = (_meta_r.get("stdout") or "").splitlines()
+            if _meta_r.get("exit_code") == 0 and _meta_lines:
+                result["head"] = {
+                    "hash": _meta_lines[0].strip(),
+                    "subject": _meta_lines[1].strip() if len(_meta_lines) > 1 else "",
+                    "branch": result.get("git_state", {}).get("branch"),
+                }
+            _stat_r = _run_git_parsed(
+                [git, "show", "--numstat", "--format=", "HEAD"], cwd=selected_path
+            )
+            if _stat_r.get("exit_code") == 0:
+                _add = _del = _fc = 0
+                for _sl in (_stat_r.get("stdout") or "").splitlines():
+                    _sp = _sl.split("\t", 2)
+                    if len(_sp) != 3:
+                        continue
+                    _fc += 1
+                    if _sp[0].isdigit():
+                        _add += int(_sp[0])
+                    if _sp[1].isdigit():
+                        _del += int(_sp[1])
+                result["commit_stat"] = {
+                    "files": _fc, "additions": _add, "deletions": _del
+                }
+        except Exception:  # noqa: BLE001
+            pass
+        if _used_auth:
+            result["authorized_risky"] = sorted(_used_auth)
         # Clear the review ledger after a successful commit.
         _session_id_post = str(support.SESSION_ID or "")
         if _session_id_post:
@@ -2557,48 +4168,16 @@ def git_manage(
             "retry with backoff after checking the repository state."
         )
     if action == "status" and result.get("exit_code") == 0:
-        porcelain = run_process(
-            [git, "status", "--porcelain=v1", "--untracked-files=all"],
-            cwd=selected_path,
-        )
-        staged: list[str] = []
-        modified: list[str] = []
-        deleted: list[str] = []
-        untracked_files: list[str] = []
-        for line in porcelain.get("stdout", "").splitlines():
-            if len(line) >= 4:
-                index_status, worktree_status, path = line[0], line[1], line[3:]
-                if index_status not in (" ", "?"):
-                    staged.append(path)
-                if "D" in (index_status, worktree_status):
-                    deleted.append(path)
-                elif worktree_status not in (" ", "?"):
-                    modified.append(path)
-                if index_status == "?":
-                    untracked_files.append(path)
-        # Fetch porcelain v2 for branch / head / ahead / behind
-        pv2 = run_process(
-            [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-            cwd=selected_path,
-        )
-        if pv2.get("exit_code") == 0:
-            branch, head, ahead, behind = _parse_git_branch_facts(
-                pv2.get("stdout", ""), None, None, None, None
-            )
-        else:
-            branch = head = ahead = behind = None
+        _snap = _status_snapshot(git, selected_path) or {
+            "staged": [], "modified": [], "deleted": [], "untracked_files": [],
+            "renames": [], "branch": None, "head": None, "ahead": None, "behind": None,
+        }
         result.pop("stdout", None)
         result.pop("stderr", None)
-        result.update({
-            "staged": staged,
-            "modified": modified,
-            "deleted": deleted,
-            "untracked_files": untracked_files,
-            "branch": branch,
-            "head": head,
-            "ahead": ahead,
-            "behind": behind,
-        })
+        _renames = _snap.pop("renames")
+        result.update(_snap)
+        if _renames:
+            result["renames"] = _renames
         # Derive and embed git_state
         result["git_state"] = _derive_git_state(result, _git_state_now_iso(), None, action="status")
     elif action == "log" and result.get("exit_code") == 0:
@@ -2619,48 +4198,10 @@ def git_manage(
         ]
     elif action in {"push", "pull"} and result.get("exit_code") == 0:
         try:
-            status_v1 = run_process(
-                [git, "status", "--porcelain=v1", "--untracked-files=all"],
-                cwd=selected_path,
-            )
-            status_v2 = run_process(
-                [git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-                cwd=selected_path,
-            )
-            if status_v1.get("exit_code") == 0 and status_v2.get("exit_code") == 0:
-                modified: list[str] = []
-                deleted: list[str] = []
-                staged: list[str] = []
-                untracked_files: list[str] = []
-                for line in status_v1.get("stdout", "").splitlines():
-                    if len(line) < 4:
-                        continue
-                    index_status, worktree_status, path = line[0], line[1], line[3:]
-                    if index_status not in (" ", "?"):
-                        staged.append(path)
-                    if "D" in (index_status, worktree_status):
-                        deleted.append(path)
-                    elif worktree_status not in (" ", "?"):
-                        modified.append(path)
-                    if index_status == "?":
-                        untracked_files.append(path)
-                branch, head, ahead, behind = _parse_git_branch_facts(
-                    status_v2.get("stdout", ""), None, None, None, None
-                )
+            _snap = _status_snapshot(git, selected_path)
+            if _snap is not None:
                 result["git_state"] = _derive_git_state(
-                    {
-                        "modified": modified,
-                        "deleted": deleted,
-                        "staged": staged,
-                        "untracked_files": untracked_files,
-                        "branch": branch,
-                        "head": head,
-                        "ahead": ahead,
-                        "behind": behind,
-                    },
-                    _git_state_now_iso(),
-                    None,
-                    action=action,
+                    _snap, _git_state_now_iso(), None, action=action
                 )
         except Exception as _state_error:
             logger.warning("post-%s Git state refresh failed: %s", action, _state_error)

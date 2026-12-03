@@ -35,16 +35,15 @@ def test_native_core_is_visible_after_capability_discovery(
         prompt="Use the available tools for this task.",
         history=[{"role": "user", "content": "Use the available tools for this task."}],
         mode="agent",
-        is_parent_agent=True,
         mcp_tool_schemas=initial_schemas,
         tool_executor=client.call_tool,
     )
     first_request_names = {
         item["function"]["name"] for item in requests[0]["tools"]
     }
-    # The loop still shows get_capabilities in the first LLM call; all native tools
-    # are visible at the client level but the loop controls what the model sees.
-    assert "get_capabilities" in first_request_names
+    # get_capabilities is deferred (Tier-2): it is advertised via AVAILABLE ON
+    # DEMAND rather than the tools[] surface, and remains dispatchable.
+    assert "get_capabilities" not in first_request_names
 
     # tool_schemas(history) also returns all tools regardless of history.
     history = [{

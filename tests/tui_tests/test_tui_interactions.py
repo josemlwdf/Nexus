@@ -114,18 +114,17 @@ def test_mode_slash_command_updates_selected_and_pending_modes(monkeypatch) -> N
 
         monkeypatch.setattr(app, "_set_job_mode", set_mode)
         async with app.run_test() as pilot:
-            await app._submit_text("/mode multiagent")
-            await pilot.pause()
-            assert calls == [(job.id, "multiagent")]
-            assert job.mode == "multiagent"
-            app.active_job_id = None
             await app._submit_text("/mode plan")
             await pilot.pause()
-            assert app.pending_mode == "plan"
-            assert (
-                "/mode",
-                "Change the conversation mode: agent, multiagent, plan",
-            ) in app._slash_commands
+            assert calls == [(job.id, "plan")]
+            assert job.mode == "plan"
+            app.active_job_id = None
+            await app._submit_text("/mode agent")
+            await pilot.pause()
+            assert app.pending_mode == "agent"
+            assert "/mode" in [
+                command.overlay_label for command in app.command_registry.commands
+            ]
             other_job = app._to_job_state(
                 {
                     "id": "other-session",
@@ -178,7 +177,7 @@ def test_mode_slash_command_requires_a_valid_mode(monkeypatch) -> None:
             for command in ("/mode", "/mode invalid"):
                 await app._submit_text(command)
 
-            usage: str = "Usage: /mode agent|multiagent|plan"
+            usage: str = "Usage: /mode agent|plan"
             assert len(messages) == 2
             assert all(usage in message for message in messages)
 
@@ -370,8 +369,11 @@ def test_transcript_refresh_preserves_position_until_message_is_added(
             app._render_job(job)
             await pilot.pause()
             assert log.max_scroll_y > 0
-            assert log.scroll_y == 0
+            # First render of a newly displayed job jumps to the newest content.
+            assert log.scroll_y == log.max_scroll_y
 
+            # Once the reader scrolls up, later renders of the same job preserve
+            # their position instead of yanking them back to the bottom.
             log.scroll_to(y=0, animate=False, force=True)
             await pilot.pause()
             assert log.scroll_y == 0

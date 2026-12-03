@@ -5,24 +5,12 @@ import agent_backend.app.agent.loop as loop_module
 import agent_backend.app.agent.goals as goals_module
 from agent_backend.app.database import (
     create_job,
-    create_subagent_job,
     get_job,
     init_db,
     submit_human_response,
     update_job,
 )
 from agent_backend.app.worker import JobWorkerManager
-
-
-def _slow_child_target(result_pipe, **kwargs) -> None:  # noqa: ANN001
-    import time
-
-    time.sleep(20)
-    child = get_job(kwargs["db_path"], kwargs["child_job_id"])
-    assert child is not None
-    update_job(kwargs["db_path"], child["id"], status="completed", output="finished")
-    result_pipe.send({"status": "completed", "output": "finished"})
-    result_pipe.close()
 
 
 def _make_manager(tmp_path) -> tuple:
@@ -37,7 +25,7 @@ def _make_manager(tmp_path) -> tuple:
         db_path=db_path,
         mcp_client=mcp,
         worker_count=1,
-        agent_prompts={"main_agent": "Parent prompt.", "subagent": "Child prompt."},
+        agent_prompts={"agent": "Agent prompt.", "plan": "Plan prompt."},
     )
 
 
@@ -65,187 +53,6 @@ def test_start_leaves_stored_queued_jobs_until_explicit_enqueue(tmp_path, monkey
         assert get_job(db_path, job["id"])["status"] == "completed"
     finally:
         manager.stop()
-
-
-def test_start_reports_interrupted_children_and_resumes_parent(tmp_path, monkeypatch) -> None:
-    from threading import Event
-
-    db_path, manager = _make_manager(tmp_path)
-    parent = create_job(db_path, prompt="coordinate", mode="multiagent")
-    update_job(db_path, parent["id"], status="running")
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="child task",
-        selected_categories=["build_test"],
-        working_path=str(tmp_path.resolve()),
-        thinking_level="medium",
-    )
-    completed_child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="completed child task",
-        selected_categories=["build_test"],
-        working_path=str(tmp_path.resolve()),
-        thinking_level="medium",
-    )
-    update_job(db_path, completed_child["id"], status="completed", output="finished before restart")
-    from agent_backend.app.database import set_parent_coordination_status
-    set_parent_coordination_status(db_path, parent["id"], "waiting_for_children")
-    resumed = Event()
-
-    def run_job(job_id: str) -> None:
-        stored = get_job(db_path, job_id)
-        child_state = get_job(db_path, child["id"])
-        assert stored is not None and stored["status"] == "queued"
-        assert stored["parent_status"] == "active"
-        assert child_state is not None and child_state["status"] == "failed"
-        assert get_job(db_path, completed_child["id"])["status"] == "completed"
-        assert any(
-            "subagent_interrupted_by_backend_restart" in item.get("content", "")
-            for item in stored["history"]
-        )
-        assert any(
-            "finished before restart" in item.get("content", "")
-            for item in stored["history"]
-        )
-        resumed.set()
-
-    monkeypatch.setattr(manager, "_run_job", run_job)
-    manager.start()
-    try:
-        assert resumed.wait(timeout=2)
-    finally:
-        manager.stop()
-
-
-def test_parent_wait_state_clears_before_child_result_is_processed(tmp_path, monkeypatch) -> None:
-    import agent_backend.app.worker as worker_module
-
-    from agent_backend.app.database import list_subagent_jobs
-
-    db_path, manager = _make_manager(tmp_path)
-    parent = create_job(db_path, prompt="coordinate", mode="multiagent")
-    created: dict[str, object] = {}
-    calls = 0
-
-    class Connection:
-        def close(self) -> None:
-            pass
-
-    class ChildProcess:
-        def __init__(self, *, args, **_kwargs) -> None:
-            self.child_id = args[1]["child_job_id"]
-            self.alive = False
-            self.exitcode = 0
-
-        def start(self) -> None:
-            self.alive = True
-            update_job(db_path, self.child_id, status="running")
-
-        def is_alive(self) -> bool:
-            return self.alive
-
-        def join(self, timeout=None) -> None:
-            del timeout
-
-    class Context:
-        def Pipe(self, *, duplex):
-            assert duplex is True
-            return Connection(), Connection()
-
-        def Process(self, **kwargs):
-            process = ChildProcess(**kwargs)
-            created["process"] = process
-            return process
-
-    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda _name: Context())
-    monkeypatch.setattr(manager, "_serve_subagent_mcp", lambda *_args: None)
-
-    def observe_parent_wait(_seconds: float) -> None:
-        current_parent = get_job(db_path, parent["id"])
-        current_child = list_subagent_jobs(db_path, parent["id"])[0]
-        assert current_parent["parent_status"] == "waiting_for_children"
-        assert current_parent["status"] == "running"
-        assert current_child["status"] == "running"
-        update_job(db_path, current_child["id"], status="completed", output="Child finished.")
-        created["process"].alive = False
-
-    monkeypatch.setattr(worker_module.time, "sleep", observe_parent_wait)
-
-    def fake_loop(*, history, spawn_subagent_callback=None, **_kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            spawn_subagent_callback({
-                "goal": "Build the API",
-                "categories": ["build_test"],
-                "working_path": str(tmp_path.resolve()),
-                "thinking_level": "low",
-            })
-            return {"status": "completed", "history": history, "output": "Child launched."}
-
-        resumed_parent = get_job(db_path, parent["id"])
-        assert resumed_parent["parent_status"] == "active"
-        assert any(
-            item.get("system_type") == "subagent_result" and "Child finished." in item.get("content", "")
-            for item in history
-        )
-        return {"status": "completed", "history": history, "output": "Validated child result."}
-
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
-    manager._run_job(parent["id"])
-
-    stored = get_job(db_path, parent["id"])
-    assert calls == 2
-    assert stored["status"] == "completed"
-    assert stored["parent_status"] == "active"
-    assert stored["outstanding_jobs"] == [
-        {
-            "job_id": list_subagent_jobs(db_path, parent["id"])[0]["id"],
-            "objective": "Build the API",
-            "status": "completed",
-            "required_before_completion": True,
-        }
-    ]
-
-
-def test_cancelling_parent_terminates_active_child_process(tmp_path, monkeypatch) -> None:
-    from threading import Thread
-    import time
-
-    db_path, manager = _make_manager(tmp_path)
-    manager.subagent_process_target = _slow_child_target
-    parent = create_job(db_path, prompt="delegate and cancel", mode="multiagent")
-    child_ids: list[str] = []
-
-    def fake_loop(*, cancellation_checker, spawn_subagent_callback=None, history, **kwargs):  # noqa: ANN001
-        del kwargs
-        if cancellation_checker():
-            return {"status": "cancelled", "history": history, "output": "Stopped by user."}
-        if not child_ids:
-            receipt = spawn_subagent_callback({
-                "goal": "slow child task",
-                "categories": [],
-                "working_path": str(tmp_path.resolve()),
-                "thinking_level": "none",
-            })
-            from agent_backend.app.database import list_subagent_jobs
-            child_ids.append(list_subagent_jobs(db_path, parent["id"])[-1]["id"])
-        return {"status": "completed", "history": history, "output": "waiting"}
-
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
-    thread = Thread(target=manager._run_job, args=(parent["id"],), daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 5
-    while not manager._has_subagents(parent["id"]) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert manager._has_subagents(parent["id"])
-    assert manager.cancel_job(parent["id"])
-    thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert get_job(db_path, parent["id"])["status"] == "cancelled"
-    assert get_job(db_path, child_ids[0])["status"] == "cancelled"
 
 
 def test_run_job_marks_completed_for_normal_prompt(tmp_path, monkeypatch) -> None:
@@ -309,19 +116,23 @@ def test_evaluator_blocker_is_terminal_without_pending_question(tmp_path, monkey
 def test_evaluator_receives_refreshed_contract_after_recovered_steering(
     tmp_path, monkeypatch
 ) -> None:
+    """A compiled steering spec consumed mid-turn reaches the goal evaluator."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import update_compiled_turn, update_goal_contract
+
     db_path, manager = _make_manager(tmp_path)
     manager.llm_providers = [{"id": "configured-test", "provider": "openai", "model": "gpt-test"}]
     manager.selected_model = "configured-test"
     job = create_job(db_path, prompt="commit all")
-    contract = job["goal_contract"]
+    # Seed stale work left by the previous turn; the refreshed compile must
+    # replace both fields before the evaluator reads the contract.
+    contract = get_job(db_path, job["id"])["goal_contract"]
     contract["pending_work"] = [
         "stage the old changes",
         "commit the old changes",
         "write regression tests",
     ]
     contract["blockers"] = ["old staging blocker"]
-    from agent_backend.app.database import update_goal_contract
-
     update_goal_contract(db_path, job["id"], contract)
     evaluator_contracts: list[dict] = []
     evaluator_histories: list[list[dict]] = []
@@ -347,7 +158,28 @@ def test_evaluator_receives_refreshed_contract_after_recovered_steering(
     def fake_run_agent_loop(*, history, steering_message_consumer, **kwargs):
         del kwargs
         objective = "Revise the feature workflow:\n- Add regression tests\n- Preserve backward compatibility"
+        # Ingress queues the turn, then attaches the compiled specification
+        # beside it (routes.py compiles before the message is consumed).
         submit_human_response(db_path, job["id"], objective)
+        active = get_job(db_path, job["id"])["active_task"]
+        update_compiled_turn(
+            db_path,
+            job["id"],
+            TaskSpec(
+                intent="modify_task",
+                goal=objective,
+                criteria=[
+                    {"description": "Add regression tests"},
+                    {"description": "Preserve backward compatibility"},
+                ],
+                pending_work=["write regression tests"],
+            ),
+            expected_task_id=active["id"],
+            expected_version=int(active["compiled_state"]["version"]),
+            running=True,
+            message=objective,
+            current_state=active["compiled_state"],
+        )
         updated_history = history + steering_message_consumer(history)
         contracts_after_steering.append(get_job(db_path, job["id"])["goal_contract"])
         updated_history += [
@@ -396,203 +228,22 @@ def test_evaluator_receives_refreshed_contract_after_recovered_steering(
     manager._run_job(job["id"])
 
     assert len(evaluator_contracts) == 1
-    assert contracts_after_steering[0]["pending_work"] == ["write regression tests"]
+    # consume_steering_messages rebuilds the contract from the applied state, so
+    # the previous turn's stale pending work and blockers are gone.
+    assert contracts_after_steering[0]["pending_work"] == []
+    assert contracts_after_steering[0]["blockers"] == []
     evaluated = evaluator_contracts[0]
     descriptions = [item["description"] for item in evaluated["criteria"]]
     assert "Fulfill objective: commit all" not in descriptions
     assert "Add regression tests" in descriptions
     assert "Preserve backward compatibility" in descriptions
-    assert evaluated["pending_work"] == ["write regression tests"]
+    assert evaluated["pending_work"] == []
     assert evaluated["blockers"] == []
     evidence_history = evaluator_histories[0]
     tool_results = [item for item in evidence_history if item.get("role") == "tool"]
     assert [item["tool_call_id"] for item in tool_results] == ["stage-call", "commit-call"]
     assert '"status":"SUCCESS"' in tool_results[0]["content"]
     assert '"status":"SUCCESS"' in tool_results[1]["content"]
-
-
-def test_run_job_accepts_advertised_git_management_category(tmp_path, monkeypatch) -> None:
-    db_path, manager = _make_manager(tmp_path)
-    manager.mcp_client.capability_map = lambda: {"git_management": ["git_status"]}
-    import agent_backend.app.worker as worker_module
-
-    class FakeProcess:
-        def __init__(self, **_kwargs):
-            pass
-
-        def start(self):
-            pass
-
-        def is_alive(self):
-            return False
-
-        def join(self, **_kwargs):
-            pass
-
-        exitcode = 0
-
-    class FakeReceiver:
-        def close(self):
-            pass
-
-        def poll(self):
-            return False
-
-    class FakeSender:
-        def close(self):
-            pass
-
-    class FakeContext:
-        def Pipe(self, **_kwargs):
-            return FakeReceiver(), FakeSender()
-
-        def Process(self, **kwargs):
-            return FakeProcess(**kwargs)
-
-    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
-    parent = create_job(db_path, prompt="delegate", mode="multiagent")
-    observed: list[dict] = []
-
-    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
-        del kwargs
-        if not observed:
-            receipt = spawn_subagent_callback({
-                "goal": "inspect git status",
-                "categories": ["git_management"],
-                "working_path": str(tmp_path.resolve()),
-                "thinking_level": "medium",
-            })
-            from agent_backend.app.database import list_subagent_jobs
-            observed.append(get_job(db_path, list_subagent_jobs(db_path, parent["id"])[-1]["id"]))
-        return {"status": "completed", "history": history, "output": "done"}
-
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
-    manager._run_job(parent["id"])
-
-    assert observed[0] is not None
-    assert observed[0]["selected_categories"] == ["git_management"]
-
-
-def test_run_job_accepts_unadvertised_subagent_category(tmp_path, monkeypatch) -> None:
-    db_path, manager = _make_manager(tmp_path)
-    manager.mcp_client.capability_map = lambda: {"git_management": ["git_status"]}
-    import agent_backend.app.worker as worker_module
-
-    class FakeProcess:
-        def __init__(self, **_kwargs):
-            pass
-
-        def start(self):
-            pass
-
-        def is_alive(self):
-            return False
-
-        def join(self, **_kwargs):
-            pass
-
-        exitcode = 0
-
-    class FakeReceiver:
-        def close(self):
-            pass
-
-        def poll(self):
-            return False
-
-    class FakeSender:
-        def close(self):
-            pass
-
-    class FakeContext:
-        def Pipe(self, **_kwargs):
-            return FakeReceiver(), FakeSender()
-
-        def Process(self, **kwargs):
-            return FakeProcess(**kwargs)
-
-    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
-    parent = create_job(db_path, prompt="delegate", mode="multiagent")
-    spawned: list[dict] = []
-
-    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
-        del kwargs
-        if not spawned:
-            receipt = spawn_subagent_callback({
-                "goal": "unknown task",
-                "categories": ["unknown_category"],
-                "working_path": str(tmp_path.resolve()),
-                "thinking_level": "medium",
-            })
-            from agent_backend.app.database import list_subagent_jobs
-            spawned.append(get_job(db_path, list_subagent_jobs(db_path, parent["id"])[-1]["id"]))
-        return {"status": "completed", "history": history, "output": "done"}
-
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
-    manager._run_job(parent["id"])
-
-    assert spawned[0]["selected_categories"] == ["unknown_category"]
-
-
-def test_run_job_accepts_categories_when_capability_discovery_is_empty(tmp_path, monkeypatch) -> None:
-    db_path, manager = _make_manager(tmp_path)
-    manager.mcp_client.capability_map = lambda: {}
-    import agent_backend.app.worker as worker_module
-
-    class FakeProcess:
-        def __init__(self, **_kwargs):
-            pass
-
-        def start(self):
-            pass
-
-        def is_alive(self):
-            return False
-
-        def join(self, **_kwargs):
-            pass
-
-        exitcode = 0
-
-    class FakeReceiver:
-        def close(self):
-            pass
-
-        def poll(self):
-            return False
-
-    class FakeSender:
-        def close(self):
-            pass
-
-    class FakeContext:
-        def Pipe(self, **_kwargs):
-            return FakeReceiver(), FakeSender()
-
-        def Process(self, **kwargs):
-            return FakeProcess(**kwargs)
-
-    monkeypatch.setattr(worker_module.multiprocessing, "get_context", lambda *_args: FakeContext())
-    parent = create_job(db_path, prompt="delegate", mode="multiagent")
-    spawned: list[dict] = []
-
-    def fake_loop(*, history, spawn_subagent_callback=None, **kwargs):
-        del kwargs
-        if not spawned:
-            receipt = spawn_subagent_callback({
-                "goal": "unknown task",
-                "categories": ["unknown_category"],
-                "working_path": str(tmp_path.resolve()),
-                "thinking_level": "medium",
-            })
-            from agent_backend.app.database import list_subagent_jobs
-            spawned.append(get_job(db_path, list_subagent_jobs(db_path, parent["id"])[-1]["id"]))
-        return {"status": "completed", "history": history, "output": "done"}
-
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_loop)
-    manager._run_job(parent["id"])
-
-    assert spawned[0]["selected_categories"] == ["unknown_category"]
 
 
 def test_run_job_failure_handles_default_model_without_id(tmp_path, monkeypatch) -> None:
@@ -740,8 +391,9 @@ def test_run_job_for_resumed_conversation_sends_full_history_to_agent_loop(
     ]
 
 
-def test_classified_new_objective_reaches_next_model_request(tmp_path, monkeypatch) -> None:
-    from agent_backend.app.database import update_task_context, classify_and_maybe_start_task
+def test_compiled_new_objective_reaches_next_model_request(tmp_path, monkeypatch) -> None:
+    from agent_backend.app.agent.task_intake import TaskSpec, merge_spec
+    from agent_backend.app.database import start_task_episode, update_task_context
 
     db_path, manager = _make_manager(tmp_path)
     job = create_job(db_path, prompt="first objective")
@@ -752,7 +404,6 @@ def test_classified_new_objective_reaches_next_model_request(tmp_path, monkeypat
         return {"choices": [{"message": {"content": "finished"}}]}
 
     monkeypatch.setattr(loop_module, "completion", completion)
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
     monkeypatch.setattr(goals_module, "evaluate_goal", lambda **_kwargs: {
         "criteria": [], "pending_work": [], "blockers": [], "complete": True,
     })
@@ -763,9 +414,27 @@ def test_classified_new_objective_reaches_next_model_request(tmp_path, monkeypat
     context["decisions"] = ["old episode decision"]
     update_task_context(db_path, job["id"], context, 7)
     submit_human_response(db_path, job["id"], "second objective")
-    assert classify_and_maybe_start_task(
-        db_path, job["id"], "second objective", lambda *_args: True,
-        history_start_index=len(get_job(db_path, job["id"])["history"]),
+    assert start_task_episode(
+        db_path,
+        job["id"],
+        "second objective",
+        len(get_job(db_path, job["id"])["history"]),
+        compiled_state=merge_spec(
+            {},
+            TaskSpec(
+                intent="new_task",
+                goal="second objective",
+                criteria=[
+                    {
+                        "id": "ac_1",
+                        "description": "second objective",
+                        "status": "pending",
+                        "evidence": None,
+                    }
+                ],
+            ),
+            version=1,
+        ),
     )
     manager._run_job(job["id"])
 
@@ -814,10 +483,31 @@ def test_run_job_restarts_cycle_when_message_arrives_during_final_completion(
                 "output": "first answer",
                 "error": None,
             }
+        # A turn with tool evidence is evaluated; a zero-tool turn with text
+        # output is short-circuited as conversational and never reaches the
+        # evaluator.
         return {
             "status": "completed",
             "selected_model": "configured-test",
-            "history": history + [{"role": "assistant", "content": "second answer"}],
+            "history": history + [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "commit-call",
+                        "type": "function",
+                        "function": {
+                            "name": "git_manage",
+                            "arguments": '{"action":"commit","message":"second answer"}',
+                        },
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "commit-call",
+                    "content": '{"action":"commit","status":"SUCCESS","commit":"abc123"}',
+                },
+                {"role": "assistant", "content": "second answer"},
+            ],
             "output": "second answer",
             "error": None,
         }
@@ -916,24 +606,6 @@ def test_agent_thinking_level_selection_survives_worker_loop_reentry(tmp_path, m
     assert observed == [(None, True), ("low", False)]
 
 
-def test_subagent_loop_does_not_receive_first_main_request_override(monkeypatch) -> None:
-    sent = []
-
-    def fake_completion(**kwargs):
-        sent.append(kwargs)
-        return {"choices": [{"message": {"content": "done"}}]}
-
-    monkeypatch.setattr(loop_module, "completion", fake_completion)
-    loop_module.run_agent_loop(
-        prompt="child task",
-        history=[{"role": "user", "content": "child task"}],
-        is_parent_agent=False,
-    )
-
-    assert len(sent) == 1
-    assert "reasoning_effort" not in sent[0]
-
-
 def test_run_job_uses_selected_entry_first_and_persists_successful_fallback(
     tmp_path, monkeypatch
 ) -> None:
@@ -949,7 +621,7 @@ def test_run_job_uses_selected_entry_first_and_persists_successful_fallback(
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "prompts.md").write_text(
-        "## agent\nAgent prompt.\n\n## multiagent\nParent prompt.\n\n## plan\nPlan prompt.\n\n## subagent\nChild prompt.\n",
+        "## agent\nAgent prompt.\n\n## plan\nPlan prompt.\n",
         encoding="utf-8",
     )
     mcp = MCPClientManager()
@@ -1039,68 +711,6 @@ def test_model_refreshed_on_each_outer_loop_iteration(tmp_path, monkeypatch) -> 
     assert captured_models[1] == "openai/codex-mini", "Second iteration must use the updated model"
 
 
-def test_subagent_mcp_rpc_uses_parent_conversation_client() -> None:
-    import multiprocessing
-    import threading
-
-    class ParentConversation:
-        def __init__(self):
-            self.calls = []
-
-        def call_tool(self, name, arguments):  # noqa: ANN001
-            self.calls.append((name, arguments))
-            return {"through": "parent", "name": name}
-
-    parent, child = multiprocessing.get_context("spawn").Pipe(duplex=True)
-    conversation = ParentConversation()
-    server = threading.Thread(
-        target=JobWorkerManager._serve_subagent_mcp, args=(parent, conversation)
-    )
-    server.start()
-    tool_id = '["nexus","invoke_tool"]'
-    child.send({"type": "tool_call", "id": "call-1", "name": tool_id, "arguments": {"operation": "read"}})
-    response = child.recv()
-    child.send({"type": "result"})
-    server.join(timeout=1)
-    parent.close()
-    child.close()
-
-    assert response == {"id": "call-1", "result": {"through": "parent", "name": tool_id}}
-    assert conversation.calls == [(tool_id, {"operation": "read"})]
-
-
-def test_subagent_rpc_dispatches_manage_execution_registry_directly(tmp_path) -> None:
-    import multiprocessing
-    import threading
-    path = str(tmp_path / "nexus.db")
-    init_db(path)
-    job = create_job(path, "manage registry", "agent")
-    parent, child = multiprocessing.get_context("spawn").Pipe(duplex=True)
-    server = threading.Thread(
-        target=JobWorkerManager._serve_subagent_mcp,
-        args=(parent, None, path, job["id"]),
-    )
-    server.start()
-    child.send({
-        "type": "tool_call",
-        "id": "call-reg",
-        "name": "manage_execution_registry",
-        "agent_id": "child-1",
-        "arguments": {"action": "create", "objective": "test task"},
-    })
-    response = child.recv()
-    child.send({"type": "result"})
-    server.join(timeout=1)
-    parent.close()
-    child.close()
-
-    assert response["id"] == "call-reg"
-    assert "error" not in response
-    assert response["result"].get("id") == 1
-    assert response["result"].get("objective") == "test task"
-    assert response["result"].get("status") == "pending"
-
-
 def test_worker_shutdown_closes_conversation_mcp(tmp_path) -> None:
     _, manager = _make_manager(tmp_path)
 
@@ -1117,38 +727,17 @@ def test_worker_shutdown_closes_conversation_mcp(tmp_path) -> None:
     assert manager._conversation_mcp == {}
 
 
-def test_mode_change_rebuilds_prompt_and_tools_at_next_worker_boundary(tmp_path, monkeypatch) -> None:
-    db_path = str(tmp_path / "jobs.db")
-    init_db(db_path)
-    mcp = MCPClientManager()
-    mcp.load({})
-    manager = JobWorkerManager(
-        db_path=db_path, mcp_client=mcp, worker_count=1,
-        agent_prompts={"agent": "Agent prompt", "multiagent": "Multiagent prompt", "plan": "Plan prompt", "subagent": "Child"},
-    )
-    job = create_job(db_path, prompt="continue after switching")
-    observed = []
-    def fake_run_agent_loop(*, history, mode, agent_prompt, mode_change_callback, **_kwargs):
-        observed.append((mode, agent_prompt))
-        if len(observed) == 1:
-            mode_change_callback("multiagent")
-            return {"status": "mode_changed", "history": history + [{"role": "assistant", "content": "switching"}]}
-        return {"status": "completed", "history": history + [{"role": "assistant", "content": "done"}], "output": "done"}
-    monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
-    manager._run_job(job["id"])
-    stored = get_job(db_path, job["id"])
-    assert stored is not None and stored["status"] == "completed"
-    assert stored["mode"] == "multiagent"
-    assert observed == [("agent", "Agent prompt"), ("multiagent", "Multiagent prompt")]
-    manager.stop()
-
-
 def test_consume_steering_preserves_task_context_for_followup(tmp_path, monkeypatch) -> None:
-    from agent_backend.app.database import update_task_context, update_session_context
+    """Consuming compiled steering overrides stale in-flight context writes."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import (
+        update_compiled_turn,
+        update_session_context,
+        update_task_context,
+    )
 
     db_path, manager = _make_manager(tmp_path)
     job = create_job(db_path, prompt="initial goal")
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
     stored = get_job(db_path, job["id"])
     stale = dict(stored["task_context"])
     stale.update({"goal": "initial goal", "acceptance_criteria": ["old criterion"],
@@ -1156,22 +745,101 @@ def test_consume_steering_preserves_task_context_for_followup(tmp_path, monkeypa
     update_task_context(db_path, job["id"], stale, 1)
 
     def fake_run_agent_loop(*, history, steering_message_consumer, task_context_provider, **_kwargs):
-        submit_human_response(db_path, job["id"], "commit the new changes")
+        steer = "commit the new changes"
+        submit_human_response(db_path, job["id"], steer)
+        active = get_job(db_path, job["id"])["active_task"]
+        update_compiled_turn(
+            db_path,
+            job["id"],
+            TaskSpec(
+                intent="modify_task",
+                goal=steer,
+                criteria=[{"description": steer}],
+                decisions=["keep this"],
+                project_facts=["existing fact"],
+            ),
+            expected_task_id=active["id"],
+            expected_version=int(active["compiled_state"]["version"]),
+            running=True,
+            message=steer,
+            current_state=active["compiled_state"],
+        )
         # Model an in-flight context write that restores the previous turn's fields.
         update_task_context(db_path, job["id"], stale, 2)
         update_session_context(db_path, job["id"], {"project_facts": ["session fact"]})
         consumed = steering_message_consumer(history)
         assert len(consumed) == 1
         stored = get_job(db_path, job["id"])
-        assert stored["task_context"]["goal"] == "commit the new changes"
-        assert stored["task_context"]["acceptance_criteria"] == ["commit the new changes"]
+        assert stored["task_context"]["goal"] == steer
+        assert stored["task_context"]["acceptance_criteria"] == [steer]
         assert stored["task_context"]["decisions"] == ["keep this"]
+        # Session-scoped facts are untouched by steering.
         assert stored["session_context"]["project_facts"] == ["session fact"]
         model_context, _checkpoint = task_context_provider()
-        assert model_context["goal"] == "commit the new changes"
-        assert model_context["acceptance_criteria"] == ["commit the new changes"]
+        assert model_context["goal"] == steer
+        assert model_context["acceptance_criteria"] == [steer]
         return {"status": "completed", "history": history + consumed, "output": "done"}
 
     monkeypatch.setattr(loop_module, "run_agent_loop", fake_run_agent_loop)
     manager._run_job(job["id"])
     manager.stop()
+
+
+def test_run_job_agent_mode_wires_loop_without_subagent_kwargs(
+    tmp_path, monkeypatch
+) -> None:
+    """Agent mode runs the loop with a job-scoped subagent runtime and no
+    process-spawning subagent kwargs (is_parent_agent, spawn_subagent_callback,
+    subagent_process_target, ...)."""
+    db_path, manager = _make_manager(tmp_path)
+    manager.llm_providers = [
+        {"id": "configured-test", "provider": "openai", "model": "gpt-test"}
+    ]
+    manager.selected_model = "configured-test"
+    job = create_job(db_path, prompt="do the work", mode="agent")
+    observed: dict = {}
+    from agent_backend.app.tools.lib.utils.subagents import current_state
+
+    def run_loop(**kwargs):
+        observed.update(kwargs)
+        # The worker enters a job-scoped subagent runtime around the loop.
+        state = current_state()
+        observed["subagent_state"] = state
+        return {
+            "status": "completed",
+            "history": kwargs["history"] + [{"role": "assistant", "content": "done"}],
+            "output": "done",
+            "error": None,
+        }
+
+    monkeypatch.setattr(loop_module, "run_agent_loop", run_loop)
+    monkeypatch.setattr(
+        goals_module,
+        "evaluate_goal",
+        lambda **_kwargs: {
+            "criteria": [],
+            "pending_work": [],
+            "blockers": [],
+            "complete": True,
+        },
+    )
+
+    manager._run_job(job["id"])
+
+    stored = get_job(db_path, job["id"])
+    assert stored is not None and stored["status"] == "completed"
+    for removed in (
+        "is_parent_agent",
+        "allow_subagents",
+        "spawn_subagent_callback",
+        "defer_user_messages_pending",
+        "wait_for_result_pending",
+        "execution_registry_callback",
+        "execution_registry_conversation_id",
+        "coordinator_working_path",
+    ):
+        assert removed not in observed
+    # The loop runs inside a job-scoped subagent runtime with a sampling fn.
+    assert observed["mode"] == "agent"
+    assert observed["subagent_state"].job_id == job["id"]
+    assert observed["subagent_state"].sampling_fn is not None

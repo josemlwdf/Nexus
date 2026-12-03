@@ -133,10 +133,12 @@ def test_transcript_assertions_reject_missing_evidence(
 def test_configured_puter_model_calls_list_dir_through_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     source_config_path = Path(
         os.getenv("NEXUS_CONFIG_PATH", root / "config.json")
     ).expanduser()
+    if not source_config_path.exists():
+        pytest.skip(f"config file not present: {source_config_path}")
     source_config = json.loads(source_config_path.read_text(encoding="utf-8"))
     matches = [
         item

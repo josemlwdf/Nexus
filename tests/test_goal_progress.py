@@ -13,6 +13,4 @@ def test_goal_progress_includes_objective_and_criteria_without_next_or_stop():
     assert lines == [
         f"GOAL {long_objective}",
         "CRITERIA 1/2 passed",
-        "PASSED API ready · health check passed",
-        "PENDING Docs updated",
     ]

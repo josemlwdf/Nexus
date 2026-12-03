@@ -9,7 +9,6 @@
     "find_files": "Find workspace files matching patterns",
     "list_dir": "List immediate workspace directory contents",
     "skills_manage": "List retrieve or save skills",
-    "orchestrator": "Coordinate multistep workspace tasks safely",
     "run_tests": "Run project tests and report",
     "git_manage": "Manage workspace repositories and changes",
     "build_project": "Detect and build supported projects",

@@ -21,8 +21,8 @@ import pytest
 
 import agent_backend.app.agent.loop as loop
 from agent_backend.app.agent.loop import (
+    _relevant_request_view,
     _resolve_repo_root,
-    _strip_greeting_exchanges,
     run_agent_loop,
 )
 
@@ -86,7 +86,6 @@ def test_budgeted_git_diff_result_ingested_unsliced(monkeypatch):
         prompt="review the changes",
         history=[{"role": "user", "content": "review the changes"}],
         tool_executor=lambda name, args: diff_result,
-        is_parent_agent=False,
     )
 
     tool_msgs = [m for m in result["history"] if m.get("role") == "tool"]
@@ -118,11 +117,127 @@ def test_non_git_large_result_still_truncated_at_ingestion(monkeypatch):
         prompt="check the git status in detail",
         history=[{"role": "user", "content": "check the git status in detail"}],
         tool_executor=lambda name, args: {"stdout": big},
-        is_parent_agent=False,
     )
     tool_msgs = [m for m in result["history"] if m.get("role") == "tool"]
     assert tool_msgs
     assert "[tool output truncated at ingestion]" in tool_msgs[0]["content"]
+
+
+# ---------------------------------------------------------------------------
+# 1b. Post-commit history compaction (Workstream 4)
+# ---------------------------------------------------------------------------
+
+def test_committed_diff_history_is_compacted_to_receipt(monkeypatch):
+    """A successful commit replaces the EARLIER git_manage diff tool result with
+    a compact receipt (sha + file count), while the commit result itself and
+    message ordering / tool_call pairing stay intact."""
+    diff_payload = json.dumps({
+        "exit_code": 0,
+        "mode": "both",
+        "response_budgeted": True,
+        "files": [
+            {"path": "src/a.py", "state": "tracked", "stat": "+10/-0", "review_status": "digest"},
+            {"path": "src/b.py", "state": "tracked", "stat": "+2/-0", "review_status": "digest"},
+        ],
+        "stdout": "=== diff ===\n" + ("x" * (18 * 1024)),
+    })
+    commit_payload = {
+        "exit_code": 0,
+        "head": {"hash": "abcdef1234567890", "subject": "record change", "branch": "main"},
+        "commit_stat": {"files": 2, "additions": 12, "deletions": 3},
+        "verification": {"status": "passed", "committed_files_count": 2},
+    }
+    calls = {"n": 0}
+
+    def _completion(**_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"choices": [{"message": {
+                "content": "",
+                "tool_calls": [_call("git_manage", {"action": "diff", "mode": "both"}, "diff-1")],
+            }}]}
+        if calls["n"] == 2:
+            return {"choices": [{"message": {
+                "content": "",
+                "tool_calls": [_call(
+                    "git_manage",
+                    {"action": "commit", "stage_all": True, "diff_reviewed": True, "message": "record change"},
+                    "commit-1",
+                )],
+            }}]}
+        return {"choices": [{"message": {"content": "Committed the reviewed change."}}]}
+
+    monkeypatch.setattr(loop, "completion", _completion)
+
+    def _executor(name, args):
+        if args.get("action") == "diff":
+            return json.loads(diff_payload)
+        return commit_payload
+
+    result = run_agent_loop(
+        prompt="review and commit the changes",
+        history=[{"role": "user", "content": "review and commit the changes"}],
+        tool_executor=_executor,
+    )
+
+    history = result["history"]
+    diff_msg = next(
+        m for m in history
+        if m.get("role") == "tool" and m.get("tool_call_id") == "diff-1"
+    )
+    commit_msg = next(
+        m for m in history
+        if m.get("role") == "tool" and m.get("tool_call_id") == "commit-1"
+    )
+    compacted = json.loads(diff_msg["content"])
+    assert compacted.get("compacted") is True
+    assert "abcdef1" in compacted.get("receipt", ""), compacted
+    assert "2 files" in compacted["receipt"]
+    assert "+12/-3" in compacted["receipt"]
+    assert compacted.get("files") == ["src/a.py", "src/b.py"]
+    assert len(diff_msg["content"]) < 1000, "compacted receipt must be small"
+    assert len(diff_msg["content"]) < len(diff_payload) // 10
+    # The commit result is untouched.
+    assert json.loads(commit_msg["content"]) == commit_payload
+
+    # Ordering / pairing intact: every tool message still follows an assistant
+    # tool_call carrying its id, and the diff precedes the commit.
+    call_ids = {
+        str(call.get("id"))
+        for m in history if m.get("role") == "assistant"
+        for call in (m.get("tool_calls") or [])
+    }
+    for m in history:
+        if m.get("role") == "tool":
+            assert str(m.get("tool_call_id")) in call_ids
+    diff_idx = history.index(diff_msg)
+    commit_idx = history.index(commit_msg)
+    assert diff_idx < commit_idx
+    # The diff assistant call message itself was not mutated.
+    diff_call_msg = next(
+        m for m in history
+        if m.get("role") == "assistant"
+        and any(c.get("id") == "diff-1" for c in (m.get("tool_calls") or []))
+    )
+    assert any(
+        c.get("id") == "diff-1" for c in (diff_call_msg.get("tool_calls") or [])
+    )
+    assert diff_call_msg.get("content") in (None, "")
+
+
+def test_compaction_leaves_diffs_without_commit_untouched():
+    """No successful commit => no compaction; diffs stay byte-identical."""
+    original = json.dumps({"exit_code": 0, "stdout": "diff body", "tracked_files": ["a.py"]})
+    messages = [
+        {"role": "user", "content": "review"},
+        {
+            "role": "assistant",
+            "tool_calls": [_call("git_manage", {"action": "diff"}, "d1")],
+        },
+        {"role": "tool", "tool_call_id": "d1", "content": original},
+    ]
+    loop._compact_committed_diff_history(messages, "no-such-commit")
+    assert messages[-1]["content"] == original
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +289,6 @@ def test_context_refreshed_after_tool_batch(monkeypatch):
         task_context={"goal": "commit all"},
         task_context_provider=provider,
         tool_executor=_executor,
-        is_parent_agent=False,
     )
     assert result["status"] == "completed"
     assert len(captured) >= 2, "expected a second request after the tool batch"
@@ -237,7 +351,6 @@ def test_fast_path_appends_assistant_message_and_emits_events(monkeypatch):
         history=[{"role": "user", "content": "commit the reviewed changes"}],
         tool_executor=lambda name, args: commit_result,
         progress_publisher=events.append,
-        is_parent_agent=False,
     )
 
     assert result["status"] == "completed"
@@ -308,7 +421,6 @@ def test_dispatch_coerces_boolean_strings(monkeypatch):
         prompt="review the changes",
         history=[{"role": "user", "content": "review the changes"}],
         tool_executor=_executor,
-        is_parent_agent=False,
     )
     assert received.get("stage_all") is True
     assert received.get("include_status") is False
@@ -365,7 +477,6 @@ def test_subagent_workspace_used_for_skill_resolution(tmp_path, monkeypatch):
             prompt="implement the feature in this repository now",
             history=[{"role": "user", "content": "implement the feature in this repository now"}],
             session_context=None,
-            is_parent_agent=True,
             mode="agent",
         )
     finally:
@@ -407,33 +518,48 @@ def test_subagent_call_tool_coerces_bool_strings(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Greeting-history stripping (unit-level sanity)
+# Relevant request view (unit-level sanity)
 # ---------------------------------------------------------------------------
 
-def test_strip_greeting_exchanges_drops_leading_pair():
+def _relevant_view(messages: list[dict], *, goal: str = "") -> list[dict]:
+    return _relevant_request_view(
+        messages,
+        active_context={"goal": goal},
+        compiled_state=None,
+        is_greeting_turn=False,
+    )
+
+
+def test_relevant_view_drops_leading_greeting_pair():
     messages = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hi! I'm NEXUS, your assistant."},
         {"role": "user", "content": "fix the parser bug"},
     ]
-    _strip_greeting_exchanges(messages)
-    assert messages == [{"role": "user", "content": "fix the parser bug"}]
-
-
-def test_strip_greeting_exchanges_never_drops_only_exchange():
-    messages = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "Hi! I'm NEXUS."},
+    assert _relevant_view(messages, goal="fix the parser bug") == [
+        {"role": "user", "content": "fix the parser bug"}
     ]
-    _strip_greeting_exchanges(messages)
-    assert len(messages) == 2
 
 
-def test_strip_greeting_exchanges_keeps_tool_replies():
+def test_relevant_view_drops_mid_history_greeting_pair():
+    messages = [
+        {"role": "user", "content": "fix the parser bug"},
+        {"role": "assistant", "content": "Fixed the parser bug."},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hello! How can I help you today?"},
+        {"role": "user", "content": "commit all"},
+    ]
+    view = _relevant_view(messages, goal="commit all")
+    contents = [m["content"] for m in view]
+    assert "hi" not in contents
+    assert "Hello! How can I help you today?" not in contents
+    assert contents[-1] == "commit all"
+
+
+def test_relevant_view_keeps_tool_replies():
     messages = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "", "tool_calls": [_call("git_manage", {"action": "status"})]},
         {"role": "user", "content": "fix the bug"},
     ]
-    _strip_greeting_exchanges(messages)
-    assert len(messages) == 3
+    assert len(_relevant_view(messages, goal="fix the bug")) == 3

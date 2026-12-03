@@ -178,11 +178,6 @@ def _queue_operation(
             finally:
                 conn.close()
 
-_BLOCKING_SUBAGENT_NOTICE = (
-    "Your assistant reply was deferred while a subagent is still running. "
-    "Continue using tools if useful; reply after deferred subagents finish."
-)
-
 class RegistryValidationError(ValueError):
     """A registry input error with details that can be returned to an agent."""
 
@@ -252,28 +247,9 @@ def _decode_registry_verification(value: Any) -> Any:
         return value
     return decoded if isinstance(decoded, dict) else value
 
-def _history_without_internal_control(
-    history: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Remove transient agent-control items before persisting conversation history."""
-    return [
-        item
-        for item in history
-        if not isinstance(item, dict)
-        or not (
-            item.get("internal_control") is True
-            or (
-                item.get("content") == _BLOCKING_SUBAGENT_NOTICE
-                and (item.get("role") == "system" or item.get("internal") is True)
-            )
-        )
-    ]
-
 def _event_type_for_message(message: Any) -> str:
     """Event type for message function."""
     if isinstance(message, dict):
-        if message.get("system_type") == "subagent_result":
-            return "subagent_result"
         role = message.get("role")
         if role == "user":
             return "user_message"
@@ -524,18 +500,79 @@ def _utc_now_iso() -> str:
     """Utc now iso function."""
     return datetime.now(UTC).isoformat()
 
+def _job_status_conn(conn: sqlite3.Connection, job_id: str) -> str | None:
+    """Return the stored job status while the caller owns the transaction."""
+    row = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+    return str(row["status"]) if row else None
+
+def _blocks_cancelled_job(conn: sqlite3.Connection, job_id: str, status: str) -> bool:
+    """Return True when a write would resurrect a job the user stopped.
+
+    A run that is being torn down may still reach a write after ``/stop``.
+    Those writes must not undo the user's cancellation; only another explicit
+    ``cancelled`` write (or a resuming path that sets ``queued`` directly) may
+    change the row at that point.
+    """
+    if status == "cancelled":
+        return False
+    return _job_status_conn(conn, job_id) == "cancelled"
+
+def update_job_cancelled_direct(db_path: str, job_id: str) -> bool:
+    """Mark a job cancelled with a short-lived connection, bypassing the queue.
+
+    ``/stop`` must land in the database before the response returns even while
+    the single-writer queue is busy with another operation, so this write uses
+    its own connection with a bounded busy timeout. Returns False when the job
+    does not exist.
+    """
+    with db_connection(db_path, timeout=5.0) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        old_status = _job_status_conn(conn, job_id)
+        if old_status is None:
+            conn.rollback()
+            return False
+        if old_status in {"completed", "failed"}:
+            # Never rewind a finished turn: stopping is idempotent for it.
+            conn.rollback()
+            return True
+        conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'cancelled',
+                output = 'Stopped by user.',
+                error = NULL,
+                pending_question = NULL,
+                pending_tool_call_id = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (_utc_now_iso(), job_id),
+        )
+        conn.execute("DELETE FROM steering_messages WHERE job_id = ?", (job_id,))
+        if old_status != "cancelled":
+            _append_execution_event_conn(
+                conn,
+                job_id,
+                "status_change",
+                {
+                    "old_status": old_status,
+                    "new_status": "cancelled",
+                    "output": "Stopped by user.",
+                    "error": None,
+                },
+                source="runtime",
+            )
+    return True
+
 def _initial_goal_contract(prompt: str) -> dict[str, Any]:
-    """Infer an initial checklist from explicit request bullets when present."""
-    bullets: list = []
-    for line in prompt.splitlines():
-        match = re.match(r"\s*(?:[-*•]|\d+[.)])\s+(.+?)\s*$", line)
-        if match and match.group(1).strip():
-            bullets.append(match.group(1).strip().strip("*_` "))
-    criteria_text = bullets or [
-        f"Fulfill objective: {prompt.strip()}"
-        if prompt.strip()
-        else "Satisfy the user's request"
-    ]
+    """Deterministic goal contract from explicit request bullets.
+
+    This is the *fallback* contract used when the Task Intent Compiler did not
+    produce a specification (new job before intake, legacy data, migrations).
+    """
+    from .agent.task_intake import criteria_from_prompt
+
+    criteria_text: list = criteria_from_prompt(prompt)
     criteria: list = [
         {
             "id": f"criterion_{index}",
@@ -547,15 +584,16 @@ def _initial_goal_contract(prompt: str) -> dict[str, Any]:
     ]
     constraints: list = [
         text
-        for text in bullets
+        for text in criteria_text
         if re.search(
             r"\b(?:must not|do not|don't|without|unchanged|preserve|keep .* unchanged)\b",
             text,
             re.IGNORECASE,
         )
+        and text != (prompt or "").strip()
     ]
     return {
-        "objective": prompt.strip(),
+        "objective": (prompt or "").strip(),
         "criteria": criteria,
         "constraints": constraints,
         "pending_work": [],
@@ -563,65 +601,35 @@ def _initial_goal_contract(prompt: str) -> dict[str, Any]:
         "status": "active",
     }
 
-def _item_applies_to_objective(item: Any, objective: str) -> bool:
-    """Return whether an earlier explicit item still describes the new objective."""
-    if isinstance(item, dict):
-        value = (
-            item.get("description") or item.get("text") or item.get("item")
-            or item.get("issue") or item.get("action")
-        )
-    else:
-        value = item
-    text = str(value or "").strip()
-    if not text or text.casefold().startswith("fulfill objective:"):
-        return False
-    normalized_objective = re.sub(r"\s+", " ", objective.casefold()).strip()
-    normalized_text = re.sub(r"\s+", " ", text.casefold()).strip()
-    if normalized_text in normalized_objective:
-        return True
-    stop_words = {"the", "a", "an", "and", "or", "to", "for", "of", "in", "on", "with", "it", "this", "that", "still", "needed"}
-    words = {
-        word for word in re.findall(r"[a-z0-9]+", normalized_text)
-        if len(word) > 2 and word not in stop_words
-    }
-    if not words:
-        return False
-    objective_words = set(re.findall(r"[a-z0-9]+", normalized_objective))
-    return len(words & objective_words) / len(words) >= 0.5
-
-def _contract_for_steered_objective(
-    previous: dict[str, Any], objective: str
+def _initial_compiled_state(
+    objective: str, contract: dict[str, Any], task_context: dict[str, Any]
 ) -> dict[str, Any]:
-    """Refresh objective criteria while retaining only applicable explicit work."""
-    if str(previous.get("objective") or "").strip() == objective:
-        return previous
-    refreshed = _initial_goal_contract(objective)
-    prior_criteria = previous.get("criteria") or []
-    new_criteria = list(refreshed.get("criteria") or [])
-    new_descriptions = {
-        str(item.get("description") or "").casefold()
-        for item in new_criteria if isinstance(item, dict)
+    """Build the deterministic compiled snapshot used when intake is unavailable."""
+    return {
+        "version": 1,
+        "intent": "new_task",
+        "objective": str(objective or "").strip(),
+        "goal": str(
+            task_context.get("goal") or contract.get("objective") or objective or ""
+        ).strip(),
+        "criteria": [
+            {
+                "id": str(item.get("id") or f"ac_{index}"),
+                "description": str(item.get("description") or ""),
+                "status": str(item.get("status") or "pending"),
+                "evidence": item.get("evidence"),
+            }
+            for index, item in enumerate(contract.get("criteria") or [], 1)
+            if isinstance(item, dict) and item.get("description")
+        ],
+        "constraints": [str(x) for x in (contract.get("constraints") or [])],
+        "decisions": [str(x) for x in (task_context.get("decisions") or [])],
+        "project_facts": [str(x) for x in (task_context.get("project_facts") or [])],
+        "completed_work": [str(x) for x in (task_context.get("completed_work") or [])],
+        "pending_work": [str(x) for x in (task_context.get("pending_work") or [])],
+        "blockers": [str(x) for x in (task_context.get("blockers") or [])],
+        "verification": [str(x) for x in (task_context.get("verification") or [])],
     }
-    retained: list = []
-    for item in prior_criteria:
-        if not isinstance(item, dict) or item.get("status") == "passed":
-            continue
-        description = str(item.get("description") or "")
-        if (
-            _item_applies_to_objective(item, objective)
-            and description.casefold() not in new_descriptions
-        ):
-            retained.append(item)
-    refreshed["criteria"] = retained + new_criteria
-    refreshed["pending_work"] = [
-        item for item in (previous.get("pending_work") or [])
-        if _item_applies_to_objective(item, objective)
-    ]
-    # Blockers and stop state belong to the prior objective and must be re-earned.
-    refreshed["blockers"] = []
-    refreshed["status"] = "active"
-    refreshed["stop_reason"] = None
-    return refreshed
 
 def init_db(db_path: str) -> None:
     """Init db function."""
@@ -642,10 +650,6 @@ def init_db(db_path: str) -> None:
                 thinking_level TEXT,
                 thinking_level_overridden INTEGER NOT NULL DEFAULT 0,
                 mode TEXT NOT NULL DEFAULT 'agent',
-                parent_job_id TEXT,
-                parent_status TEXT NOT NULL DEFAULT 'active',
-                selected_categories TEXT NOT NULL DEFAULT '[]',
-                working_path TEXT,
                 workspace_root TEXT NOT NULL DEFAULT '/',
                 goal_contract TEXT NOT NULL DEFAULT '{}',
                 session_context TEXT NOT NULL DEFAULT '{}',
@@ -682,10 +686,6 @@ def init_db(db_path: str) -> None:
             ("session_context", "TEXT NOT NULL DEFAULT '{}'"),
             ("active_task", "TEXT NOT NULL DEFAULT '{}'"),
             ("task_history", "TEXT NOT NULL DEFAULT '[]'"),
-            ("parent_job_id", "TEXT"),
-            ("parent_status", "TEXT NOT NULL DEFAULT 'active'"),
-            ("selected_categories", "TEXT NOT NULL DEFAULT '[]'"),
-            ("working_path", "TEXT"),
             ("workspace_root", "TEXT NOT NULL DEFAULT '/'"),
             ("goal_contract", "TEXT NOT NULL DEFAULT '{}'"),
         ):
@@ -761,6 +761,9 @@ def init_db(db_path: str) -> None:
                 "objective": objective,
                 "goal_contract": contract,
                 "task_context": task_ctx,
+                "compiled_state": _initial_compiled_state(
+                    objective, contract, task_ctx
+                ),
             }
             conn.execute(
                 "UPDATE jobs SET session_context=?,active_task=?,goal_contract=?,task_history='[]' WHERE id=?",
@@ -773,12 +776,32 @@ def init_db(db_path: str) -> None:
             )
         if has_legacy_scratchpad:
             conn.execute("ALTER TABLE jobs DROP COLUMN scratchpad")
+        # Remove the retired process-spawning multi-agent schema. Children (old
+        # subagent child jobs) and the coordination registry are gone; existing
+        # parent jobs and their unrelated history/data are preserved.
+        if "parent_job_id" in columns:
+            conn.execute("DELETE FROM jobs WHERE parent_job_id IS NOT NULL")
+        conn.execute("DROP TABLE IF EXISTS execution_registry_history")
+        conn.execute("DROP TABLE IF EXISTS execution_registry")
+        conn.execute("DROP TABLE IF EXISTS execution_registry_sequences")
+        for legacy_column in (
+            "parent_job_id",
+            "parent_status",
+            "selected_categories",
+            "working_path",
+        ):
+            if legacy_column in columns:
+                conn.execute(f"ALTER TABLE jobs DROP COLUMN {legacy_column}")
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(jobs)")
+        }
         conn.execute("""
             CREATE TABLE IF NOT EXISTS steering_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id TEXT NOT NULL,
                 content TEXT NOT NULL,
                 requires_verification INTEGER NOT NULL DEFAULT 1,
+                compiled_state TEXT,
                 created_at TEXT NOT NULL
             )
             """)
@@ -789,6 +812,10 @@ def init_db(db_path: str) -> None:
         if "requires_verification" not in steering_columns:
             conn.execute(
                 "ALTER TABLE steering_messages ADD COLUMN requires_verification INTEGER NOT NULL DEFAULT 1"
+            )
+        if "compiled_state" not in steering_columns:
+            conn.execute(
+                "ALTER TABLE steering_messages ADD COLUMN compiled_state TEXT"
             )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_steering_messages_job_id "
@@ -812,77 +839,6 @@ def init_db(db_path: str) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_model_requests_job_id "
             "ON model_requests(job_id, id)"
-        )
-        conn.execute("""CREATE TABLE IF NOT EXISTS execution_registry (
-            id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, objective TEXT NOT NULL,
-            resource_ids TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL,
-            dependencies TEXT NOT NULL DEFAULT '[]', verification TEXT, result TEXT,
-            child_job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-            parent_job_id TEXT, owner TEXT NOT NULL DEFAULT '', attempt INTEGER NOT NULL DEFAULT 1,
-            last_heartbeat_at TEXT, error TEXT, agent_id INTEGER
-        )""")
-        registry_columns: set = {
-            row["name"] for row in conn.execute("PRAGMA table_info(execution_registry)")
-        }
-        for name, declaration in (
-            ("parent_job_id", "TEXT"),
-            ("owner", "TEXT NOT NULL DEFAULT ''"),
-            ("attempt", "INTEGER NOT NULL DEFAULT 1"),
-            ("last_heartbeat_at", "TEXT"),
-            ("error", "TEXT"),
-            ("agent_id", "INTEGER"),
-        ):
-            if name not in registry_columns:
-                conn.execute(
-                    f"ALTER TABLE execution_registry ADD COLUMN {name} {declaration}"
-                )
-        conn.execute("""CREATE TABLE IF NOT EXISTS execution_registry_sequences (
-            conversation_id TEXT PRIMARY KEY, next_id INTEGER NOT NULL
-        )""")
-        conversations = conn.execute(
-            "SELECT DISTINCT conversation_id FROM execution_registry ORDER BY conversation_id"
-        ).fetchall()
-        for conversation_row in conversations:
-            registry_conversation_id = conversation_row["conversation_id"]
-            existing_max = conn.execute(
-                "SELECT COALESCE(MAX(agent_id), 0) FROM execution_registry WHERE conversation_id=?",
-                (registry_conversation_id,),
-            ).fetchone()[0]
-            missing = conn.execute(
-                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id IS NULL ORDER BY created_at,id",
-                (registry_conversation_id,),
-            ).fetchall()
-            next_id = int(existing_max) + 1
-            for registry_row in missing:
-                conn.execute(
-                    "UPDATE execution_registry SET agent_id=? WHERE id=?",
-                    (next_id, registry_row["id"]),
-                )
-                next_id += 1
-            next_id = max(next_id, int(existing_max) + 1)
-            conn.execute(
-                "INSERT INTO execution_registry_sequences(conversation_id,next_id) VALUES(?,?) "
-                "ON CONFLICT(conversation_id) DO UPDATE SET next_id=MAX(next_id,excluded.next_id)",
-                (registry_conversation_id, next_id),
-            )
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_registry_agent_id ON execution_registry(conversation_id,agent_id)"
-        )
-        conn.execute(
-            "UPDATE execution_registry SET status=CASE status WHEN 'planned' THEN 'pending' WHEN 'active' THEN 'running' WHEN 'done' THEN 'completed' WHEN 'pending' THEN 'pending' WHEN 'running' THEN 'running' WHEN 'verifying' THEN 'verifying' WHEN 'completed' THEN 'completed' WHEN 'partially_completed' THEN 'partially_completed' WHEN 'blocked' THEN 'blocked' WHEN 'failed' THEN 'failed' WHEN 'cancelled' THEN 'cancelled' ELSE 'pending' END"
-        )
-        conn.execute(
-            "UPDATE execution_registry SET owner=conversation_id WHERE owner IS NULL OR owner='' "
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_execution_registry_conversation ON execution_registry(conversation_id, created_at)"
-        )
-        conn.execute("""CREATE TABLE IF NOT EXISTS execution_registry_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, registry_job_id TEXT NOT NULL,
-            changes TEXT NOT NULL, created_at TEXT NOT NULL
-        )""")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_execution_registry_history_job ON execution_registry_history(registry_job_id,id)"
         )
         request_columns: set = {
             row["name"] for row in conn.execute("PRAGMA table_info(model_requests)")
@@ -953,18 +909,34 @@ def create_job(
     thinking_level: str | None = None,
     workspace_root: str = "/",
     mode: str = "agent",
+    *,
+    compiled_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create job function."""
+    """Create job function.
+
+    ``compiled_state`` is an already-compiled task specification from the Task
+    Intent Compiler.  When omitted, the job starts with no compiled state and
+    the deterministic goal contract derived from the prompt.
+    """
+    if compiled_state is not None:
+        from .agent.task_intake import contract_from_state, normalize_compiled_state
+
+        compiled_state = normalize_compiled_state(compiled_state)
     now = _utc_now_iso()
     job_id = str(uuid.uuid4())
     history: list = [{"role": "user", "content": prompt}]
     initial_thinking_level = thinking_level
-    goal_contract = _initial_goal_contract(prompt) if mode == "agent" else {}
+    if mode != "agent":
+        goal_contract = {}
+    elif compiled_state is not None:
+        goal_contract = contract_from_state(compiled_state)
+    else:
+        goal_contract = _initial_goal_contract(prompt)
     task_context = empty_task_context()
 
     with _DB_LOCK, db_connection(db_path) as conn:
         previous = conn.execute(
-            "SELECT session_context FROM jobs WHERE workspace_root=? AND parent_job_id IS NULL "
+            "SELECT session_context FROM jobs WHERE workspace_root=? "
             "ORDER BY updated_at DESC LIMIT 1",
             (workspace_root,),
         ).fetchone()
@@ -986,12 +958,23 @@ def create_job(
         session_context.setdefault("project_facts", [])
         active_task: dict = {
             "id": str(uuid.uuid4()),
-            "objective": prompt.strip(),
+            "objective": (
+                str(compiled_state.get("objective") or "").strip()
+                if compiled_state is not None
+                else prompt.strip()
+            )
+            or prompt.strip(),
             "goal_contract": goal_contract,
             "task_context": task_context,
             "turn_history": [],
             "turn_state": {"stale_goal_warning_cleared": False},
         }
+        if compiled_state is not None:
+            active_task["compiled_state"] = compiled_state
+        else:
+            active_task["compiled_state"] = _initial_compiled_state(
+                prompt, goal_contract, task_context
+            )
         conn.execute(
             """
             INSERT INTO jobs(id, status, prompt, history, output, error, task_context, context_checkpoint, thinking_level, mode, workspace_root, goal_contract, session_context, active_task, task_history, created_at, updated_at)
@@ -1029,6 +1012,7 @@ def create_job(
         "status": "queued",
         "prompt": prompt,
         "history": history,
+        "compiled_state": active_task.get("compiled_state"),
         "output": None,
         "error": None,
         "pending_question": None,
@@ -1041,11 +1025,6 @@ def create_job(
         "thinking_level": initial_thinking_level,
         "thinking_level_overridden": False,
         "mode": mode,
-        "parent_job_id": None,
-        "parent_status": "active",
-        "outstanding_jobs": [],
-        "selected_categories": [],
-        "working_path": None,
         "workspace_root": workspace_root,
         "goal_contract": goal_contract,
         "created_at": now,
@@ -1085,7 +1064,6 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
             job["pending_question"] = (
                 json.loads(job["pending_question"]) if job.get("pending_question") else None
             )
-            job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
             job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
             job["session_context"] = json.loads(job.get("session_context") or "{}")
             job["active_task"] = json.loads(job.get("active_task") or "{}")
@@ -1103,7 +1081,6 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
             return None
             
         # These need to be called outside the queue operation
-        job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
         job.update(job_token_usage(db_path, job_id))
         return job
     else:
@@ -1126,12 +1103,10 @@ def get_job(db_path: str, job_id: str) -> dict[str, Any] | None:
         job["pending_question"] = (
             json.loads(job["pending_question"]) if job.get("pending_question") else None
         )
-        job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
         job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
         job["session_context"] = json.loads(job.get("session_context") or "{}")
         job["active_task"] = json.loads(job.get("active_task") or "{}")
         job["task_history"] = json.loads(job.get("task_history") or "[]")
-        job["outstanding_jobs"] = list_child_job_snapshots(db_path, job_id)
         job.update(job_token_usage(db_path, job_id))
         return job
 
@@ -1141,8 +1116,21 @@ def update_goal_contract(db_path: str, job_id: str, contract: dict[str, Any]) ->
         row = conn.execute(
             "SELECT active_task FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
+        if _blocks_cancelled_job(conn, job_id, "running"):
+            return
         active = json.loads(row["active_task"] or "{}") if row else {}
         active["goal_contract"] = contract
+        compiled = active.get("compiled_state")
+        if isinstance(compiled, dict) and compiled:
+            compiled = dict(compiled)
+            compiled["criteria"] = [
+                dict(item) for item in (contract.get("criteria") or [])
+                if isinstance(item, dict)
+            ]
+            compiled["constraints"] = list(
+                contract.get("constraints") or compiled.get("constraints") or []
+            )
+            active["compiled_state"] = compiled
         conn.execute(
             "UPDATE jobs SET goal_contract=?,active_task=?,updated_at=? WHERE id=?",
             (
@@ -1156,7 +1144,13 @@ def update_goal_contract(db_path: str, job_id: str, contract: dict[str, Any]) ->
 def update_goal_contract_for_task(
     db_path: str, job_id: str, task_id: str, contract: dict[str, Any]
 ) -> bool:
-    """Compare-and-set evaluator output for the episode it evaluated."""
+    """Compare-and-set evaluator output for the episode it evaluated.
+
+    The evaluator is the only writer allowed to transition a criterion to
+    ``passed``, so its criteria are mirrored into the compiled specification.
+    """
+    from .agent.task_intake import normalize_compiled_state
+
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
@@ -1164,10 +1158,32 @@ def update_goal_contract_for_task(
         ).fetchone()
         if not row:
             return False
+        if _blocks_cancelled_job(conn, job_id, "running"):
+            return False
         active = json.loads(row["active_task"] or "{}")
         if active.get("id") != task_id:
             return False
         active["goal_contract"] = contract
+        if isinstance(active.get("compiled_state"), dict) and active["compiled_state"]:
+            compiled = normalize_compiled_state(active["compiled_state"])
+            compiled["criteria"] = [
+                {
+                    "id": str(item.get("id") or f"ac_{index}"),
+                    "description": str(item.get("description") or ""),
+                    "status": str(item.get("status") or "pending"),
+                    "evidence": item.get("evidence"),
+                }
+                for index, item in enumerate(contract.get("criteria") or [], 1)
+                if isinstance(item, dict)
+            ]
+            compiled["constraints"] = list(contract.get("constraints") or compiled.get("constraints") or [])
+            compiled["pending_work"] = [
+                str(item) for item in (contract.get("pending_work") or [])
+            ]
+            compiled["blockers"] = [
+                str(item) for item in (contract.get("blockers") or [])
+            ]
+            active["compiled_state"] = compiled
         conn.execute(
             "UPDATE jobs SET goal_contract=?,active_task=?,updated_at=? WHERE id=?",
             (
@@ -1233,15 +1249,22 @@ def update_job_mode(db_path: str, job_id: str, mode: str) -> dict[str, Any] | No
                 (mode, json.dumps(active), _utc_now_iso(), job_id),
             )
         else:
-            contract = json.loads(existing["goal_contract"] or "{}")
-            if not contract:
-                contract = _initial_goal_contract(existing["prompt"])
             active = json.loads(
                 conn.execute(
                     "SELECT active_task FROM jobs WHERE id=?", (job_id,)
                 ).fetchone()["active_task"]
                 or "{}"
             )
+            contract = json.loads(existing["goal_contract"] or "{}")
+            if not contract:
+                from .agent.task_intake import contract_from_state
+
+                compiled = active.get("compiled_state")
+                contract = (
+                    contract_from_state(compiled)
+                    if isinstance(compiled, dict) and compiled
+                    else _initial_goal_contract(existing["prompt"])
+                )
             active["goal_contract"] = contract
             conn.execute(
                 "UPDATE jobs SET mode=?,goal_contract=?,active_task=?,updated_at=? WHERE id=?",
@@ -1255,966 +1278,18 @@ def update_job_mode(db_path: str, job_id: str, mode: str) -> dict[str, Any] | No
             )
     return get_job(db_path, job_id)
 
-def create_subagent_job(
-    db_path: str,
-    *,
-    parent_job_id: str,
-    goal: str,
-    selected_categories: list[str],
-    working_path: str,
-    thinking_level: str,
-) -> dict[str, Any]:
-    """Create a persisted child job with validated execution parameters."""
-    import os
-
-    if not isinstance(goal, str) or not goal.strip():
-        raise ValueError("subagent_goal_required")
-    if not isinstance(selected_categories, list) or not all(
-        isinstance(category, str) and category.strip()
-        for category in selected_categories
-    ):
-        raise ValueError("invalid_selected_categories")
-    if not isinstance(working_path, str) or not os.path.isabs(working_path):
-        raise ValueError("working_path_must_be_absolute")
-    if thinking_level not in {"none", "low", "medium", "high"}:
-        raise ValueError("invalid_thinking_level")
-    now = _utc_now_iso()
-    child_id = str(uuid.uuid4())
-    normalized_categories = sorted(
-        {category.strip() for category in selected_categories}
-    )
-    history: list = [{"role": "user", "content": goal}]
-    with _DB_LOCK, db_connection(db_path) as conn:
-        parent = conn.execute(
-            "SELECT mode FROM jobs WHERE id = ?", (parent_job_id,)
-        ).fetchone()
-        if not parent:
-            raise ValueError("parent_job_not_found")
-        goal_contract = (
-            _initial_goal_contract(goal.strip()) if parent["mode"] == "agent" else {}
-        )
-        conn.execute(
-            """INSERT INTO jobs(
-                id,status,prompt,history,output,error,task_context,context_checkpoint,
-                thinking_level,parent_job_id,parent_status,selected_categories,working_path,goal_contract,created_at,updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                child_id,
-                "queued",
-                goal.strip(),
-                json.dumps(history),
-                None,
-                None,
-                json.dumps(empty_task_context()),
-                0,
-                thinking_level,
-                parent_job_id,
-                "active",
-                json.dumps(normalized_categories),
-                working_path,
-                json.dumps(goal_contract),
-                now,
-                now,
-            ),
-        )
-    return {
-        "id": child_id,
-        "status": "queued",
-        "prompt": goal.strip(),
-        "history": history,
-        "output": None,
-        "error": None,
-        "thinking_level": thinking_level,
-        "parent_job_id": parent_job_id,
-        "parent_status": "active",
-        "outstanding_jobs": [],
-        "selected_categories": normalized_categories,
-        "working_path": working_path,
-        "goal_contract": goal_contract,
-        "created_at": now,
-        "updated_at": now,
-    }
-
-def list_subagent_jobs(db_path: str, parent_job_id: str) -> list[dict[str, Any]]:
-    """Return child jobs for a parent in creation order."""
-    with db_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT id FROM jobs WHERE parent_job_id = ? ORDER BY created_at,id",
-            (parent_job_id,),
-        ).fetchall()
-    return [job for row in rows if (job := get_job(db_path, row["id"])) is not None]
-
-def list_child_job_snapshots(db_path: str, parent_job_id: str) -> list[dict[str, Any]]:
-    """Return a compact durable snapshot of every child task for a parent."""
-    with db_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT id,prompt,status FROM jobs WHERE parent_job_id=? ORDER BY created_at,id",
-            (parent_job_id,),
-        ).fetchall()
-    return [
-        {
-            "job_id": row["id"],
-            "objective": row["prompt"],
-            "status": row["status"],
-            "required_before_completion": True,
-        }
-        for row in rows
-    ]
-
-def set_parent_coordination_status(
-    db_path: str, parent_job_id: str, status: str
-) -> None:
-    """Persist the coordinator's execution state independently of job lifecycle."""
-    if status not in {"active", "waiting_for_children"}:
-        raise ValueError("invalid_parent_status")
-    with _DB_LOCK, db_connection(db_path) as conn:
-        cursor = conn.execute(
-            "UPDATE jobs SET parent_status=?,updated_at=? WHERE id=? AND parent_job_id IS NULL",
-            (status, _utc_now_iso(), parent_job_id),
-        )
-        if cursor.rowcount == 0:
-            raise ValueError("parent_job_not_found")
-
-def mark_interrupted_subagents_failed(db_path: str) -> list[dict[str, Any]]:
-    """Mark children left running by a backend restart as failed and return them."""
-    now = _utc_now_iso()
-    with _DB_LOCK, db_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT id,parent_job_id FROM jobs WHERE parent_job_id IS NOT NULL AND status IN ('queued','running')"
-        ).fetchall()
-        conn.execute(
-            "UPDATE jobs SET status='failed',output=NULL,error='subagent_interrupted_by_backend_restart',updated_at=? "
-            "WHERE parent_job_id IS NOT NULL AND status IN ('queued','running')",
-            (now,),
-        )
-    return [
-        {
-            "id": row["id"],
-            "parent_job_id": row["parent_job_id"],
-            "status": "failed",
-            "error": "subagent_interrupted_by_backend_restart",
-        }
-        for row in rows
-    ]
-
-def append_subagent_summary(
-    db_path: str, parent_job_id: str, child_job_id: str, summary: str
-) -> bool:
-    """Store one child result as internal parent context, guarded against duplicates."""
-    with _DB_LOCK, db_connection(db_path) as conn:
-        child = conn.execute(
-            "SELECT j.parent_job_id,j.status,j.error,j.output,j.prompt,j.goal_contract,"
-            "(SELECT agent_id FROM execution_registry WHERE conversation_id=? AND child_job_id=j.id) AS agent_id "
-            "FROM jobs j WHERE j.id=?",
-            (parent_job_id, child_job_id),
-        ).fetchone()
-        parent = conn.execute(
-            "SELECT status,history FROM jobs WHERE id=?", (parent_job_id,)
-        ).fetchone()
-        if not child or child["parent_job_id"] != parent_job_id or not parent:
-            return False
-        history = _history_without_internal_control(
-            json.loads(parent["history"] or "[]")
-        )
-        if any(
-            item.get("system_type") == "subagent_result"
-            and item.get("child_job_id") == child_job_id
-            for item in history
-            if isinstance(item, dict)
-        ):
-            return False
-        if child["agent_id"] is None:
-            # Older or manually-created child jobs may not have been linked to
-            # the execution registry yet. Allocate the same public integer ID
-            # used by spawn receipts so result messages never expose job UUIDs.
-            agent_id = _allocate_agent_registry_id(conn, parent_job_id)
-            registry_id = str(uuid.uuid4())
-            now = _utc_now_iso()
-            conn.execute(
-                "INSERT INTO execution_registry "
-                "(id,conversation_id,objective,resource_ids,status,dependencies,child_job_id,"
-                "created_at,updated_at,owner,attempt,agent_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    registry_id,
-                    parent_job_id,
-                    child["prompt"] or "Subagent task",
-                    "[]",
-                    child["status"] or "running",
-                    "[]",
-                    child_job_id,
-                    now,
-                    now,
-                    parent_job_id,
-                    1,
-                    agent_id,
-                ),
-            )
-        else:
-            agent_id = int(child["agent_id"])
-        detail = summary or child["output"] or child["error"] or "No summary returned."
-        try:
-            child_goal = json.loads(child["goal_contract"] or "{}")
-        except (TypeError, ValueError):
-            child_goal: dict = {}
-        if isinstance(child_goal, dict) and child_goal.get("status") == "blocked":
-            blockers = child_goal.get("blockers") or []
-            detail = f"Child goal blocked. Blockers: {json.dumps(blockers, ensure_ascii=False)}\n{detail}"
-        context_row = conn.execute(
-            "SELECT task_context FROM jobs WHERE id=?", (parent_job_id,)
-        ).fetchone()
-        try:
-            task_context = (
-                json.loads(context_row["task_context"] or "{}")
-                if context_row
-                else empty_task_context()
-            )
-        except (TypeError, ValueError):
-            task_context = empty_task_context()
-        subagent_results = task_context.setdefault("subagents", [])
-        concise_result = f"id {agent_id}: {str(detail).strip()[:500]}"
-        subagent_results[:] = [
-            x
-            for x in subagent_results
-            if not (isinstance(x, str) and x.startswith(f"id {agent_id}:"))
-        ]
-        subagent_results.append(concise_result)
-        task_context["subagents"] = subagent_results[-50:]
-        completed = task_context.setdefault("completed_work", [])
-        completed.append(f"Subagent {agent_id} returned a result")
-        history.append(
-            {
-                "role": "assistant",
-                "system_type": "subagent_result",
-                "child_job_id": child_job_id,
-                "id": agent_id,
-                "content": f"Subagent result (id: {agent_id}):\n{detail}",
-            }
-        )
-        # Live workers keep ownership of running parents; restart recovery
-        # explicitly requeues stale parents after collecting child failures.
-        next_status = parent["status"]
-        conn.execute(
-            "UPDATE jobs SET history=?,task_context=?,status=?,updated_at=? WHERE id=?",
-            (
-                json.dumps(history),
-                json.dumps(task_context, ensure_ascii=False),
-                next_status,
-                _utc_now_iso(),
-                parent_job_id,
-            ),
-        )
-        _sync_history_events_conn(conn, parent_job_id, history, source="subagent")
-        return True
-
 def delete_job(db_path: str, job_id: str) -> bool:
     """Delete one persisted job and return whether it existed."""
     with _DB_LOCK, db_connection(db_path) as conn:
-        registry_ids: list = [
-            r[0]
-            for r in conn.execute(
-                "SELECT id FROM execution_registry WHERE conversation_id=?", (job_id,)
-            ).fetchall()
-        ]
-        if registry_ids:
-            placeholders = ",".join("?" for _ in registry_ids)
-            conn.execute(
-                f"DELETE FROM execution_registry_history WHERE registry_job_id IN ({placeholders})",
-                registry_ids,
-            )
-        conn.execute(
-            "DELETE FROM execution_registry WHERE conversation_id = ?", (job_id,)
-        )
-        conn.execute(
-            "DELETE FROM execution_registry_sequences WHERE conversation_id = ?",
-            (job_id,),
-        )
         conn.execute("DELETE FROM steering_messages WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM model_requests WHERE job_id = ?", (job_id,))
         conn.execute("DELETE FROM execution_events WHERE job_id = ?", (job_id,))
         cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
     return cursor.rowcount > 0
 
-def delete_orphaned_subagent_jobs(db_path: str) -> list[str]:
-    """Delete subagent jobs whose parent is missing, including their descendants."""
-    deleted: list[str] = []
-    while True:
-        with db_connection(db_path) as conn:
-            rows = conn.execute(
-                """SELECT child.id FROM jobs AS child
-                   LEFT JOIN jobs AS parent ON parent.id = child.parent_job_id
-                   WHERE child.parent_job_id IS NOT NULL AND parent.id IS NULL
-                   ORDER BY child.created_at, child.id"""
-            ).fetchall()
-        if not rows:
-            return deleted
-        batch_deleted: int = 0
-        for row in rows:
-            if delete_job(db_path, row["id"]):
-                deleted.append(row["id"])
-                batch_deleted += 1
-        if not batch_deleted:
-            return deleted
-
-def manage_execution_registry(
-    db_path: str,
-    conversation_id: str,
-    action: str,
-    *,
-    owner: str | None = None,
-    **args: Any,
-) -> dict[str, Any]:
-    """Validate and execute one conversation-scoped registry operation."""
-    allowed: set = {
-        "action",
-        "conversation_id",
-        "id",
-        "objective",
-        "resource_ids",
-        "status",
-        "dependencies",
-        "verification",
-        "result",
-        "parent_job_id",
-        "child_job_id",
-        "error",
-    }
-    if not isinstance(conversation_id, str) or not conversation_id.strip():
-        raise ValueError("invalid_conversation_id")
-    if set(args) - (allowed - {"action", "conversation_id"}):
-        raise ValueError("invalid_fields")
-    if action not in {"list", "get", "create", "update"}:
-        raise ValueError("invalid_action")
-    if get_job(db_path, conversation_id) is None:
-        raise ValueError("conversation_not_found")
-    target_id = args.get("id") or args.get("child_job_id")
-    if action in {"get", "update"} and (
-        not isinstance(target_id, str) or not target_id.strip()
-    ):
-        raise ValueError("registry_id_required")
-    if action == "create" and set(args) - {
-        "objective",
-        "resource_ids",
-        "status",
-        "dependencies",
-        "verification",
-        "result",
-        "parent_job_id",
-        "child_job_id",
-        "error",
-    }:
-        raise ValueError("invalid_fields")
-    if action == "update" and set(args) - {
-        "id",
-        "objective",
-        "resource_ids",
-        "status",
-        "dependencies",
-        "verification",
-        "result",
-        "parent_job_id",
-        "child_job_id",
-        "error",
-    }:
-        raise ValueError("invalid_fields")
-    if action == "list" and args:
-        raise ValueError("invalid_fields")
-    if action == "get" and set(args) - {"id", "child_job_id"}:
-        raise ValueError("invalid_fields")
-    if action == "create":
-        objective = args.get("objective")
-        if not isinstance(objective, str) or not objective.strip():
-            raise ValueError("invalid_objective")
-        status = args.get("status", "pending")
-        if status not in {
-            "pending",
-            "running",
-            "verifying",
-            "completed",
-            "partially_completed",
-            "blocked",
-            "failed",
-            "cancelled",
-        }:
-            raise ValueError("invalid_status")
-        if "verification" in args:
-            _validate_registry_verification(args["verification"])
-        for key in ("verification", "result", "error"):
-            if key in args and args[key] is not None and not isinstance(args[key], str):
-                args[key] = json.dumps(args[key], ensure_ascii=False)
-        rid = str(uuid.uuid4())
-        now = _utc_now_iso()
-        resources = args.get("resource_ids", [])
-        deps = args.get("dependencies", [])
-        if not isinstance(resources, list) or not all(
-            isinstance(x, str) and x.strip() for x in resources
-        ):
-            raise ValueError("invalid_resource_ids")
-        if not isinstance(deps, list) or not all(
-            isinstance(x, str) and x.strip() for x in deps
-        ):
-            raise ValueError("invalid_dependencies")
-        parent_id = args.get("parent_job_id")
-        if parent_id is not None and not _registry_id_exists(
-            db_path, conversation_id, parent_id
-        ):
-            raise ValueError("invalid_parent_job_id")
-        child_id = args.get("child_job_id")
-        if child_id is not None and not _job_in_conversation(
-            db_path, conversation_id, child_id
-        ):
-            raise ValueError("invalid_child_job_id")
-        with _DB_LOCK, db_connection(db_path) as conn:
-            agent_id = _allocate_agent_registry_id(conn, conversation_id)
-            conn.execute(
-                "INSERT INTO execution_registry (id,conversation_id,objective,resource_ids,status,dependencies,verification,result,child_job_id,created_at,updated_at,parent_job_id,owner,attempt,last_heartbeat_at,error,agent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    rid,
-                    conversation_id,
-                    objective.strip(),
-                    json.dumps(resources),
-                    status,
-                    json.dumps(deps),
-                    args.get("verification"),
-                    args.get("result"),
-                    child_id,
-                    now,
-                    now,
-                    parent_id,
-                    owner or conversation_id,
-                    1,
-                    None,
-                    args.get("error"),
-                    agent_id,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",
-                (rid, json.dumps(args), now),
-            )
-        action, args, target_id = "get", {"id": rid}, rid
-    with db_connection(db_path) as conn:
-        if action == "list":
-            rows = conn.execute(
-                "SELECT * FROM execution_registry WHERE conversation_id=? ORDER BY created_at,id",
-                (conversation_id,),
-            ).fetchall()
-            return {
-                "jobs": [_registry_view(conn, row) for row in rows],
-                "coordination": _registry_coordination(rows),
-            }
-        row = conn.execute(
-            "SELECT * FROM execution_registry WHERE conversation_id=? AND (id=? OR child_job_id=?)",
-            (conversation_id, target_id, target_id),
-        ).fetchone()
-        if not row and _job_in_conversation(db_path, conversation_id, target_id):
-            child_job = get_job(db_path, target_id)
-            if child_job and child_job.get("parent_job_id"):
-                link_child_execution(
-                    db_path,
-                    conversation_id,
-                    target_id,
-                    child_job.get("prompt") or "Delegated subagent task",
-                    registry_id=target_id,
-                )
-                row = conn.execute(
-                    "SELECT * FROM execution_registry WHERE conversation_id=? AND (id=? OR child_job_id=?)",
-                    (conversation_id, target_id, target_id),
-                ).fetchone()
-    if not row:
-        raise ValueError("registry_job_not_found")
-    if action == "get":
-        with db_connection(db_path) as conn:
-            return _registry_view(conn, row)
-    changes: dict = {
-        k: v
-        for k, v in args.items()
-        if k not in {"id", "child_job_id"}
-        or (k == "child_job_id" and "id" in args and args["id"] != v)
-    }
-    if not changes and set(args) <= {"id", "child_job_id"}:
-        raise ValueError("no_updates")
-    now = _utc_now_iso()
-    for key in ("resource_ids", "dependencies"):
-        if key in changes:
-            if not isinstance(changes[key], list) or not all(
-                isinstance(x, str) and x.strip() for x in changes[key]
-            ):
-                raise ValueError("invalid_" + key)
-            changes[key] = json.dumps(changes[key])
-    fields: set = {
-        "objective",
-        "resource_ids",
-        "status",
-        "dependencies",
-        "verification",
-        "result",
-        "parent_job_id",
-        "child_job_id",
-        "error",
-    }
-    if set(changes) - fields:
-        raise ValueError("invalid_fields")
-    if "objective" in changes and (
-        not isinstance(changes["objective"], str) or not changes["objective"].strip()
-    ):
-        raise ValueError("invalid_objective")
-    if "status" in changes and changes["status"] not in {
-        "pending",
-        "running",
-        "verifying",
-        "completed",
-        "partially_completed",
-        "blocked",
-        "failed",
-        "cancelled",
-    }:
-        raise ValueError("invalid_status")
-    if "verification" in changes:
-        _validate_registry_verification(changes["verification"])
-    for key in ("verification", "result", "error"):
-        if (
-            key in changes
-            and changes[key] is not None
-            and not isinstance(changes[key], str)
-        ):
-            changes[key] = json.dumps(changes[key], ensure_ascii=False)
-    if (
-        "parent_job_id" in changes
-        and changes["parent_job_id"] is not None
-        and not _registry_id_exists(db_path, conversation_id, changes["parent_job_id"])
-    ):
-        raise ValueError("invalid_parent_job_id")
-    if (
-        "child_job_id" in changes
-        and changes["child_job_id"] is not None
-        and not _job_in_conversation(db_path, conversation_id, changes["child_job_id"])
-    ):
-        raise ValueError("invalid_child_job_id")
-    with _DB_LOCK, db_connection(db_path) as conn:
-        current = conn.execute(
-            "SELECT id,status,attempt FROM execution_registry WHERE conversation_id=? AND (id=? OR child_job_id=?)",
-            (conversation_id, target_id, target_id),
-        ).fetchone()
-        if not current and _job_in_conversation(db_path, conversation_id, target_id):
-            child_job = get_job(db_path, target_id)
-            if child_job and child_job.get("parent_job_id"):
-                link_child_execution(
-                    db_path,
-                    conversation_id,
-                    target_id,
-                    child_job.get("prompt") or "Delegated subagent task",
-                    registry_id=target_id,
-                )
-                current = conn.execute(
-                    "SELECT id,status,attempt FROM execution_registry WHERE conversation_id=? AND (id=? OR child_job_id=?)",
-                    (conversation_id, target_id, target_id),
-                ).fetchone()
-        if not current:
-            raise ValueError("registry_job_not_found")
-        record_id = current["id"]
-        if (
-            "status" in changes
-            and changes["status"] == "running"
-            and current["status"]
-            in {"failed", "blocked", "cancelled", "partially_completed"}
-        ):
-            conn.execute(
-                "UPDATE execution_registry SET attempt=attempt+1 WHERE id=?",
-                (record_id,),
-            )
-        if changes:
-            conn.execute(
-                "UPDATE execution_registry SET "
-                + ",".join(f"{k}=?" for k in changes)
-                + ",updated_at=? WHERE id=?",
-                (*changes.values(), now, record_id),
-            )
-            conn.execute(
-                "INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",
-                (record_id, json.dumps(args), now),
-            )
-        row = conn.execute(
-            "SELECT * FROM execution_registry WHERE id=?", (record_id,)
-        ).fetchone()
-        return _registry_view(conn, row)
-
-def _allocate_agent_registry_id(conn: sqlite3.Connection, conversation_id: str) -> int:
-    """Allocate a stable, conversation-local integer ID for an agent-visible task."""
-    sequence = conn.execute(
-        "SELECT next_id FROM execution_registry_sequences WHERE conversation_id=?",
-        (conversation_id,),
-    ).fetchone()
-    if sequence:
-        agent_id = int(sequence["next_id"])
-        conn.execute(
-            "UPDATE execution_registry_sequences SET next_id=? WHERE conversation_id=?",
-            (agent_id + 1, conversation_id),
-        )
-    else:
-        maximum = conn.execute(
-            "SELECT COALESCE(MAX(agent_id),0) FROM execution_registry WHERE conversation_id=?",
-            (conversation_id,),
-        ).fetchone()[0]
-        agent_id = int(maximum) + 1
-        conn.execute(
-            "INSERT INTO execution_registry_sequences(conversation_id,next_id) VALUES(?,?)",
-            (conversation_id, agent_id + 1),
-        )
-    return agent_id
-
-def manage_execution_registry_for_agent(
-    db_path: str,
-    conversation_id: str,
-    action: str,
-    *,
-    owner: str | None = None,
-    **args: Any,
-) -> dict[str, Any]:
-    """Translate short agent selectors and hide internal registry identifiers."""
-    short_id = args.pop("id", None)
-    task_selector = args.pop("task", None)
-    args.pop("conversation_id", None)
-    args.pop("parent_job_id", None)
-    args.pop("child_job_id", None)
-
-    if action in {"get", "update"}:
-        target = _resolve_agent_registry_target(
-            db_path, conversation_id, action, owner, short_id, task_selector
-        )
-        if isinstance(target, dict):
-            return target
-        args["id"] = target
-    elif short_id is not None or task_selector is not None:
-        return {"error": "selectors_not_allowed_for_action", "action": action}
-
-    if action in {"create", "update"}:
-        dependencies = args.get("dependencies")
-        if dependencies is not None:
-            if not isinstance(dependencies, list):
-                return {"error": "invalid_dependencies"}
-            resolved: list = []
-            for dependency in dependencies:
-                dep_id = _resolve_agent_dependency(db_path, conversation_id, dependency)
-                resolved.append(dep_id if dep_id is not None else str(dependency))
-            args["dependencies"] = resolved
-        if owner and owner != conversation_id:
-            with db_connection(db_path) as conn:
-                parent = conn.execute(
-                    "SELECT id FROM execution_registry WHERE conversation_id=? AND child_job_id=?",
-                    (conversation_id, owner),
-                ).fetchone()
-            if parent:
-                args["parent_job_id"] = parent["id"]
-
-    try:
-        result = manage_execution_registry(
-            db_path, conversation_id, action, owner=owner, **args
-        )
-    except RegistryValidationError as exc:
-        return exc.as_tool_result()
-    if action == "list":
-        with db_connection(db_path) as conn:
-            rows = conn.execute(
-                "SELECT * FROM execution_registry WHERE conversation_id=? ORDER BY agent_id",
-                (conversation_id,),
-            ).fetchall()
-            return {"jobs": [_agent_registry_view(conn, row) for row in rows]}
-    return _agent_registry_view_by_internal_id(db_path, result["id"])
-
-def _resolve_agent_registry_target(
-    db_path: str,
-    conversation_id: str,
-    action: str,
-    owner: str | None,
-    short_id: Any,
-    task_selector: Any,
-) -> str | dict[str, Any]:
-    """Resolve agent registry target function."""
-    with db_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM execution_registry WHERE conversation_id=? ORDER BY agent_id",
-            (conversation_id,),
-        ).fetchall()
-        if short_id is not None:
-            if isinstance(short_id, bool) or not isinstance(short_id, int):
-                return {"error": "invalid_task_id"}
-            row = conn.execute(
-                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=?",
-                (conversation_id, short_id),
-            ).fetchone()
-            return row["id"] if row else {"error": "task_not_found", "id": short_id}
-        if task_selector is not None:
-            if not isinstance(task_selector, str) or not task_selector.strip():
-                return {"error": "invalid_task_selector"}
-            key = task_selector.strip().casefold()
-            matches: list = [
-                row for row in rows if row["objective"].strip().casefold() == key
-            ]
-        else:
-            matches: list = []
-            if owner:
-                linked: list = [row for row in rows if row["child_job_id"] == owner]
-                if len(linked) == 1:
-                    return linked[0]["id"]
-                matches = (
-                    linked if linked else [row for row in rows if row["owner"] == owner]
-                )
-                if action == "update" and not linked:
-                    active_statuses: set = {
-                        "pending",
-                        "running",
-                        "verifying",
-                        "partially_completed",
-                        "blocked",
-                        "failed",
-                    }
-                    matches: list = [
-                        row for row in matches if row["status"] in active_statuses
-                    ]
-            if not matches:
-                return {"error": "task_not_found", "candidates": []}
-        if not matches:
-            return {"error": "task_not_found", "candidates": []}
-        if len(matches) > 1:
-            return {
-                "error": "ambiguous_task",
-                "candidates": [
-                    {"id": row["agent_id"], "objective": row["objective"]}
-                    for row in matches
-                ],
-            }
-        return matches[0]["id"]
-
-def _resolve_agent_dependency(
-    db_path: str, conversation_id: str, dependency: Any
-) -> str | None:
-    """Resolve agent dependency function."""
-    with db_connection(db_path) as conn:
-        if isinstance(dependency, int) and not isinstance(dependency, bool):
-            row = conn.execute(
-                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=?",
-                (conversation_id, dependency),
-            ).fetchone()
-            return row["id"] if row else None
-        if not isinstance(dependency, str):
-            return None
-        text = dependency.strip()
-        if text.isdigit():
-            row = conn.execute(
-                "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=?",
-                (conversation_id, int(text)),
-            ).fetchone()
-            if row:
-                return row["id"]
-        rows = conn.execute(
-            "SELECT id FROM execution_registry WHERE conversation_id=? AND lower(trim(objective))=lower(?)",
-            (conversation_id, text),
-        ).fetchall()
-        return rows[0]["id"] if len(rows) == 1 else None
-
-def _agent_registry_view_by_internal_id(
-    db_path: str, internal_id: str
-) -> dict[str, Any]:
-    """Agent registry view by internal id function."""
-    with db_connection(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM execution_registry WHERE id=?", (internal_id,)
-        ).fetchone()
-        return _agent_registry_view(conn, row) if row else {"error": "task_not_found"}
-
-def _agent_registry_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    """Agent registry view function."""
-    full = _registry_view(conn, row)
-    ids: dict = {
-        item["id"]: item["agent_id"]
-        for item in conn.execute(
-            "SELECT id,agent_id FROM execution_registry WHERE conversation_id=?",
-            (row["conversation_id"],),
-        ).fetchall()
-    }
-    dependencies: list = []
-    unresolved: list = []
-    for dependency in full["dependencies"]:
-        public_id = ids.get(dependency)
-        dependencies.append(public_id if public_id is not None else dependency)
-        if public_id is None:
-            unresolved.append(dependency)
-    result: dict = {
-        "id": row["agent_id"],
-        "objective": row["objective"],
-        "status": row["status"],
-    }
-    for key in ("resource_ids", "verification", "result", "error", "attempt"):
-        value = full.get(key)
-        if value not in (None, [], ""):
-            result[key] = value
-    if dependencies:
-        result["dependencies"] = dependencies
-    if unresolved:
-        result["unresolved_dependencies"] = unresolved
-    if full.get("worker"):
-        result["worker"] = full["worker"]
-    return result
-
-def registry_agent_id(
-    db_path: str, conversation_id: str, registry_id: str
-) -> int | None:
-    """Return an agent-facing task number for an internal registry UUID."""
-    with db_connection(db_path) as conn:
-        row = conn.execute(
-            "SELECT agent_id FROM execution_registry WHERE conversation_id=? AND id=?",
-            (conversation_id, registry_id),
-        ).fetchone()
-        return int(row["agent_id"]) if row and row["agent_id"] is not None else None
-
-def link_child_execution(
-    db_path: str,
-    conversation_id: str,
-    child_job_id: str,
-    objective: str,
-    registry_id: str | None = None,
-) -> str:
-    """Create or bind the registry record for an automatically spawned worker."""
-    now = _utc_now_iso()
-    with _DB_LOCK, db_connection(db_path) as conn:
-        existing = conn.execute(
-            "SELECT id FROM execution_registry WHERE conversation_id=? AND (id=? OR child_job_id=?)",
-            (conversation_id, child_job_id, child_job_id),
-        ).fetchone()
-        if existing:
-            conn.execute(
-                "UPDATE execution_registry SET child_job_id=?, status='running', updated_at=?, last_heartbeat_at=COALESCE(last_heartbeat_at, ?) WHERE id=?",
-                (child_job_id, now, now, existing["id"]),
-            )
-            return existing["id"]
-        candidate = conn.execute(
-            "SELECT id FROM execution_registry WHERE conversation_id=? AND objective=? AND (child_job_id IS NULL OR child_job_id='') ORDER BY created_at DESC LIMIT 1",
-            (conversation_id, objective),
-        ).fetchone()
-        if candidate:
-            conn.execute(
-                "UPDATE execution_registry SET child_job_id=?, status='running', updated_at=?, last_heartbeat_at=COALESCE(last_heartbeat_at, ?) WHERE id=?",
-                (child_job_id, now, now, candidate["id"]),
-            )
-            conn.execute(
-                "INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",
-                (
-                    candidate["id"],
-                    json.dumps({"status": "running", "child_job_id": child_job_id}),
-                    now,
-                ),
-            )
-            return candidate["id"]
-        rid = registry_id or child_job_id
-        agent_id = _allocate_agent_registry_id(conn, conversation_id)
-        conn.execute(
-            "INSERT INTO execution_registry (id,conversation_id,objective,resource_ids,status,dependencies,verification,result,child_job_id,created_at,updated_at,parent_job_id,owner,attempt,last_heartbeat_at,error,agent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                rid,
-                conversation_id,
-                objective,
-                "[]",
-                "running",
-                "[]",
-                None,
-                None,
-                child_job_id,
-                now,
-                now,
-                None,
-                conversation_id,
-                1,
-                now,
-                None,
-                agent_id,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO execution_registry_history(registry_job_id,changes,created_at) VALUES(?,?,?)",
-            (rid, json.dumps({"status": "running", "child_job_id": child_job_id}), now),
-        )
-    return rid
-
-def _registry_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    """Registry view function."""
-    item = dict(row)
-    item.pop("agent_id", None)
-    item["resource_ids"] = json.loads(item["resource_ids"])
-    item["dependencies"] = json.loads(item["dependencies"])
-    item["verification"] = _decode_registry_verification(item.get("verification"))
-    item["history"] = [
-        dict(h)
-        for h in conn.execute(
-            "SELECT changes,created_at FROM execution_registry_history WHERE registry_job_id=? ORDER BY id",
-            (item["id"],),
-        )
-    ]
-    item["unresolved_dependencies"] = [
-        d
-        for d in item["dependencies"]
-        if not conn.execute(
-            "SELECT 1 FROM execution_registry WHERE (id=? OR child_job_id=?) AND conversation_id=?",
-            (d, d, item["conversation_id"]),
-        ).fetchone()
-    ]
-    child = (
-        conn.execute(
-            "SELECT status,output,error FROM jobs WHERE id=?", (item["child_job_id"],)
-        ).fetchone()
-        if item["child_job_id"]
-        else None
-    )
-    item["worker"] = dict(child) if child else None
-    if child:
-        if child["error"]:
-            item["error"] = child["error"]
-        elif child["status"] not in {"queued", "running", "completed"}:
-            item["error"] = child["output"] or child["status"]
-    return item
-
-def _registry_id_exists(db_path: str, conversation_id: str, registry_id: Any) -> bool:
-    """Registry id exists function."""
-    with db_connection(db_path) as conn:
-        return bool(
-            conn.execute(
-                "SELECT 1 FROM execution_registry WHERE (id=? OR child_job_id=?) AND conversation_id=?",
-                (registry_id, registry_id, conversation_id),
-            ).fetchone()
-        )
-
-def _job_in_conversation(db_path: str, conversation_id: str, job_id: Any) -> bool:
-    """Job in conversation function."""
-    with db_connection(db_path) as conn:
-        return bool(
-            conn.execute(
-                "WITH RECURSIVE descendants(id) AS (SELECT id FROM jobs WHERE id=? UNION ALL SELECT jobs.id FROM jobs JOIN descendants ON jobs.parent_job_id=descendants.id) SELECT 1 FROM descendants WHERE id=?",
-                (conversation_id, job_id),
-            ).fetchone()
-        )
-
-def _registry_coordination(rows: list[sqlite3.Row]) -> dict[str, Any]:
-    """Registry coordination function."""
-    owners: dict[str, list[str]] = {}
-    ids: set = {r["id"] for r in rows}
-    unresolved: list = []
-    for r in rows:
-        for resource in json.loads(r["resource_ids"]):
-            owners.setdefault(resource, []).append(r["id"])
-        for dep in json.loads(r["dependencies"]):
-            if dep not in ids:
-                unresolved.append({"job_id": r["id"], "dependency": dep})
-    return {
-        "overlapping_resources": {k: v for k, v in owners.items() if len(v) > 1},
-        "unresolved_dependencies": unresolved,
-    }
-
 def delete_all_jobs(db_path: str) -> int:
     """Delete all persisted jobs and return the number removed."""
     with _DB_LOCK, db_connection(db_path) as conn:
-        conn.execute("DELETE FROM execution_registry_history")
-        conn.execute("DELETE FROM execution_registry")
-        conn.execute("DELETE FROM execution_registry_sequences")
         conn.execute("DELETE FROM execution_events")
         conn.execute("DELETE FROM steering_messages")
         conn.execute("DELETE FROM model_requests")
@@ -2384,20 +1459,17 @@ def update_job(
     update_thinking_level: bool = False,
 ) -> None:
     """Update job function."""
-    from .database_queue import PRIORITY_STANDARD, PRIORITY_STOP
-    
+    from .database_queue import PRIORITY_STANDARD
+
     now = _utc_now_iso()
     history_json = (
-        json.dumps(_history_without_internal_control(history))
+        json.dumps(history)
         if history is not None
         else None
     )
     question_json = (
         json.dumps(pending_question) if pending_question is not None else None
     )
-
-    # Use highest priority for cancel/stop operations to ensure immediate response
-    priority = PRIORITY_STOP if status == "cancelled" else PRIORITY_STANDARD
 
     # Use queue if available and it manages the same database.
     if (
@@ -2410,6 +1482,8 @@ def update_job(
                 "SELECT status FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
             old_status = current_row["status"] if current_row else None
+            if _blocks_cancelled_job(conn, job_id, status):
+                return
             conn.execute(
                 """
                 UPDATE jobs
@@ -2438,15 +1512,11 @@ def update_job(
                     job_id,
                 ),
             )
-            conn.execute(
-                "UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?",
-                (now, now, status, error, job_id, job_id),
-            )
             if history is not None:
                 _sync_history_events_conn(
                     conn,
                     job_id,
-                    _history_without_internal_control(history),
+                    history,
                     source="runtime",
                 )
             if old_status is not None and old_status != status:
@@ -2465,7 +1535,7 @@ def update_job(
         
         future = _db_queue_worker.submit_operation(
             _update_job_operation,
-            priority=priority,
+            priority=PRIORITY_STANDARD,
             timeout=30.0,
             operation_name=f"update_job({job_id[:8]},{status})"
         )
@@ -2477,6 +1547,8 @@ def update_job(
                 "SELECT status FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
             old_status = current_row["status"] if current_row else None
+            if _blocks_cancelled_job(conn, job_id, status):
+                return
             conn.execute(
                 """
                 UPDATE jobs
@@ -2505,15 +1577,11 @@ def update_job(
                     job_id,
                 ),
             )
-            conn.execute(
-                "UPDATE execution_registry SET last_heartbeat_at=?, updated_at=?, error=CASE WHEN ?='failed' THEN COALESCE(?, error) ELSE error END WHERE child_job_id=? OR id=?",
-                (now, now, status, error, job_id, job_id),
-            )
             if history is not None:
                 _sync_history_events_conn(
                     conn,
                     job_id,
-                    _history_without_internal_control(history),
+                    history,
                     source="runtime",
                 )
             if old_status is not None and old_status != status:
@@ -2547,26 +1615,15 @@ def empty_task_context() -> dict[str, Any]:
         "subagents": [],
     }
 
-def _criteria_from_prompt(prompt: str) -> list[str]:
-    """Build the current turn's criteria from plain text or Markdown bullets."""
-    import re
+def _is_short_followup_steering(objective: str) -> bool:
+    """Return True for flow-control follow-ups that must not reset a running goal.
 
-    text = str(prompt or "").strip()
-    bullet_items: list = []
-    for line in text.splitlines():
-        match = re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)(.+?)\s*$", line)
-        if match:
-            bullet_items.append(match.group(1).strip())
-    return bullet_items or ([text] if text else [])
+    The intake skip rules and steering consumers share one definition so the
+    compiler is never invoked for "continue"/"push"-style wrappers.
+    """
+    from .agent.task_intake import is_short_followup
 
-def _task_context_for_prompt(context: dict[str, Any], prompt: str) -> dict[str, Any]:
-    """Start prompt-scoped progress fields from the newly received user turn."""
-    goal = str(prompt or "").strip()
-    refreshed = dict(context or empty_task_context())
-    refreshed["goal"] = goal
-    refreshed["acceptance_criteria"] = _criteria_from_prompt(goal)
-    refreshed["completed_work"] = []
-    return refreshed
+    return is_short_followup(objective)
 
 def update_task_context(
     db_path: str,
@@ -2582,6 +1639,8 @@ def update_task_context(
         ).fetchone()
         active = json.loads(row["active_task"] or "{}") if row else {}
         if expected_task_id is not None and active.get("id") != expected_task_id:
+            return
+        if _blocks_cancelled_job(conn, job_id, "running"):
             return
         # Skip the DB write and event when nothing has actually changed.
         # This eliminates the redundant no-op context_update events that
@@ -2644,8 +1703,20 @@ def start_task_episode(
     objective: str,
     history_start_index: int | None = None,
     expected_task_id: str | None = None,
+    *,
+    compiled_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Archive the active episode and initialize a fresh task contract/context."""
+    """Archive the active episode and initialize a fresh task contract/context.
+
+    The current episode is archived (with its result and status) before the
+    fresh episode starts.  A new episode always clears the job's terminal
+    output/error so the next run begins cleanly.
+    """
+    if compiled_state is not None:
+        from .agent.task_intake import contract_from_state, normalize_compiled_state
+
+        compiled_state = normalize_compiled_state(compiled_state)
+    now = _utc_now_iso()
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -2663,76 +1734,287 @@ def start_task_episode(
                 "archived_at": _utc_now_iso(),
             }
         )
-        contract = _initial_goal_contract(objective)
+        if compiled_state is not None:
+            contract = contract_from_state(compiled_state)
+            objective = str(compiled_state.get("objective") or objective)
+        else:
+            contract = _initial_goal_contract(objective)
         context = empty_task_context()
         context["goal"] = objective
-        context["acceptance_criteria"] = []   # defensive reset: prior episode may have populated this
+        context["acceptance_criteria"] = [
+            str(item.get("description") or "")
+            for item in ((compiled_state or {}).get("criteria") or [])
+            if isinstance(item, dict) and item.get("description")
+        ]
+        if compiled_state is not None:
+            context["constraints"] = list(compiled_state.get("constraints") or [])
+            context["decisions"] = list(compiled_state.get("decisions") or [])
         active: dict = {
             "id": str(uuid.uuid4()),
             "objective": objective,
             "goal_contract": contract,
             "task_context": context,
             "turn_history": [],
-            "turn_state": {"stale_goal_warning_cleared": False},
+            "turn_state": {
+                "stale_goal_warning_cleared": compiled_state is not None
+            },
             "history_start_index": history_start_index
             if history_start_index is not None
             else len(json.loads(row["history"] or "[]")),
         }
+        if compiled_state is not None:
+            active["compiled_state"] = compiled_state
         conn.execute(
-            "UPDATE jobs SET prompt=?,task_history=?,active_task=?,goal_contract=?,task_context=?,context_checkpoint=0,output=NULL,error=NULL WHERE id=?",
+            "UPDATE jobs SET prompt=?,task_history=?,active_task=?,goal_contract=?,task_context=?,context_checkpoint=0,output=NULL,error=NULL,updated_at=? WHERE id=?",
             (
                 objective,
                 json.dumps(history, ensure_ascii=False),
                 json.dumps(active, ensure_ascii=False),
                 json.dumps(contract, ensure_ascii=False),
                 json.dumps(context, ensure_ascii=False),
+                now,
                 job_id,
             ),
         )
     return active
 
-def classify_and_maybe_start_task(
+def apply_compiled_state(
     db_path: str,
     job_id: str,
-    message: str,
-    classifier: Any,
+    *,
+    expected_task_id: str | None,
+    expected_version: int | None = None,
+    compiled_state: dict[str, Any],
+    new_episode_objective: str | None = None,
     history_start_index: int | None = None,
-) -> bool:
-    """Classify a turn and switch episodes only on a clear positive result."""
-    while True:
+) -> str:
+    """Persist a compiled specification under optimistic concurrency control.
+
+    Returns ``"applied"`` on success, ``"new_task"`` when a fresh episode was
+    started, ``"stale"`` when the version/task changed underneath the compile,
+    or ``"missing"`` when the job does not exist.  The compiler never gains a
+    second chance to overwrite a newer specification.
+    """
+    from .agent.task_intake import contract_from_state, normalize_compiled_state
+
+    compiled_state = normalize_compiled_state(compiled_state)
+    is_new_task = new_episode_objective is not None
+    if is_new_task:
+        result = start_task_episode(
+            db_path,
+            job_id,
+            new_episode_objective,
+            history_start_index,
+            expected_task_id=expected_task_id,
+            compiled_state=compiled_state,
+        )
+        if result is None:
+            return "missing" if get_job(db_path, job_id) is None else "stale"
+        return "new_task"
+    with _DB_LOCK, db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT active_task,goal_contract,task_context FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if not row:
+            return "missing"
+        active = json.loads(row["active_task"] or "{}")
+        if expected_task_id is not None and active.get("id") != expected_task_id:
+            return "stale"
+        current = normalize_compiled_state(active.get("compiled_state") or {})
+        if expected_version is not None and int(current.get("version") or 0) != int(expected_version):
+            return "stale"
+        if int(compiled_state.get("version") or 0) <= int(current.get("version") or 0):
+            return "stale"
+        contract = json.loads(row["goal_contract"] or "{}") or {}
+        contract = contract_from_state(compiled_state, contract)
+        previous_context = json.loads(row["task_context"] or "{}") or empty_task_context()
+        context = dict(previous_context)
+        context["goal"] = str(compiled_state.get("goal") or "")
+        context["acceptance_criteria"] = [
+            str(item.get("description") or "")
+            for item in (compiled_state.get("criteria") or [])
+            if isinstance(item, dict) and item.get("description")
+        ]
+        context["constraints"] = list(compiled_state.get("constraints") or [])
+        if compiled_state.get("decisions"):
+            # Decisions are agent-owned once execution starts; the compiler only
+            # carries the ones it was shown, so an empty spec must not erase them.
+            context["decisions"] = list(compiled_state["decisions"])
+        if compiled_state.get("intent") == "new_task":
+            context["completed_work"] = []
+            context["pending_work"] = []
+            context["blockers"] = []
+            context["verification"] = []
+        active["compiled_state"] = compiled_state
+        active["goal_contract"] = contract
+        active["objective"] = str(compiled_state.get("objective") or active.get("objective") or "")
+        active["turn_state"] = {
+            **(active.get("turn_state") or {}),
+            "stale_goal_warning_cleared": True,
+        }
+        episode_context = dict(context)
+        episode_context["project_facts"] = []
+        active["task_context"] = episode_context
+        conn.execute(
+            "UPDATE jobs SET task_context=?,active_task=?,goal_contract=?,updated_at=? WHERE id=?",
+            (
+                json.dumps(context, ensure_ascii=False),
+                json.dumps(active, ensure_ascii=False),
+                json.dumps(contract, ensure_ascii=False),
+                _utc_now_iso(),
+                job_id,
+            ),
+        )
+        session_row = conn.execute(
+            "SELECT session_context FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if session_row and compiled_state.get("project_facts"):
+            session = json.loads(session_row["session_context"] or "{}")
+            session["project_facts"] = list(compiled_state.get("project_facts") or [])
+            conn.execute(
+                "UPDATE jobs SET session_context=? WHERE id=?",
+                (json.dumps(session, ensure_ascii=False), job_id),
+            )
+        _append_execution_event_conn(
+            conn,
+            job_id,
+            "context_update",
+            {"context": context, "intent": compiled_state.get("intent"), "version": compiled_state.get("version")},
+            source="task_intake",
+        )
+    return "applied"
+
+def update_compiled_turn(
+    db_path: str,
+    job_id: str,
+    spec: Any,
+    *,
+    expected_task_id: str | None,
+    expected_version: int,
+    running: bool,
+    message: str,
+    current_state: dict[str, Any] | None = None,
+) -> str:
+    """Persist one compiled turn.
+
+    * Running: attach the merged snapshot to the queued steering message.
+    * Idle: apply the merged snapshot to the active episode (version CAS).
+
+    Returns ``"attached"``, ``"applied"``, ``"stale"`` or ``"missing"``.
+    """
+    from .agent.task_intake import merge_spec, normalize_compiled_state
+
+    base_state = normalize_compiled_state(current_state or {})
+    if running:
+        # Repeated compiles within one task only keep evaluator verdicts; the
+        # pending criteria are replaced by the newest specification so stale
+        # pending items do not accumulate across recompiles.
+        base_state = {
+            **base_state,
+            "criteria": [
+                item
+                for item in (base_state.get("criteria") or [])
+                if item.get("status") == "passed"
+            ],
+        }
+        merged = merge_spec(base_state, spec, version=int(expected_version) + 1)
+        with _DB_LOCK, db_connection(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT active_task FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if not row:
+                return "missing"
+            active = json.loads(row["active_task"] or "{}")
+            if expected_task_id is not None and active.get("id") != expected_task_id:
+                return "stale"
+            current = normalize_compiled_state(active.get("compiled_state") or {})
+            if int(current.get("version") or 0) != int(expected_version):
+                return "stale"
+            pending = conn.execute(
+                "SELECT id FROM steering_messages WHERE job_id=? AND content=? "
+                "ORDER BY id DESC LIMIT 1",
+                (job_id, message),
+            ).fetchone()
+            if not pending:
+                return "stale"
+            conn.execute(
+                "UPDATE steering_messages SET compiled_state=? WHERE id=?",
+                (json.dumps(merged, ensure_ascii=False), pending["id"]),
+            )
+        return "attached"
+
+    job = get_job(db_path, job_id) or {}
+    active = job.get("active_task") or {}
+    if expected_task_id is not None and active.get("id") != expected_task_id:
+        return "stale"
+    current = normalize_compiled_state(current_state or {})
+    # The persisted criteria are authoritative: a modification merges onto
+    # whatever the evaluator and earlier compiles left there.
+    persisted_criteria = (active.get("compiled_state") or {}).get("criteria")
+    if not isinstance(persisted_criteria, list) or not persisted_criteria:
+        persisted_criteria = json.loads(job.get("goal_contract") or "{}").get("criteria")
+    if isinstance(persisted_criteria, list) and persisted_criteria:
+        current["criteria"] = [
+            {
+                "id": str(item.get("id") or f"ac_{index}"),
+                "description": str(item.get("description") or ""),
+                "status": str(item.get("status") or "pending"),
+                "evidence": item.get("evidence"),
+            }
+            for index, item in enumerate(persisted_criteria, 1)
+            if isinstance(item, dict) and item.get("description")
+        ]
+    merged = merge_spec(current, spec, version=int(expected_version) + 1)
+    return apply_compiled_state(
+        db_path,
+        job_id,
+        expected_task_id=expected_task_id,
+        expected_version=int(expected_version),
+        compiled_state=merged,
+    )
+
+
+def apply_compiled_state_with_retry(
+    db_path: str,
+    job_id: str,
+    *,
+    expected_task_id: str | None,
+    compiler: Any,
+) -> str:
+    """Compile a turn against the fresh state and apply under version CAS.
+
+    ``compiler`` receives ``(job, current_compiled_state)`` and returns a
+    :class:`~agent_backend.app.agent.task_intake.TaskSpec`.  A stale compare-and-
+    set triggers exactly one recompile against the newer state; a second
+    conflict is reported as ``"stale"`` and never overwrites the winner.
+    """
+    from .agent.task_intake import IntakeError, merge_spec
+
+    outcome = "stale"
+    for _attempt in range(2):
         job = get_job(db_path, job_id)
         if not job:
-            return False
+            return "missing"
         active = job.get("active_task") or {}
-        task_id = active.get("id")
+        current = active.get("compiled_state") or {}
         try:
-            _clf_result = classifier(
-                str(active.get("objective") or job.get("prompt") or ""), message
-            )
-            # Classifier may return a dict {"new_task": bool, "requires_verification": bool}
-            # or a plain bool for backwards compatibility with monkeypatched tests.
-            if isinstance(_clf_result, dict):
-                is_new_task = _clf_result.get("new_task") is True
-            else:
-                is_new_task = _clf_result is True
-        except Exception:
-            return False
-        latest = get_job(db_path, job_id)
-        if not latest:
-            return False
-        if (latest.get("active_task") or {}).get("id") != task_id:
-            # Another response switched tasks while this classifier was running.
-            # Reclassify this response against the now active episode.
-            continue
-        if not is_new_task:
-            return False
-        if (
-            start_task_episode(
-                db_path, job_id, message, history_start_index, expected_task_id=task_id
-            )
-            is not None
-        ):
-            return True
+            spec = compiler(job, current)
+        except IntakeError:
+            return "unavailable"
+        merged = merge_spec(current, spec, version=int(current.get("version") or 0) + 1)
+        outcome = apply_compiled_state(
+            db_path,
+            job_id,
+            expected_task_id=active.get("id"),
+            expected_version=int(current.get("version") or 0),
+            compiled_state=merged,
+        )
+        if outcome != "stale":
+            return outcome
+        expected_task_id = active.get("id")
+    return outcome
 
 def update_goal_in_episode(db_path: str, job_id: str, new_goal: str) -> bool:
     """Update the goal field of the active episode without resetting context.
@@ -2788,7 +2070,7 @@ def list_jobs_by_status(db_path: str, *, status: str) -> list[str]:
     """Return job IDs matching a given status."""
     with db_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT id FROM jobs WHERE status = ? AND parent_job_id IS NULL ORDER BY created_at ASC",
+            "SELECT id FROM jobs WHERE status = ? ORDER BY created_at ASC",
             (status,),
         ).fetchall()
     return [row["id"] for row in rows]
@@ -2798,7 +2080,7 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
     safe_limit = max(1, min(int(limit), 500))
     with db_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM jobs WHERE parent_job_id IS NULL ORDER BY created_at DESC LIMIT ?",
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
             (safe_limit,),
         ).fetchall()
 
@@ -2812,12 +2094,10 @@ def list_jobs(db_path: str, *, limit: int = 50) -> list[dict[str, Any]]:
         job["pending_question"] = (
             json.loads(job["pending_question"]) if job.get("pending_question") else None
         )
-        job["selected_categories"] = json.loads(job.get("selected_categories") or "[]")
         job["goal_contract"] = json.loads(job.get("goal_contract") or "{}")
         job["session_context"] = json.loads(job.get("session_context") or "{}")
         job["active_task"] = json.loads(job.get("active_task") or "{}")
         job["task_history"] = json.loads(job.get("task_history") or "[]")
-        job["outstanding_jobs"] = list_child_job_snapshots(db_path, job["id"])
         job.update(job_token_usage(db_path, job["id"]))
         jobs.append(job)
     return jobs
@@ -2831,11 +2111,13 @@ def submit_human_response(
 ) -> dict[str, Any] | None:
     """Queue steering while a job runs, or resume a stopped conversation.
 
-    ``requires_verification`` controls whether this turn is allowed to mutate
-    the active goal contract and task context goal/acceptance_criteria.  Pass
-    False for social/acknowledgement turns ("hi", "continue", "good work") that
-    carry no substantive requirements so they cannot silently overwrite the
-    active objective.
+    Persisting the turn itself never mutates the task specification.  When a
+    running job later consumes the steering message, the Task Intent Compiler
+    output stored beside the message is applied under a version check (see
+    :func:`consume_steering_messages`).  For an idle job the queued turn is
+    compiled by the worker before it starts (see :func:`apply_compiled_state`).
+    ``requires_verification`` records whether the turn carries real
+    requirements so social/acknowledgement turns never rewrite the objective.
     """
     steering_queued: bool = False
     with _DB_LOCK, db_connection(db_path) as conn:
@@ -2851,43 +2133,13 @@ def submit_human_response(
                 raise ValueError("active_task_changed")
         if job["status"] == "queued":
             raise ValueError("job_not_resumable")
-        history = _history_without_internal_control(json.loads(job["history"] or "[]"))
+        history = json.loads(job["history"] or "[]")
         active = json.loads(job.get("active_task") or "{}")
-        contract = json.loads(job.get("goal_contract") or "{}")
-        active["turn_state"] = {"stale_goal_warning_cleared": False}
-
-        # Only refresh goal/context/criteria for turns that carry real requirements.
-        # Non-substantive turns (acks, flow-control) still get appended to history
-        # but must not silently overwrite the active objective.
-        if requires_verification:
-            previous_goal = str(
-                (json.loads(job.get("task_context") or "{}")).get("goal") or ""
-            ).strip()
-            objective = str(response_text or "").strip()
-            context = _task_context_for_prompt(
-                json.loads(job.get("task_context") or "{}"), objective
-            )
-            if objective != previous_goal:
-                context["pending_work"] = []
-                context["blockers"] = []
-                active["turn_state"]["stale_goal_warning_cleared"] = True
-            passed = [
-                item for item in (contract.get("criteria") or [])
-                if isinstance(item, dict) and item.get("status") == "passed"
-            ]
-            if passed:
-                active.setdefault("turn_history", []).append(
-                    {"criteria": passed, "archived_at": _utc_now_iso()}
-                )
-            contract = _contract_for_steered_objective(contract, objective)
-            active["objective"] = objective
-            active["task_context"] = {
-                key: value for key, value in context.items() if key != "project_facts"
-            }
-            active["goal_contract"] = contract
-        else:
-            # Non-substantive turn: preserve existing context unchanged.
-            context = json.loads(job.get("task_context") or "{}")
+        active["turn_state"] = {
+            **(active.get("turn_state") or {}),
+            "stale_goal_warning_cleared": False,
+        }
+        context = json.loads(job.get("task_context") or "{}")
 
         if job["status"] == "running":
             now = _utc_now_iso()
@@ -2896,7 +2148,9 @@ def submit_human_response(
                 "VALUES (?, ?, ?, ?)",
                 (job_id, response_text, int(requires_verification), now),
             )
-            conn.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
+            conn.execute(
+                "UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id)
+            )
             _append_execution_event_conn(
                 conn,
                 job_id,
@@ -2909,15 +2163,6 @@ def submit_human_response(
             )
             steering_queued: bool = True
         else:
-            conn.execute(
-                "UPDATE jobs SET task_context=?,active_task=?,goal_contract=? WHERE id=?",
-                (
-                    json.dumps(context, ensure_ascii=False),
-                    json.dumps(active, ensure_ascii=False),
-                    json.dumps(contract, ensure_ascii=False),
-                    job_id,
-                ),
-            )
             if job.get("pending_tool_call_id"):
                 history.append(
                     {
@@ -2976,7 +2221,7 @@ def submit_human_response(
                 WHERE id = ?
                 """,
                 (
-                    json.dumps(_history_without_internal_control(history)),
+                    json.dumps(history),
                     _utc_now_iso(),
                     job_id,
                 ),
@@ -2987,6 +2232,39 @@ def submit_human_response(
     if updated_job and steering_queued:
         updated_job["steering_queued"] = True
     return updated_job
+
+
+def archive_superseded_criteria(
+    db_path: str,
+    job_id: str,
+    previous_contract: dict[str, Any] | None,
+    *,
+    task_id: str | None = None,
+) -> None:
+    """Archive passed criteria before a compiled specification replaces them."""
+    passed = [
+        item
+        for item in ((previous_contract or {}).get("criteria") or [])
+        if isinstance(item, dict) and item.get("status") == "passed"
+    ]
+    if not passed:
+        return
+    with _DB_LOCK, db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT active_task FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if not row:
+            return
+        active = json.loads(row["active_task"] or "{}")
+        if task_id is not None and active.get("id") != task_id:
+            return
+        active.setdefault("turn_history", []).append(
+            {"criteria": passed, "archived_at": _utc_now_iso()}
+        )
+        conn.execute(
+            "UPDATE jobs SET active_task=? WHERE id=?",
+            (json.dumps(active, ensure_ascii=False), job_id),
+        )
 
 
 def retry_failed_job(db_path: str, job_id: str) -> dict[str, Any] | None:
@@ -3028,7 +2306,7 @@ def cancel_pending_question(db_path: str, job_id: str) -> dict[str, Any] | None:
         job = dict(row)
         if job["status"] != "awaiting_input" or not job.get("pending_question"):
             raise ValueError("job_not_awaiting_input")
-        history = _history_without_internal_control(json.loads(job["history"] or "[]"))
+        history = json.loads(job["history"] or "[]")
         pending_id = str(job.get("pending_tool_call_id") or "")
         if pending_id:
             cleaned: list[dict[str, Any]] = []
@@ -3073,7 +2351,15 @@ def cancel_pending_question(db_path: str, job_id: str) -> dict[str, Any] | None:
 def consume_steering_messages(
     db_path: str, job_id: str, history: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Append pending steering messages to history and return the appended items."""
+    """Append queued steering to history and apply any compiled specifications.
+
+    Compilation happens at ingress, never under this lock.  Each consumed
+    message carries an optional compiled state; it is only applied when its
+    version is strictly newer than the run's compiled version, so a late
+    compile can never overwrite a newer specification.
+    """
+    from .agent.task_intake import contract_from_state, normalize_compiled_state
+
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -3081,68 +2367,66 @@ def consume_steering_messages(
             return []
 
         rows = conn.execute(
-            "SELECT id, content, requires_verification FROM steering_messages WHERE job_id = ? ORDER BY id",
+            "SELECT id, content, requires_verification, compiled_state FROM steering_messages "
+            "WHERE job_id = ? ORDER BY id",
             (job_id,),
         ).fetchall()
         if not rows:
             return []
 
         messages: list = [{"role": "user", "content": row["content"]} for row in rows]
-
-        # Find the last substantive message (requires_verification=1) to use as
-        # the new objective/context.  If none exist, keep the current state.
-        substantive_rows: list = [
-            row for row in rows if row["requires_verification"] != 0
-        ]
         active_row = conn.execute(
             "SELECT active_task,goal_contract,task_context FROM jobs WHERE id=?",
             (job_id,),
         ).fetchone()
         active = json.loads(active_row["active_task"] or "{}")
-        previous_context = json.loads(active_row["task_context"] or "{}")
-        previous_goal = str(previous_context.get("goal") or "").strip()
+        current_state = normalize_compiled_state(active.get("compiled_state") or {})
+        context = json.loads(active_row["task_context"] or "{}")
+        contract = json.loads(active_row["goal_contract"] or "{}")
 
-        if substantive_rows:
-            # Refresh task context and contract from the last substantive steering turn.
-            # Steering is within the current task episode: criteria/pending_work/blockers
-            # are refreshed, but the formal task objective is preserved unchanged.
-            last_substantive = substantive_rows[-1]["content"]
-            objective = str(last_substantive or "").strip()
-            context = _task_context_for_prompt(previous_context, objective)
-            previous_contract = json.loads(active_row["goal_contract"] or "{}")
-            contract = _contract_for_steered_objective(previous_contract, objective)
-            # Restore the original objective — steering does not change the task.
-            contract["objective"] = previous_contract.get("objective", objective)
-            passed = [
-                item for item in (previous_contract.get("criteria") or [])
-                if isinstance(item, dict) and item.get("status") == "passed"
+        # Apply the newest compiled steering payload that is strictly newer.
+        applied: dict[str, Any] | None = None
+        for row in rows:
+            raw = row["compiled_state"]
+            if not raw:
+                continue
+            try:
+                candidate = normalize_compiled_state(json.loads(raw))
+            except (TypeError, ValueError):
+                continue
+            if int(candidate.get("version") or 0) > int(current_state.get("version") or 0):
+                applied = candidate
+                current_state = candidate
+        if applied is not None:
+            contract = contract_from_state(applied, contract)
+            context = dict(context)
+            context["goal"] = str(applied.get("goal") or "")
+            context["acceptance_criteria"] = [
+                str(item.get("description") or "")
+                for item in (applied.get("criteria") or [])
+                if isinstance(item, dict) and item.get("description")
             ]
-            if passed:
-                active.setdefault("turn_history", []).append(
-                    {"criteria": passed, "archived_at": _utc_now_iso()}
-                )
-            if objective != previous_goal:
+            context["constraints"] = list(applied.get("constraints") or [])
+            context["decisions"] = list(applied.get("decisions") or [])
+            if applied.get("intent") == "new_task":
+                context["completed_work"] = []
                 context["pending_work"] = []
                 context["blockers"] = []
-                active["turn_state"] = {
-                    **(active.get("turn_state") or {}),
-                    "stale_goal_warning_cleared": True,
-                }
+                context["verification"] = []
+            active["compiled_state"] = applied
             active["goal_contract"] = contract
-            active["task_context"] = {
-                key: value for key, value in context.items() if key != "project_facts"
-            }
-        else:
-            # All queued messages are non-substantive – keep current objective unchanged.
-            context = previous_context
-            contract = json.loads(
-                conn.execute(
-                    "SELECT goal_contract FROM jobs WHERE id=?", (job_id,)
-                ).fetchone()["goal_contract"]
-                or "{}"
+            active["objective"] = str(
+                applied.get("objective") or active.get("objective") or ""
             )
+            active["turn_state"] = {
+                **(active.get("turn_state") or {}),
+                "stale_goal_warning_cleared": True,
+            }
 
-        updated_history = _history_without_internal_control(history) + messages
+        active["task_context"] = {
+            key: value for key, value in context.items() if key != "project_facts"
+        }
+        updated_history = history + messages
         conn.execute(
             "UPDATE jobs SET history = ?, task_context = ?, active_task = ?, goal_contract = ?, updated_at = ? WHERE id = ?",
             (
@@ -3174,20 +2458,28 @@ def finalize_job_or_continue(
     expected_task_id: str | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Persist a result, continuing if steering arrived during its last LLM call."""
-    history = _history_without_internal_control(history)
+    history = history
     with _DB_LOCK, db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute(
-            "SELECT id,active_task,task_context FROM jobs WHERE id = ?", (job_id,)
+            "SELECT id,status,active_task,task_context FROM jobs WHERE id = ?", (job_id,)
         ).fetchone()
         if not job:
             return False, history
+        old_status = str(job["status"] or "")
         active_task = json.loads(job["active_task"] or "{}")
+        if _blocks_cancelled_job(conn, job_id, status):
+            latest = conn.execute(
+                "SELECT history FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            return False, (
+                json.loads(latest["history"] or "[]") if latest else history
+            )
         if expected_task_id is not None and active_task.get("id") != expected_task_id:
             latest = conn.execute(
                 "SELECT history FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
-            return True, _history_without_internal_control(
+            return True, (
                 json.loads(latest["history"] or "[]") if latest else history
             )
         if status in {"completed", "awaiting_input", "failed", "blocked", "cancelled"}:
@@ -3199,45 +2491,86 @@ def finalize_job_or_continue(
             rows: list = []
         else:
             rows = conn.execute(
-                "SELECT id, content, requires_verification FROM steering_messages WHERE job_id = ? ORDER BY id",
+                "SELECT id, content, requires_verification, compiled_state FROM steering_messages WHERE job_id = ? ORDER BY id",
                 (job_id,),
             ).fetchall()
+            new_episode_pending = any(
+                isinstance(
+                    json.loads(row["compiled_state"]) if row["compiled_state"] else None,
+                    dict,
+                )
+                and json.loads(row["compiled_state"]).get("intent") == "new_task"
+                for row in rows
+            )
+            if status == "completed" and rows:
+                # A turn that starts a new episode arrived while the final
+                # model call was in flight. The old episode was evaluated
+                # against the old specification, so its completion must not be
+                # recorded as the new episode's result.
+                for row in rows:
+                    if not row["compiled_state"]:
+                        continue
+                    try:
+                        late_spec = json.loads(row["compiled_state"])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(late_spec, dict) and late_spec.get("intent") == "new_task":
+                        active_task.pop("result", None)
+                        active_task.pop("status", None)
+                        status = "running"
+                        output = "Processing queued message."
+                        break
         if rows:
-            # Only update goal/context from the last substantive steering message.
-            substantive_steering: list = [
-                r for r in rows if r["requires_verification"] != 0
-            ]
-            previous_contract = json.loads(
+            # Apply any compiled specification queued beside the late steering.
+            from .agent.task_intake import contract_from_state, normalize_compiled_state
+
+            context = json.loads(job["task_context"] or "{}")
+            new_contract = json.loads(
                 conn.execute(
                     "SELECT goal_contract FROM jobs WHERE id=?", (job_id,)
                 ).fetchone()["goal_contract"]
                 or "{}"
             )
-            if substantive_steering:
-                context = json.loads(job["task_context"] or "{}")
-                context = _task_context_for_prompt(
-                    context, substantive_steering[-1]["content"]
-                )
-                new_objective_text = str(substantive_steering[-1]["content"] or "").strip()
-                new_contract = _contract_for_steered_objective(previous_contract, new_objective_text)
-                # Restore the original objective — steering is within the current
-                # task episode and must not change the formally tracked task objective.
-                new_contract["objective"] = previous_contract.get("objective", new_objective_text)
-                passed = [
-                    item for item in (previous_contract.get("criteria") or [])
-                    if isinstance(item, dict) and item.get("status") == "passed"
+            current_state = normalize_compiled_state(
+                active_task.get("compiled_state") or {}
+            )
+            applied: dict[str, Any] | None = None
+            for row in rows:
+                raw = row["compiled_state"] if "compiled_state" in row.keys() else None
+                if not raw:
+                    continue
+                try:
+                    candidate = normalize_compiled_state(json.loads(raw))
+                except (TypeError, ValueError):
+                    continue
+                if int(candidate.get("version") or 0) > int(current_state.get("version") or 0):
+                    applied = candidate
+                    current_state = candidate
+            if applied is not None:
+                new_contract = contract_from_state(applied, new_contract)
+                context["goal"] = str(applied.get("goal") or "")
+                context["acceptance_criteria"] = [
+                    str(item.get("description") or "")
+                    for item in (applied.get("criteria") or [])
+                    if isinstance(item, dict) and item.get("description")
                 ]
-                if passed:
-                    active_task.setdefault("turn_history", []).append(
-                        {"criteria": passed, "archived_at": _utc_now_iso()}
-                    )
-                active_task["goal_contract"] = new_contract
-            else:
-                context = json.loads(job["task_context"] or "{}")
-                new_contract = previous_contract
+                context["constraints"] = list(applied.get("constraints") or [])
+                context["decisions"] = list(applied.get("decisions") or [])
+                active_task["compiled_state"] = applied
+                active_task["objective"] = str(
+                    applied.get("objective") or active_task.get("objective") or ""
+                )
+                active_task["turn_state"] = {
+                    **(active_task.get("turn_state") or {}),
+                    "stale_goal_warning_cleared": True,
+                }
+            active_task["goal_contract"] = new_contract
             active_task["task_context"] = {
                 key: value for key, value in context.items() if key != "project_facts"
             }
+            if new_episode_pending:
+                status = "running"
+                output = "Processing queued message."
             continued_history = history.copy()
             for index, row in enumerate(rows):
                 if index == 0 and status == "awaiting_input" and pending_tool_call_id:
@@ -3303,7 +2636,7 @@ def finalize_job_or_continue(
                 WHERE id = ?
                 """,
                 (
-                    json.dumps(_history_without_internal_control(continued_history)),
+                    json.dumps(continued_history),
                     json.dumps(active_task, ensure_ascii=False),
                     json.dumps(context, ensure_ascii=False),
                     json.dumps(new_contract, ensure_ascii=False),
@@ -3318,9 +2651,22 @@ def finalize_job_or_continue(
             _sync_history_events_conn(
                 conn,
                 job_id,
-                _history_without_internal_control(continued_history),
+                continued_history,
                 source="steering",
             )
+            if old_status != "running":
+                _append_execution_event_conn(
+                    conn,
+                    job_id,
+                    "status_change",
+                    {
+                        "old_status": old_status,
+                        "new_status": "running",
+                        "output": "Processing queued message.",
+                        "error": None,
+                    },
+                    source="runtime",
+                )
             return True, continued_history
 
         question_json = (
@@ -3341,7 +2687,7 @@ def finalize_job_or_continue(
             """,
             (
                 status,
-                json.dumps(_history_without_internal_control(history)),
+                json.dumps(history),
                 json.dumps(active_task, ensure_ascii=False),
                 output,
                 error,
@@ -3352,6 +2698,19 @@ def finalize_job_or_continue(
             ),
         )
         _sync_history_events_conn(
-            conn, job_id, _history_without_internal_control(history), source="runtime"
+            conn, job_id, history, source="runtime"
         )
+        if old_status != status:
+            _append_execution_event_conn(
+                conn,
+                job_id,
+                "status_change",
+                {
+                    "old_status": old_status,
+                    "new_status": status,
+                    "output": output,
+                    "error": error,
+                },
+                source="runtime",
+            )
         return False, history

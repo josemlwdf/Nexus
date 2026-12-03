@@ -20,7 +20,6 @@ import pytest
 from agent_backend.app.agent import loop
 from agent_backend.app.agent.context import estimate_tokens
 from agent_backend.app.agent.loop import _messages_within_context_limit, run_agent_loop
-from agent_backend.app.llm import get_model_max_context
 
 def _make_text_block(prefix: str, target_tokens: int) -> str:
     """Build varied realistic text approximating target_tokens (~1 token/word)."""
@@ -86,81 +85,13 @@ def _write_config(
     return config_path
 
 class TestContextWindowIntegration:
-    """Integration tests for automatic context window management."""
+    """Integration tests for context-window handling with a config-owned limit."""
 
-    def test_end_to_end_recovery_with_mocked_llm(
+    def test_oversized_protected_tail_recovers_by_truncating_older_tool_outputs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Full run_agent_loop request exceeding undersized config recovers and completes."""
-        config_path = _write_config(
-            tmp_path / "config.json",
-            model_id="gpt-4o",
-            model_name="gpt-4o",
-            provider="openai",
-            context_window_tokens=16000,
-        )
-        monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
-
-        captured_calls: list[dict[str, Any]] = []
-
-        def _fake_completion(
-            *, model: str, messages: list[dict[str, Any]], tools=None, **kwargs
-        ) -> dict:
-            """Fake completion function."""
-            captured_calls.append(
-                {"model": model, "messages": messages, "tools": tools}
-            )
-            return {"choices": [{"message": {"content": "Recovered and completed."}}]}
-
-        monkeypatch.setattr(loop, "completion", _fake_completion)
-
-        # Build a conversation whose protected messages (system + final user turn)
-        # exceed the initial 16K limit (~20K tokens) while staying well below gpt-4o's 128K max.
-        system_msg: dict = {
-            "role": "system",
-            "content": _make_text_block("System:", 9000),
-        }
-        user_msg: dict = {
-            "role": "user",
-            "content": _make_text_block("User task:", 11000),
-        }
-
-        result = run_agent_loop(
-            prompt=user_msg["content"],
-            history=[system_msg, user_msg],
-            model="gpt-4o",
-            provider="openai",
-            llm_providers=[
-                {
-                    "id": "gpt-4o",
-                    "model": "gpt-4o",
-                    "provider": "openai",
-                    "context_window_tokens": 16000,
-                }
-            ],
-            context_budget_tokens=25000,
-        )
-
-        assert result["status"] == "completed"
-        assert "Recovered and completed." in result["output"]
-        assert len(captured_calls) == 1
-
-        sent_messages = captured_calls[0]["messages"]
-        assert len(sent_messages) >= 2
-        assert any(m.get("role") == "system" for m in sent_messages)
-        assert any(m.get("role") == "user" for m in sent_messages)
-
-        # Config should have been auto-adjusted above 16000 and sent messages fit within new limit
-        persisted = json.loads(config_path.read_text(encoding="utf-8"))
-        new_limit = persisted["llm"][0]["context_window_tokens"]
-        assert new_limit > 16000
-        assert new_limit <= get_model_max_context("gpt-4o", "openai")
-        assert estimate_tokens(sent_messages, model="openai/gpt-4o") <= new_limit
-
-    def test_config_persistence_and_subsequent_request(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Auto-adjustment persists to config.json and is used by subsequent requests."""
+        """When the protected tail exceeds the configured limit, older tool
+        outputs are truncated so the job completes instead of aborting."""
         config_path = _write_config(
             tmp_path / "config.json",
             model_id="gpt-4o",
@@ -172,55 +103,40 @@ class TestContextWindowIntegration:
         monkeypatch.setattr(
             loop,
             "completion",
-            lambda **_kwargs: {"choices": [{"message": {"content": "ok"}}]},
+            lambda **_kwargs: {"choices": [{"message": {"content": "Recovered."}}]},
         )
-
-        messages_20k: list = [
-            {"role": "system", "content": _make_text_block("System:", 9000)},
-            {"role": "user", "content": _make_text_block("Request 1:", 11000)},
+        # An old (non-live) tool result that is huge + the live user turn, all
+        # protected from middle-out removal.
+        history = [
+            {"role": "user", "content": "start"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "t0", "type": "function", "function": {"name": "git_manage", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "t0", "content": _make_text_block("old:", 12000)},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "more"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "content": _make_text_block("live:", 400)},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": _make_text_block("do the task:", 6000)},
         ]
-
-        # First request triggers adjustment from 16000 -> ~24000
-        res1 = run_agent_loop(
-            prompt=messages_20k[1]["content"],
-            history=messages_20k,
-            model="gpt-4o",
-            provider="openai",
-            llm_providers=[
-                {
-                    "id": "gpt-4o",
-                    "model": "gpt-4o",
-                    "provider": "openai",
-                    "context_window_tokens": 16000,
-                }
-            ],
-            context_budget_tokens=30000,
+        out = _messages_within_context_limit(
+            model="gpt-4o", messages=history, limit=16000, config_path=str(config_path)
         )
-        assert res1["status"] == "completed"
-
-        # Reload config from disk
-        reloaded_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        persisted_limit = reloaded_cfg["llm"][0]["context_window_tokens"]
-        assert persisted_limit > 16000
-
-        # Subsequent request uses the reloaded limit and completes without further adjustment
-        res2 = run_agent_loop(
-            prompt=messages_20k[1]["content"],
-            history=messages_20k,
-            model="gpt-4o",
-            provider="openai",
-            llm_providers=reloaded_cfg["llm"],
-            context_budget_tokens=30000,
+        assert estimate_tokens(out, model="gpt-4o") <= 16000
+        # The live (newest) tool result is preserved verbatim.
+        assert any(
+            m.get("tool_call_id") == "t1" and "live:" in str(m.get("content"))
+            for m in out
         )
-        assert res2["status"] == "completed"
 
-        reloaded_after = json.loads(config_path.read_text(encoding="utf-8"))
-        assert reloaded_after["llm"][0]["context_window_tokens"] == persisted_limit
-
-    def test_multiple_sequential_adjustments_stop_at_model_max(
-        self, tmp_path: Path
+    def test_configured_limit_is_never_raised_automatically(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Progressive token growth increases config step-by-step and caps at model max."""
+        """A request larger than the configured limit is not rescued by raising
+        config.context_window_tokens; config.json is the source of truth."""
         config_path = _write_config(
             tmp_path / "config.json",
             model_id="gpt-4o",
@@ -228,198 +144,44 @@ class TestContextWindowIntegration:
             provider="openai",
             context_window_tokens=16000,
         )
-        model_max = get_model_max_context("gpt-4o", "openai")
-        assert model_max == 128000
-
-        # Step 1: ~20K tokens -> adjusted to ~24K
-        msgs_20k: list = [
+        monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
+        messages_20k: list = [
             {"role": "system", "content": _make_text_block("Sys:", 10000)},
             {"role": "user", "content": _make_text_block("Usr:", 10000)},
         ]
-        est_20k = estimate_tokens(msgs_20k, model="gpt-4o")
-        out1 = _messages_within_context_limit(
+        _messages_within_context_limit(
             model="gpt-4o",
-            messages=msgs_20k,
+            messages=messages_20k,
             limit=16000,
             config_path=str(config_path),
             model_id="gpt-4o",
         )
-        assert len(out1) == 2
-        limit_after_1 = json.loads(config_path.read_text(encoding="utf-8"))["llm"][0][
-            "context_window_tokens"
-        ]
-        assert limit_after_1 == min(int(est_20k * 1.2), model_max)
-        assert 20000 <= limit_after_1 < 35000
-
-        # Step 2: ~50K tokens -> adjusted to ~60K
-        msgs_50k: list = [
-            {"role": "system", "content": _make_text_block("Sys:", 25000)},
-            {"role": "user", "content": _make_text_block("Usr:", 25000)},
-        ]
-        est_50k = estimate_tokens(msgs_50k, model="gpt-4o")
-        out2 = _messages_within_context_limit(
-            model="gpt-4o",
-            messages=msgs_50k,
-            limit=limit_after_1,
-            config_path=str(config_path),
-            model_id="gpt-4o",
-        )
-        assert len(out2) == 2
-        limit_after_2 = json.loads(config_path.read_text(encoding="utf-8"))["llm"][0][
-            "context_window_tokens"
-        ]
-        assert limit_after_2 == min(int(est_50k * 1.2), model_max)
-        assert limit_after_2 > limit_after_1
-        assert 50000 <= limit_after_2 < model_max
-
-        # Step 3: ~115K tokens -> 115K * 1.2 > 128K, so adjustment caps at 128000
-        msgs_115k: list = [
-            {"role": "system", "content": _make_text_block("Sys:", 57500)},
-            {"role": "user", "content": _make_text_block("Usr:", 57500)},
-        ]
-        out3 = _messages_within_context_limit(
-            model="gpt-4o",
-            messages=msgs_115k,
-            limit=limit_after_2,
-            config_path=str(config_path),
-            model_id="gpt-4o",
-        )
-        assert len(out3) == 2
-        limit_after_3 = json.loads(config_path.read_text(encoding="utf-8"))["llm"][0][
-            "context_window_tokens"
-        ]
-        assert limit_after_3 == model_max
-
-    def test_stripping_and_summary_injection_when_at_model_maximum(
-        self, tmp_path: Path
-    ) -> None:
-        """When already at model max, config adjustment is skipped and middle-out stripping runs."""
-        model_max = get_model_max_context("gpt-4", "openai")
-        assert model_max == 8192
-
-        config_path = _write_config(
-            tmp_path / "config.json",
-            model_id="gpt-4",
-            model_name="gpt-4",
-            provider="openai",
-            context_window_tokens=model_max,
-        )
-
-        # Build 8 interaction groups that are non-removable by standard pruning
-        # (each has an unmatched tool result before a final assistant message, so
-        # each turn forms a distinct group while group_is_removable returns False),
-        # forcing middle-out stripping + summary injection.
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": "You are a helpful engineering assistant."}
-        ]
-        for idx in range(8):
-            messages.append(
-                {
-                    "role": "user",
-                    "content": _make_text_block(f"Turn {idx + 1} request:", 1200),
-                }
-            )
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": f"orphan_call_{idx}",
-                    "content": f"Partial tool output for turn {idx + 1}.",
-                }
-            )
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"Completed turn {idx + 1}.",
-                }
-            )
-
-        assert estimate_tokens(messages, model="gpt-4") > model_max
-
-        result = _messages_within_context_limit(
-            model="gpt-4",
-            messages=messages,
-            limit=model_max,
-            config_path=str(config_path),
-            model_id="gpt-4",
-        )
-
-        # Config must remain unchanged at model_max
         persisted = json.loads(config_path.read_text(encoding="utf-8"))
-        assert persisted["llm"][0]["context_window_tokens"] == model_max
+        assert persisted["llm"][0]["context_window_tokens"] == 16000
 
-        # Result must fit within limit and contain injected summary message
-        assert estimate_tokens(result, model="gpt-4") <= model_max
-        assert any(
-            m.get("role") == "system"
-            and "[Context Recovery Summary of Previous Turns]"
-            in str(m.get("content", ""))
-            for m in result
-        )
-        # First system message and final user turn preserved
-        assert result[0]["content"] == "You are a helpful engineering assistant."
-        assert any("Turn 8 request:" in str(m.get("content", "")) for m in result)
-
-    def test_concurrent_requests_safely_update_config(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_truncation_is_graceful_under_a_forced_small_limit(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Two concurrent requests needing adjustment complete safely without corrupting config."""
-        config_path = _write_config(
-            tmp_path / "config.json",
-            model_id="gpt-4o",
-            model_name="gpt-4o",
-            provider="openai",
-            context_window_tokens=16000,
-        )
-        monkeypatch.setenv("NEXUS_CONFIG_PATH", str(config_path))
-        monkeypatch.setattr(
-            loop,
-            "completion",
-            lambda **_kwargs: {"choices": [{"message": {"content": "concurrent ok"}}]},
-        )
+        """A forced 16K limit with oversized protected tool output truncates
+        rather than raising context_window_limit_exceeded."""
+        history = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "t0", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "t0", "content": _make_text_block("old:", 20000)},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "again"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "content": _make_text_block("live:", 400)},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": _make_text_block("task:", 4000)},
+        ]
+        out = _messages_within_context_limit(model="gpt-4o", messages=history, limit=16000)
+        assert estimate_tokens(out, model="gpt-4o") <= 16000
 
-        def _run_request(tag: str, sys_tokens: int, user_tokens: int) -> dict[str, Any]:
-            """Run request function."""
-            sys_msg: dict = {
-                "role": "system",
-                "content": _make_text_block(f"Sys {tag}:", sys_tokens),
-            }
-            usr_msg: dict = {
-                "role": "user",
-                "content": _make_text_block(f"User {tag}:", user_tokens),
-            }
-            return run_agent_loop(
-                prompt=usr_msg["content"],
-                history=[sys_msg, usr_msg],
-                model="gpt-4o",
-                provider="openai",
-                llm_providers=[
-                    {
-                        "id": "gpt-4o",
-                        "model": "gpt-4o",
-                        "provider": "openai",
-                        "context_window_tokens": 16000,
-                    }
-                ],
-                context_budget_tokens=40000,
-            )
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures: list = [
-                executor.submit(_run_request, "A", 9500, 10500),
-                executor.submit(_run_request, "B", 11000, 12000),
-            ]
-            results: list = [f.result() for f in as_completed(futures)]
-
-        assert len(results) == 2
-        for res in results:
-            assert res["status"] == "completed"
-            assert "concurrent ok" in res["output"]
-
-        # Config file must remain valid JSON with an increased context_window_tokens
-        persisted = json.loads(config_path.read_text(encoding="utf-8"))
-        updated_limit = persisted["llm"][0]["context_window_tokens"]
-        assert updated_limit > 16000
-        assert updated_limit <= get_model_max_context("gpt-4o", "openai")
 
 class TestCompactionTriggerRatio:
     """Integration tests for configurable compaction trigger ratio."""

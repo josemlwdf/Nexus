@@ -512,8 +512,12 @@ class NexusHttpMixin:
         """Render the backend status line with Rich styling."""
         plain_text = text.split(" [", 1)[0]
         self.sub_title = plain_text
+        state = (plain_text, text)
+        if state == self._rendered_connection_status:
+            return
         status_label = self._safe_query_one("#connection-status")
         if status_label is not None:
+            self._rendered_connection_status = state
             status_label.update(text)
 
     # ------------------------------------------------------------------
@@ -543,8 +547,6 @@ class NexusHttpMixin:
             total_tokens=payload.get("total_tokens"),
             input_tokens=payload.get("input_tokens"),
             usage_estimated=payload.get("usage_estimated"),
-            parent_status=str(payload.get("parent_status", "active")),
-            outstanding_jobs=list(payload.get("outstanding_jobs", [])),
             mode=str(payload.get("mode", "agent")),
             goal=dict(raw_goal) if isinstance(raw_goal, dict) else {},
             working_directory=payload.get("working_directory"),

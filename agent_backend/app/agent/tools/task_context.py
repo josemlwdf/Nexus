@@ -8,14 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 TASK_CONTEXT_TOOL_NAME = "update_task_context"
 TASK_CONTEXT_TOOL_DESCRIPTION = (
-    "Patch canonical task context after task execution has begun. "
-    "Patch semantics: set writable fields to null to clear them; lists replace that field. "
-    "Verification entries must be supported by successful tool results in conversation history; "
-    "unsupported entries are omitted with an explanation. "
-    "git_state is application-managed from structured Git tool results; model patches to git_state are ignored. "
-    "Do not write ephemeral Git status facts into project_facts (durable codebase knowledge only). "
-    "Do not copy raw tool output or repeat the transcript. "
-    "Field types, update cadence, and usage policy: see TASK CONTEXT MANAGEMENT in the system prompt."
+    "Patch canonical task context once execution has begun. null clears a field; lists replace it. "
+    "verification must cite real tool results. git_state is application-managed and not patchable. "
+    "See TASK CONTEXT MANAGEMENT in the system prompt."
 )
 MAX_CONTEXT_PATCH_CHARS = 12_000
 
@@ -104,7 +99,11 @@ def validate_git_state(value: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value["last_verified_at"], str):
         return None
-    if value["working_tree_clean"] and files:
+    for key in ("modified_count", "deleted_count"):
+        # Present only when the inline path list was omitted for size.
+        if key in value and (type(value[key]) is not int or value[key] < 0):
+            return None
+    if value["working_tree_clean"] and (files or value.get("modified_count")):
         return None
     if "stale" in value and type(value["stale"]) is not bool:
         return None
@@ -274,9 +273,7 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": None,
-                    "description": (
-                        "Durable codebase facts; no ephemeral Git status."
-                    ),
+                    "description": "Durable codebase facts; no ephemeral Git state",
                 },
                 "files_changed": {
                     "type": "array",
@@ -322,7 +319,7 @@ TASK_CONTEXT_TOOL_SCHEMA: dict[str, Any] = {
                 },
                 "kwargs": {
                     "default": None,
-                    "description": "Arbitrary additional context or fallback notes",
+                    "description": "Arbitrary extra context",
                 },
             },
         }
@@ -390,8 +387,17 @@ def validate_task_context_arguments(arguments: Any) -> dict[str, Any]:
 # Patch application
 # ---------------------------------------------------------------------------
 
+SPECIFICATION_OWNED_FIELDS = frozenset(
+    {"goal", "acceptance_criteria", "constraints"}
+)
+
+
 def apply_task_context_patch(
-    context: dict[str, Any], patch: dict[str, Any], *, application_managed: bool = False
+    context: dict[str, Any],
+    patch: dict[str, Any],
+    *,
+    application_managed: bool = False,
+    specification_owned: bool = False,
 ) -> dict[str, Any]:
     """Apply a validated field patch while preserving unrelated context fields.
 
@@ -399,12 +405,19 @@ def apply_task_context_patch(
     model-authored patch value.
     All standard list fields (project_facts, etc.) continue to use replace
     semantics for the whole list (the caller builds the full desired list).
+
+    ``goal``, ``acceptance_criteria`` and ``constraints`` are compiler-owned in
+    the execution agent (pass ``specification_owned=True``): execution can
+    never silently rewrite the specification it was given.  The evaluator and
+    the compiler persist those fields through their own paths.
     """
     from ..context import FIELDS, normalize_context
 
     updated = normalize_context(context)
     for key, value in patch.items():
         if key == "workspace":
+            continue
+        if specification_owned and key in SPECIFICATION_OWNED_FIELDS:
             continue
         if key == "git_state":
             if application_managed and isinstance(value, dict):

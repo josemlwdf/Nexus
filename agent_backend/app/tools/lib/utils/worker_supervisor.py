@@ -62,6 +62,7 @@ def _worker_entrypoint(
     conn,
     root_str: str | None,
     shell_str: str | None,
+    job_id: str | None = None,
 ) -> None:
     """Entry point in worker process; creates separate process group and executes tool."""
     if os.name != "nt":
@@ -73,8 +74,13 @@ def _worker_entrypoint(
             except OSError:
                 pass
 
+    from .... import job_runtime
     from . import support
 
+    if job_id is not None:
+        # Bind the job for this whole process so nested run_process calls are
+        # tracked and can be reaped when the user stops the session.
+        job_runtime.set_process_job(job_id)
     if root_str:
         try:
             support.configure(root_str, shell_str)
@@ -113,10 +119,13 @@ def run_tool_in_worker(
     start_time = time.monotonic()
     parent_conn, child_conn = _MP_CTX.Pipe(duplex=False)
 
+    from .... import job_runtime
     from . import support
 
-    root_str = str(support.ROOT) if support.ROOT else None
+    _root = support.get_root()
+    root_str = str(_root) if _root else None
     shell_str = support.SHELL
+    job_id = job_runtime.current_job()
 
     mod_name = fn.__module__
     func_name = fn.__name__
@@ -124,29 +133,50 @@ def run_tool_in_worker(
     with _SEMAPHORE:
         proc = _MP_CTX.Process(
             target=_worker_entrypoint,
-            args=(mod_name, func_name, args, kwargs, child_conn, root_str, shell_str),
+            args=(
+                mod_name,
+                func_name,
+                args,
+                kwargs,
+                child_conn,
+                root_str,
+                shell_str,
+                job_id,
+            ),
             daemon=True,
         )
         proc.start()
         child_conn.close()
+        if job_id is not None:
+            job_runtime.register_process(job_id, proc)
 
         timed_out: bool = False
-        try:
-            if parent_conn.poll(deadline):
-                status, payload, *extra = parent_conn.recv()
-            else:
-                timed_out: bool = True
-                status, payload = "timeout", None
-                extra: list = []
-        except (EOFError, BrokenPipeError):
-            status, payload = "crash", None
-            extra: list = []
-        finally:
-            parent_conn.close()
+        was_cancelled: bool = False
+        deadline_at = start_time + deadline
+        status: str | None = None
+        payload: Any = None
+        extra: list = []
+        while True:
+            if parent_conn.poll(0.1):
+                try:
+                    status, payload, *extra = parent_conn.recv()
+                except (EOFError, BrokenPipeError):
+                    status, payload = "crash", None
+                    extra: list = []
+                break
+            if job_id is not None and job_runtime.is_cancelled(job_id):
+                was_cancelled = True
+                break
+            if time.monotonic() >= deadline_at:
+                timed_out = True
+                break
+        parent_conn.close()
+        if job_id is not None:
+            job_runtime.unregister_process(job_id, proc)
 
         duration_ms = round((time.monotonic() - start_time) * 1000)
 
-        if timed_out:
+        if timed_out or was_cancelled:
             if proc.is_alive():
                 try:
                     if os.name != "nt":
@@ -160,6 +190,13 @@ def run_tool_in_worker(
                 except (ProcessLookupError, OSError):
                     pass
             proc.join(timeout=2)
+            if was_cancelled:
+                return {
+                    "error_code": "cancelled",
+                    "message": "Stopped by user.",
+                    "duration_ms": duration_ms,
+                    "cancelled": True,
+                }
             return {
                 "error_code": "timeout",
                 "message": f"Tool execution timed out after {deadline:g}s",
@@ -170,6 +207,12 @@ def run_tool_in_worker(
 
         proc.join(timeout=3)
 
+        if status is None:
+            return {
+                "error_code": "worker_crash",
+                "message": f"Tool worker process terminated unexpectedly (exit code {proc.exitcode})",
+                "duration_ms": duration_ms,
+            }
         if status == "ok":
             if (
                 extra

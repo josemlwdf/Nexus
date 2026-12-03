@@ -25,11 +25,13 @@ from agent_backend.app.agent.mcp_client import MCPClientManager
 from agent_backend.app.llm import list_available_models, normalize_litellm_api_base
 
 
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_PATH = Path(os.getenv("NEXUS_CONFIG_PATH", str(_ROOT / "config.json")))
 
 
 def _load_mistral_entry() -> dict:
+    if not _CONFIG_PATH.exists():
+        pytest.skip(f"config file not present: {_CONFIG_PATH}")
     config = json.loads(_CONFIG_PATH.read_text(encoding="utf-8-sig"))
     for entry in config.get("llm", []):
         if entry.get("provider", "").casefold() == "mistral":

@@ -240,7 +240,7 @@ def inspect_image(
             "message": "Unsupported image type. Supported: png, jpeg, gif, webp, bmp, tiff.",
         }
 
-    relative_path = str(path.relative_to(support.ROOT)).replace("\\", "/")
+    relative_path = str(path.relative_to(support.get_root())).replace("\\", "/")
     image_base64 = base64.b64encode(data).decode("ascii")
 
     try:

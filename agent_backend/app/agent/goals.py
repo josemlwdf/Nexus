@@ -28,60 +28,6 @@ _MAX_TOOL_OUTPUT_CHARS = 1_000
 _LEGACY_PENDING_PLACEHOLDER = "complete the request and verify each success criterion"
 MODEL_LOG = logging.getLogger("nexus.models")
 
-def classify_task_turn(
-    *, model: str, provider: str, objective: str, message: str
-) -> dict:
-    """Classify a user turn, returning new_task and requires_verification flags.
-
-    Returns a dict with:
-      ``new_task`` – True only when the model clearly identifies a distinct,
-        unrelated objective that warrants starting a fresh episode.
-      ``requires_verification`` – False for social/acknowledgement/control-only
-        turns (e.g. "hi", "thanks", "continue", "good work") that carry no
-        substantive requirements.  True for all other turns, including ambiguous
-        ones (safe default: don't silently drop real requirements).
-    """
-    from litellm import completion
-
-    from .loop import _resolve_litellm_model
-
-    system_prompt: str = (
-        "Classify the latest user turn against the active objective. "
-        'Return JSON only: {"new_task": true|false, "requires_verification": true|false}. '
-        "Rules: "
-        "new_task=true only when the turn starts a clearly unrelated objective; "
-        "mark false for follow-up, correction, clarification, status request, or ambiguous cases. "
-        "requires_verification=false ONLY for purely social, acknowledgement, or flow-control "
-        'turns that add no actionable requirements (e.g. "hi", "thanks", "continue", '
-        '"good work", "sounds good", "ok", "yes please"); '
-        "requires_verification=true for every turn that includes substantive instructions, "
-        "requirements, constraints, or anything ambiguous."
-    )
-    response = completion(
-        model=_resolve_litellm_model(model=model, provider=provider),
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {"active_objective": objective, "new_turn": message},
-                    ensure_ascii=False,
-                ),
-            },
-        ],
-        response_format={"type": "json_object"},
-    )
-    if isinstance(response, dict):
-        content = response.get("choices", [{}])[0].get("message", {}).get("content")
-    else:
-        content = response.choices[0].message.content
-    parsed = json.loads(content)
-    new_task = bool(parsed.get("new_task") is True)
-    # Safe default for requires_verification: True (don't drop real requirements).
-    # Only treat as non-substantive when the model explicitly returns False.
-    requires_verification = parsed.get("requires_verification", True) is not False
-    return {"new_task": new_task, "requires_verification": requires_verification}
-
 def simple_llm_request(
     *,
     model: str,
@@ -1651,13 +1597,14 @@ def evaluate_goal(
     api_base: str | None = None,
     task_context: dict[str, Any] | None = None,
     turn_tool_call_count: int | None = None,
+    cancellation_checker=None,
 ) -> dict[str, Any]:
     """Evaluate every criterion against conversation and tool evidence."""
     from litellm import completion
 
-    from ..provider_logging import provider_exception_chain
+    from ..provider_logging import provider_exception_chain, suppress_provider_output
     from ..llm import normalize_litellm_api_base
-    from .loop import _resolve_litellm_model
+    from .loop import Cancelled, _resolve_litellm_model, call_with_cancellation
 
     explicit_criteria = _resolve_explicit_criteria(contract, task_context)
     relevant_tool_results = _mark_stale_git_facts(
@@ -1869,7 +1816,12 @@ def evaluate_goal(
             provider=provider, base_url=api_base
         )
     try:
-        response = completion(**completion_request)
+        with suppress_provider_output():
+            response = call_with_cancellation(
+                lambda: completion(**completion_request), cancellation_checker
+            )
+    except Cancelled:
+        return {"status": "cancelled", "output": "Stopped by user.", "criteria": []}
     except Exception as exc:
         # LiteLLM/provider errors vary in shape; require both the expected error
         # class and a clear response_format rejection before changing the request.
@@ -1907,7 +1859,12 @@ def evaluate_goal(
         retry_request = dict(completion_request)
         retry_request.pop("response_format", None)
         try:
-            response = completion(**retry_request)
+            with suppress_provider_output():
+                response = call_with_cancellation(
+                    lambda: completion(**retry_request), cancellation_checker
+                )
+        except Cancelled:
+            return {"status": "cancelled", "output": "Stopped by user.", "criteria": []}
         except Exception as retry_exc:
             MODEL_LOG.error(
                 "Goal evaluator failed after response_format retry model=%s provider=%s error=%s",

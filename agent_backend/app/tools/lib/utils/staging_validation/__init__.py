@@ -26,6 +26,7 @@ from .classifier import ClassificationSignals, FileClassification, FileClassifie
 from .exceptions import ValidationError
 from .orchestrator import StagingOrchestrator, StagingResult
 from .policy_manager import PolicyManager, PolicyOverride, PolicyRules, RiskPolicy, get_policy_rules
+from . import risk_report
 from .staging_token import StagingToken, compute_tree_hash, get_current_branch
 from .validation_gate import ValidationGate
 
@@ -45,4 +46,5 @@ __all__ = [
     "compute_tree_hash",
     "get_current_branch",
     "ValidationGate",
+    "risk_report",
 ]

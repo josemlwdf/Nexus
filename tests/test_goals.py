@@ -17,8 +17,9 @@ from agent_backend.app.agent.goals import (
     _resolve_explicit_criteria,
     apply_evaluation,
 )
+from agent_backend.app.agent.task_intake import evaluate_turn, fallback_spec
 from agent_backend.app.database import (
-    classify_and_maybe_start_task,
+    apply_compiled_state,
     create_job,
     finalize_job_or_continue,
     get_job,
@@ -89,8 +90,8 @@ def test_task_episode_switch_archives_result_and_resets_task_context(tmp_path) -
     )
     assert get_job(path, created["id"])["goal_contract"]["status"] == "active"
 
-def test_continuation_and_classifier_failure_preserve_active_episode(tmp_path) -> None:
-    """Test continuation and classifier failure preserve active episode function."""
+def test_continuation_preserves_active_episode_specification(tmp_path) -> None:
+    """A non-new-task turn keeps the episode, its decisions and its revision."""
     path = str(tmp_path / "continuation.db")
     init_db(path)
     created = create_job(path, "implement feature", workspace_root=str(tmp_path))
@@ -98,66 +99,64 @@ def test_continuation_and_classifier_failure_preserve_active_episode(tmp_path) -
     context["decisions"] = ["Keep the existing API"]
     update_task_context(path, created["id"], context, 4)
     original = get_job(path, created["id"])
-    assert (
-        classify_and_maybe_start_task(
-            path,
-            created["id"],
-            "also add a regression check",
-            lambda _objective, _message: False,
-        )
-        is False
-    )
+    active = original["active_task"]
+    version = int(active["compiled_state"]["version"])
 
-    def failed_classifier(_objective, _message) -> None:
-        """Failed classifier function."""
-        raise RuntimeError("classification unavailable")
-
-    assert (
-        classify_and_maybe_start_task(
-            path, created["id"], "unclear request", failed_classifier
-        )
-        is False
+    outcome = apply_compiled_state(
+        path,
+        created["id"],
+        expected_task_id=active["id"],
+        expected_version=version,
+        compiled_state={**active["compiled_state"], "version": version + 1},
     )
+    assert outcome == "applied"
     continued = get_job(path, created["id"])
     assert continued["active_task"]["id"] == original["active_task"]["id"]
-    assert (
-        continued["goal_contract"]["criteria"] == original["goal_contract"]["criteria"]
-    )
+    assert continued["active_task"]["compiled_state"]["version"] == version + 1
     assert continued["task_context"]["decisions"] == ["Keep the existing API"]
     assert continued["context_checkpoint"] == 4
 
-def test_concurrent_task_classifications_retry_against_winning_episode(
-    tmp_path,
-) -> bool:
-    """Test concurrent task classifications retry against winning episode function."""
+    # A compiler that cannot be reached degrades to a deterministic spec.
+    decision = evaluate_turn(
+        "also add a regression check",
+        current_state=continued["active_task"]["compiled_state"],
+        completion_fn=lambda **_kwargs: {"choices": [{"message": {"content": "not json"}}]},
+    )
+    assert decision.spec is not None
+    assert decision.spec.goal == "also add a regression check"
+
+
+def test_concurrent_compiled_writes_serialize_on_version(tmp_path) -> None:
+    """Two compilers racing from the same version: exactly one write wins."""
     path = str(tmp_path / "concurrent-episodes.db")
     init_db(path)
     created = create_job(path, "initial task", workspace_root=str(tmp_path))
-    initial_id = created["active_task"]["id"]
+    initial = get_job(path, created["id"])
+    active = initial["active_task"]
+    version = int(active["compiled_state"]["version"])
     barrier = threading.Barrier(2)
-    first_calls = set()
-    first_calls_lock = threading.Lock()
     results: dict = {}
+    lock = threading.Lock()
 
-    def classify(objective, _message) -> bool:
-        """Classify function."""
-        with first_calls_lock:
-            first = objective == "initial task" and len(first_calls) < 2
-            if first:
-                first_calls.add(threading.get_ident())
-        if first:
-            barrier.wait(timeout=3)
-        return True
+    def compile_and_apply(label: str) -> None:
+        spec = fallback_spec(label)
+        barrier.wait(timeout=3)
+        from agent_backend.app.agent.task_intake import merge_spec
 
-    def respond(text) -> None:
-        """Respond function."""
-        results[text] = classify_and_maybe_start_task(
-            path, created["id"], text, classify
+        merged = merge_spec(active["compiled_state"], spec, version=version + 1)
+        outcome = apply_compiled_state(
+            path,
+            created["id"],
+            expected_task_id=active["id"],
+            expected_version=version,
+            compiled_state=merged,
         )
+        with lock:
+            results[label] = outcome
 
     threads: list = [
-        threading.Thread(target=respond, args=(text,))
-        for text in ("task one", "task two")
+        threading.Thread(target=compile_and_apply, args=(label,))
+        for label in ("task one", "task two")
     ]
     for thread in threads:
         thread.start()
@@ -165,12 +164,12 @@ def test_concurrent_task_classifications_retry_against_winning_episode(
         thread.join(timeout=5)
 
     assert all(not thread.is_alive() for thread in threads)
-    assert results == {"task one": True, "task two": True}
+    assert sorted(results.values()) == ["applied", "stale"]
     final = get_job(path, created["id"])
-    assert final["active_task"]["objective"] in {"task one", "task two"}
-    assert final["task_history"][0]["id"] == initial_id
-    assert final["task_history"][1]["objective"] in {"task one", "task two"}
-    assert final["task_history"][1]["id"] != initial_id
+    assert final["active_task"]["compiled_state"]["version"] == version + 1
+    winner = next(k for k, v in results.items() if v == "applied")
+    assert final["active_task"]["compiled_state"]["goal"] == winner
+
 
 def test_new_episode_archives_result_and_inherits_session_context(tmp_path) -> None:
     """Test new episode archives result and inherits session context function."""
@@ -191,13 +190,28 @@ def test_new_episode_archives_result_and_inherits_session_context(tmp_path) -> N
         error=None,
     )
     original = get_job(path, created["id"])
-    assert classify_and_maybe_start_task(
+    from agent_backend.app.agent.task_intake import TaskSpec, merge_spec
+    from agent_backend.app.database import start_task_episode
+
+    new_task_spec = TaskSpec(
+        intent="new_task",
+        goal="Now summarize the quarterly report",
+        criteria=[
+            {
+                "id": "ac_1",
+                "description": "Produce the quarterly summary",
+                "status": "pending",
+                "evidence": None,
+            }
+        ],
+    )
+    assert start_task_episode(
         path,
         created["id"],
         "Now summarize the quarterly report",
-        lambda _objective, _message: True,
-        history_start_index=1,
-    )
+        1,
+        compiled_state=merge_spec({}, new_task_spec, version=1),
+    ) is not None
     switched = get_job(path, created["id"])
     archived = switched["task_history"][0]
     assert archived["result"] == "Feature implemented"
@@ -226,9 +240,22 @@ def test_turn_arriving_during_evaluation_is_excluded_from_old_episode(
         "completion",
         lambda **_kwargs: {"choices": [{"message": {"content": "done"}}]},
     )
-    monkeypatch.setattr(
-        goals, "classify_task_turn", lambda *, message, **_kwargs: "Mars" in message
-    )
+    from agent_backend.app.agent.task_intake import IntakeError, TaskSpec
+    import agent_backend.app.agent.task_intake as task_intake
+
+    def fake_compile(*, message, **_kwargs) -> TaskSpec:
+        if "Mars" not in message:
+            raise IntakeError("no spec")
+        return TaskSpec(
+            intent="new_task",
+            goal=message,
+            criteria=[{"id": "ac_1", "description": message, "status": "pending", "evidence": None}],
+        )
+
+    monkeypatch.setattr(task_intake, "compile_intake", fake_compile)
+    from agent_backend.app import routes as routes_module
+
+    monkeypatch.setattr(routes_module, "_compile_initial_prompt", lambda *_a, **_k: None)
 
     def evaluate(**kwargs) -> dict:
         """Evaluate function."""
@@ -596,193 +623,6 @@ def test_evaluator_blocker_is_terminal_without_question_flow(
     assert blocked["goal"]["blockers"] == ["Which deployment target should I use?"]
     assert len(calls) == 1
 
-def test_agent_mode_subagent_runs_its_own_evidence_gate(tmp_path, monkeypatch) -> dict:
-    """Test agent mode subagent runs its own evidence gate function."""
-    import os
-
-    from agent_backend.app.agent.subagent_runtime import run_subagent_process
-    from agent_backend.app.database import create_subagent_job
-
-    path = str(tmp_path / "subagents.db")
-    init_db(path)
-    parent = create_job(path, "delegate work", workspace_root=str(tmp_path))
-    child = create_subagent_job(
-        path,
-        parent_job_id=parent["id"],
-        goal="Inspect and verify files",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    assert child["goal_contract"]["criteria"]
-    loop_calls: list = []
-    eval_calls: list = []
-
-    def run_loop(**kwargs) -> dict:
-        """Run loop function."""
-        loop_calls.append(True)
-        return {
-            "status": "completed",
-            "history": kwargs["history"]
-            + [{"role": "assistant", "content": f"child pass {len(loop_calls)}"}],
-            "output": f"child pass {len(loop_calls)}",
-            "error": None,
-            "selected_model": "configured-test",
-        }
-
-    def evaluate(**kwargs) -> dict:
-        """Evaluate function."""
-        eval_calls.append(True)
-        passed = len(eval_calls) == 2
-        return {
-            "criteria": [
-                {
-                    **item,
-                    "status": "passed" if passed else "pending",
-                    "evidence": "verified file list" if passed else None,
-                }
-                for item in kwargs["contract"]["criteria"]
-            ],
-            "pending_work": [] if passed else ["verify files"],
-            "blockers": [],
-            "complete": passed,
-        }
-
-    class Pipe:
-        """Pipe class."""
-
-        def __init__(self) -> None:
-            """Init function."""
-            self.sent = []
-
-        def send(self, value) -> None:
-            """Send function."""
-            self.sent.append(value)
-
-        def close(self) -> None:
-            """Close function."""
-
-    monkeypatch.setattr(loop, "run_agent_loop", run_loop)
-    monkeypatch.setattr(goals, "evaluate_goal", evaluate)
-    old_cwd = os.getcwd()
-    pipe = Pipe()
-    try:
-        run_subagent_process(
-            pipe,
-            db_path=path,
-            child_job_id=child["id"],
-            working_path=str(tmp_path),
-            selected_categories=[],
-            mcp_tools=[],
-            mcp_tool_schemas=[],
-            model="test-model",
-            provider="openai",
-            llm_providers=[
-                {"id": "configured-test", "provider": "openai", "model": "test-model"}
-            ],
-            context_budget_tokens=1000,
-        )
-    finally:
-        os.chdir(old_cwd)
-    stored = get_job(path, child["id"])
-    assert len(loop_calls) == 2
-    assert stored["status"] == "completed"
-    assert stored["goal_contract"]["status"] == "completed"
-
-def test_subagent_evaluator_blocker_persists_blocked_without_question(
-    tmp_path, monkeypatch
-) -> None:
-    """Subagent evaluator blockers are terminal and never become questions."""
-    import os
-
-    from agent_backend.app.agent.subagent_runtime import run_subagent_process
-    from agent_backend.app.database import create_subagent_job
-
-    path = str(tmp_path / "blocked-subagent.db")
-    init_db(path)
-    parent = create_job(path, "delegate work", workspace_root=str(tmp_path))
-    child = create_subagent_job(
-        path,
-        parent_job_id=parent["id"],
-        goal="Perform restricted deployment",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    blocker = {"type": "security_policy", "detail": "Deployment prohibited."}
-    monkeypatch.setattr(
-        loop,
-        "run_agent_loop",
-        lambda **kwargs: {
-            "status": "completed",
-            "history": kwargs["history"] + [{"role": "assistant", "content": "Done."}],
-            "output": "Done.",
-            "selected_model": "configured-test",
-        },
-    )
-    monkeypatch.setattr(
-        goals,
-        "evaluate_goal",
-        lambda **_kwargs: {
-            "criteria": [], "pending_work": [], "blockers": [blocker], "complete": False
-        },
-    )
-
-    class Pipe:
-        def __init__(self) -> None:
-            self.sent = []
-
-        def send(self, value) -> None:
-            self.sent.append(value)
-
-        def close(self) -> None:
-            pass
-
-    pipe = Pipe()
-    old_cwd = os.getcwd()
-    try:
-        run_subagent_process(
-            pipe,
-            db_path=path,
-            child_job_id=child["id"],
-            working_path=str(tmp_path),
-            selected_categories=[],
-            mcp_tools=[],
-            mcp_tool_schemas=[],
-            model="test-model",
-            provider="openai",
-            llm_providers=[{"id": "configured-test", "provider": "openai", "model": "test-model"}],
-            context_budget_tokens=1000,
-        )
-    finally:
-        os.chdir(old_cwd)
-
-    assert pipe.sent[0]["status"] == "blocked", pipe.sent
-    stored = get_job(path, child["id"])
-    assert stored is not None
-    assert stored["status"] == "blocked"
-    assert stored["pending_question"] is None
-    assert stored["goal_contract"]["status"] == "blocked"
-    assert stored["goal_contract"]["blockers"] == [blocker]
-
-
-def test_multiagent_children_keep_goal_gate_disabled(tmp_path) -> None:
-    """Test multiagent children keep goal gate disabled function."""
-    from agent_backend.app.database import create_subagent_job
-
-    path = str(tmp_path / "multiagent.db")
-    init_db(path)
-    parent = create_job(path, "coordinate", mode="multiagent")
-    child = create_subagent_job(
-        path,
-        parent_job_id=parent["id"],
-        goal="inspect",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    assert child["goal_contract"] == {}
-
 def test_mode_switch_only_creates_contract_when_agent_mode_is_selected(
     tmp_path,
 ) -> None:
@@ -796,10 +636,10 @@ def test_mode_switch_only_creates_contract_when_agent_mode_is_selected(
     assert contract["objective"] == "Implement after approval"
     assert contract["status"] == "active"
 
-def test_plan_and_standalone_multiagent_jobs_do_not_use_goal_gate(
+def test_plan_jobs_do_not_use_goal_gate(
     app_client, monkeypatch, wait_for_status
 ) -> None:
-    """Test plan and standalone multiagent jobs do not use goal gate function."""
+    """Plan-mode jobs never invoke the goal evaluator."""
     _, client = app_client
     monkeypatch.setattr(
         loop,
@@ -813,7 +653,7 @@ def test_plan_and_standalone_multiagent_jobs_do_not_use_goal_gate(
             AssertionError("non-agent mode invoked goal evaluator")
         ),
     )
-    for mode in ("plan", "multiagent"):
+    for mode in ("plan",):
         created = client.post("/jobs", json={"prompt": f"{mode} request", "mode": mode})
         job_id = created.get_json()["job_id"]
         result = wait_for_status(client, job_id, {"completed", "failed"})

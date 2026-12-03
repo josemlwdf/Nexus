@@ -16,17 +16,4 @@ def goal_progress_lines(goal: dict[str, Any]) -> list[str]:
         f"GOAL {str(goal['objective'])}",
         f"CRITERIA {passed}/{len(criteria)} passed",
     ]
-    for item in criteria:
-        if not isinstance(item, dict):
-            continue
-        status = item.get("status", "pending")
-        description = str(item.get("description") or "")
-        evidence = str(item.get("evidence") or "")
-        if status == "passed":
-            line = f"PASSED {description}"
-            if evidence:
-                line += f" · {evidence}"
-        else:
-            line = f"PENDING {description}"
-        lines.append(line)
     return lines

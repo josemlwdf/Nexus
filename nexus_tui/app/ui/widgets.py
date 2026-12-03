@@ -187,6 +187,34 @@ class ConversationLog(TextArea):
                 self.move_cursor_to_end()
 
 
+class SafeListView(ListView):
+    """ListView that ignores clicks on rows already pruned by an async rebuild.
+
+    Textual prunes removed rows asynchronously, so a click message can arrive
+    after its row was detached from the list. The stock handler then raises
+    ``ValueError: <item> is not in list`` from ``self._nodes.index(...)``,
+    which crashes the app. Rebuilding lists (model picker, slash overlay,
+    question panel) makes this race reachable in normal use.
+    """
+
+    def _on_list_item__child_clicked(self, event: ListItem._ChildClicked) -> None:
+        # Prevent the base ListView handler from also running.
+        event.prevent_default()
+        event.stop()
+        if not self.is_attached:
+            return
+        self.focus()
+        item = event.item
+        if item._pruning or item not in self._nodes:
+            return
+        try:
+            index = self._nodes.index(item)
+        except ValueError:
+            return
+        self.index = index
+        self.post_message(self.Selected(self, item, index))
+
+
 class JobItem(ListItem):
     """List view item that stores a job identifier."""
 
@@ -310,7 +338,7 @@ class SelectablePanel(Vertical):
     def compose(self) -> ComposeResult:
         """Compose function."""
         yield Label(self.title, id=self.heading_id)
-        yield ListView(id=self.list_id)
+        yield SafeListView(id=self.list_id)
 
 class QuestionPanel(Vertical):
     """Panel for a pending question and its keyboard hint."""
@@ -322,7 +350,7 @@ class QuestionPanel(Vertical):
             f"[bold {highlight}]Esc[/] [{TEXT_COLOR}]Cancel[/]",
             id="question-cancel-hint",
         )
-        yield ListView(id="question-list")
+        yield SafeListView(id="question-list")
 
 class ConfirmationPanel(Vertical):
     """Reusable inline panel for confirming or cancelling an action."""

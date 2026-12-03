@@ -72,7 +72,6 @@ def get_capabilities() -> dict:
             "always_enabled": dict(sorted(always_enabled.items())),
             "runtime": dict(sorted(runtime.items())),
         },
-        **({"subagents": grouped["subagents"]} if "subagents" in grouped else {}),
     }
 
 

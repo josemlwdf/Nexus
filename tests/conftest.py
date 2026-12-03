@@ -13,11 +13,19 @@ from agent_backend.app import create_app
 from agent_backend.app.database import shutdown_database_queue
 import agent_backend.app.agent.loop as loop
 import agent_backend.app.agent.goals as goals
+import agent_backend.app.agent.task_intake as task_intake
 
 
 @pytest.fixture
 def app_client(tmp_path, monkeypatch) -> None:
     """App client function."""
+    # The Task Intent Compiler is a model call; tests never reach litellm.
+    # Compilation is unavailable by default so ingest falls back to the
+    # deterministic specification derived from the user text.
+    def _unavailable_intake(**_kwargs):
+        raise task_intake.IntakeError("compiler unavailable in tests")
+
+    monkeypatch.setattr(task_intake, "compile_intake", _unavailable_intake)
     monkeypatch.setattr(goals, "evaluate_goal", lambda **kwargs: {
         "criteria": [{**item, "status": "passed", "evidence": "stubbed evaluator evidence"}
                      for item in kwargs["contract"].get("criteria", [])],

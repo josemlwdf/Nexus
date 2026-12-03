@@ -15,6 +15,7 @@ from ..shared import (
     filter_conversation_entries,
     format_model_display_name,
 )
+from .widgets import SafeListView
 
 class ConversationItem(ListItem):
     """List item for conversation-browser entries."""
@@ -114,7 +115,7 @@ class ConversationBrowserScreen(ModalScreen[dict[str, Any] | None]):
                 placeholder="Type to search conversations...",
                 id="conversation-search",
             )
-            yield ListView(id="conversation-list")
+            yield SafeListView(id="conversation-list")
             yield Label("", id="conversation-delete-hint")
             yield Label(
                 "↑/↓ Navigate · Enter Open · Space Mark · d Delete marked · y/n Confirm · Esc Back",

@@ -37,7 +37,6 @@ def test_native_identical_failed_retry_is_rejected_before_execution(monkeypatch)
         prompt="Read this file",
         history=[{"role": "user", "content": "Read this file"}],
         mode="agent",
-        is_parent_agent=True,
         mcp_tool_schemas=[{
             "server": "nexus-native", "name": "read_files", "tool_id": "read_files",
             "inputSchema": {"type": "object", "properties": {"paths": {"type": "array"}}},
@@ -85,7 +84,6 @@ def test_native_corrected_arguments_can_run_after_a_failure(monkeypatch) -> None
         prompt="Read the available file",
         history=[{"role": "user", "content": "Read the available file"}],
         mode="agent",
-        is_parent_agent=True,
         mcp_tool_schemas=[{
             "server": "nexus-native", "name": "read_files", "tool_id": "read_files",
             "inputSchema": {"type": "object", "properties": {"paths": {"type": "array"}}},

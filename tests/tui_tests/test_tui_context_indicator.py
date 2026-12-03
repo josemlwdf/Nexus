@@ -269,12 +269,11 @@ def test_session_indicators_are_mounted_in_topbar_and_connection_status_is_minim
             prompt_box = app.query_one("#prompt-box")
 
             # answer-model is in #prompt-header (inside #prompt-box), not in #topbar
-            # context-indicator, session-token-indicator, working-dir are in #prompt-footer
+            # context-indicator and session-token-indicator are in #prompt-footer
             for widget_id in (
                 "#answer-model",
                 "#context-indicator",
                 "#session-token-indicator",
-                "#working-dir",
             ):
                 assert prompt_box.query_one(widget_id) is not None
                 assert not topbar.query(widget_id)

@@ -46,6 +46,8 @@ def test_run_tests_timeout_result_survives_backend_job(
     tmp_path = workspace_tmp_path
     root = Path(__file__).resolve().parents[1]
     source_config = Path(os.getenv("NEXUS_CONFIG_PATH", root / "config.json"))
+    if not source_config.exists():
+        pytest.skip(f"config file not present: {source_config}")
     source = json.loads(source_config.read_text(encoding="utf-8"))
     servers = source.get("mcp", [])
     handy = next((item for item in servers if item.get("name") == "nexus"), None)

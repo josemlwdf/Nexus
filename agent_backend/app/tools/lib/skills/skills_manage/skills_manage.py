@@ -438,61 +438,61 @@ def skills_manage(
             "get_reference",
         ],
         Field(
-            description="list: return all skill metadata, or all skills matching any query term in name, description, tags, or full SKILL.md content. search: same uncapped full-content search. get/export: retrieve full skill Markdown. list_references: list Markdown references for a skill from references/. get_reference: read one reference Markdown file. save: create/update using name, description, body and a five-word short_description. delete: remove a skill. built-in defaults: grill-me, handoff, mcp-tools-only, plan. (Required: True)"
+            description="list/search: skill metadata (optionally filtered by query); get/export: full Markdown; list_references/get_reference: references/*.md; save/delete: author skills. Built-in: grill-me, handoff, mcp-tools-only, plan. (Required: True)"
         ),
     ],
     name: Annotated[
         str | None,
         Field(
-            description="Skill identifier: lowercase letters, digits and hyphens, max 64 chars. Required for get, export, save, delete, list_references, and get_reference. (Required: False)"
+            description="Skill id (lowercase letters, digits, hyphens; max 64). Required for all actions except list/search. (Required: False)"
         ),
     ] = None,
     description: Annotated[
         str | None,
         Field(
-            description="Single-line summary of what the skill does and when to use it. Required for save. (Required: False)"
+            description="Single-line summary and when to use it. Save only. (Required: False)"
         ),
     ] = None,
     body: Annotated[
         str | None,
         Field(
-            description="Skill body in Markdown, without frontmatter (it is generated). Required for save. (Required: False)"
+            description="Markdown body without frontmatter. Save only. (Required: False)"
         ),
     ] = None,
     short_description: Annotated[
         str | None,
         Field(
-            description="Exactly five words describing the skill for get_capabilities. Required for save. (Required: False)"
+            description="Exactly five words for get_capabilities. Save only. (Required: False)"
         ),
     ] = None,
     overwrite: Annotated[
         bool,
         Field(
-            description="For save: replace an existing skill with the same name. Defaults to false. (Required: False)"
+            description="Save only: replace an existing skill. (Required: False)"
         ),
     ] = False,
     query: Annotated[
         str | None,
         Field(
-            description="Case-insensitive lexical search terms; list and search return every skill where any term appears in its name, description, tags, or full SKILL.md Markdown. (Required: False)"
+            description="Case-insensitive terms; matches any term in name, description, tags or Markdown. (Required: False)"
         ),
     ] = None,
     reference: Annotated[
         str | None,
         Field(
-            description="Reference identifier used by get_reference; maps to skills/<name>/references/<reference>.md. (Required: False)"
+            description="Reference id for get_reference (skills/<name>/references/<reference>.md). (Required: False)"
         ),
     ] = None,
     confirm: Annotated[
         bool,
         Field(
-            description="For delete: must be true to remove the skill; a backup is kept beside it. (Required: False)"
+            description="Delete only: must be true; a .bak backup is kept. (Required: False)"
         ),
     ] = False,
     tags: Annotated[
         list[str] | None,
         Field(
-            description="One or more descriptive tags for a skill saved with action=save; required for save and written to SKILL.md frontmatter. (Required: False)"
+            description="Save only: one or more non-empty tags (list of strings). (Required: False)"
         ),
     ] = None,
 ) -> dict:
@@ -610,13 +610,10 @@ def register(mcp):
 
     return mcp.tool(
         description=describe(
-            "Manage reusable skills stored as Markdown files at skills/<name>/SKILL.md. "
-            "Actions: list returns metadata for all skills or every match on any case-insensitive query term in name, description, tags, or full SKILL.md Markdown; search uses the same uncapped full-content matching; get/export returns full Markdown; list_references lists available files from skills/<name>/references/*.md; get_reference reads one reference file by reference name; delete requires confirm=true, protects baseline skills, and keeps a .bak backup; "
-            "save creates a skill from name, description, body, one or more tags, and an exactly five-word short_description; pass tags as a list of strings (for example, [\"python\", \"testing\"]) and include at least one non-empty tag; fails with already_exists "
-            "unless overwrite=true). Failures return error_code (missing_argument, invalid_name, invalid_reference_name, "
-            "invalid_description, content_has_frontmatter, skill_too_large, not_found, already_exists, "
-            "io_error, confirmation_required, protected_skill, backup_exists, path_escape, binary_file). "
-            "Baseline skills cannot be deleted or replaced. "
+            "Manage reusable skills stored as Markdown at skills/<name>/SKILL.md. "
+            "list/search return metadata (every skill, or matches on any query term); get/export return full Markdown; list_references/get_reference read references/*.md; "
+            "save creates a skill from name, description, body, tags (non-empty list of strings) and an exactly five-word short_description (already_exists unless overwrite=true); "
+            "delete requires confirm=true and keeps a .bak backup. Baseline skills cannot be deleted or replaced. Failures return error_code. "
             "When to use: Discover, load, or record skills that guide how to perform a task."
         )
     )(session_skills_manage)

@@ -259,6 +259,36 @@ def test_auto_effort_high_on_failed_tool_operation(monkeypatch):
     assert effort == "high", f"Expected 'high' effort on failed ops, got {effort!r}"
 
 
+@pytest.mark.parametrize(
+    "error_code", ["staging_blocked", "duplicate_failed_call", "unreviewed_staged_files"]
+)
+def test_auto_effort_not_high_for_deterministic_failures(monkeypatch, error_code):
+    recorded: list = []
+    monkeypatch.setattr(loop, "completion", _make_recording_completion(recorded))
+
+    history = [
+        {"role": "user", "content": "commit all"},
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "tc1", "type": "function",
+                "function": {
+                    "name": "git_manage",
+                    "arguments": json.dumps({"action": "commit", "stage_all": True}),
+                },
+            }],
+        },
+        {
+            "role": "tool", "tool_call_id": "tc1",
+            "content": json.dumps({"error_code": error_code, "error": "rejected"}),
+        },
+    ]
+
+    run_agent_loop(prompt="commit all", history=history, task_context={})
+    assert recorded
+    assert recorded[0].get("reasoning_effort") != "high"
+
+
 # ---------------------------------------------------------------------------
 # set_thinking_level removed from registry
 # ---------------------------------------------------------------------------
@@ -452,7 +482,7 @@ def test_limit_tool_result_at_ingestion_called_during_loop(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# git_manage diff: truncated_files and stdout_truncated correctness (items 2, 9)
+# git_manage diff: response budgeting, digest coverage and truncation reporting
 # ---------------------------------------------------------------------------
 
 
@@ -468,13 +498,26 @@ def _mock_run_process_factory(name_only_stdout: str, diff_stdout: str):
     def _mock(cmd, **kwargs):
         cmd_list = list(cmd)
         cmd_str = " ".join(str(c) for c in cmd_list)
+        if "--numstat" in cmd_str and "-p" in cmd_str:
+            # Combined numstat + patch capture: emit unquoted numstat records
+            # (NUL-terminated) followed by the patch body.
+            numstat = "".join(
+                f"1\t0\t{name}\0" for name in name_only_stdout.splitlines() if name
+            )
+            # An empty numstat header (path-scoped download) must not prepend a
+            # stray blank NUL record that the parser would mistake for a record.
+            return {
+                "stdout": (numstat + "\0" + diff_stdout) if numstat else diff_stdout,
+                "stderr": "",
+                "exit_code": 0,
+            }
         if "--name-only" in cmd_str and "-p" not in cmd_str and "--stat" not in cmd_str:
             return {"stdout": name_only_stdout, "stderr": "", "exit_code": 0}
-        if ("diff" in cmd_str and "-p" in cmd_str) or ("--stat" in cmd_str and "diff" in cmd_str):
-            return {"stdout": diff_stdout, "stderr": "", "exit_code": 0}
         if "--diff-filter=R" in cmd_str:
             return {"stdout": "", "stderr": "", "exit_code": 0}
         if "ls-files" in cmd_str:
+            return {"stdout": "", "stderr": "", "exit_code": 0}
+        if "status" in cmd_str and "--porcelain=v2" in cmd_str:
             return {"stdout": "", "stderr": "", "exit_code": 0}
         # rev-parse, branch checks, status, etc.
         return {"stdout": "true", "stderr": "", "exit_code": 0}
@@ -509,12 +552,16 @@ def test_no_spurious_stdout_truncated_for_15kb_diff(tmp_path, monkeypatch):
     assert result.get("exit_code", 0) == 0 or "stdout" in result
 
 
-def test_stdout_truncated_set_for_35kb_diff(tmp_path, monkeypatch):
-    """stdout_truncated IS set when the diff genuinely exceeds the 32 KB active limit."""
+def test_large_diff_returns_complete_digest(tmp_path, monkeypatch):
+    """A whole-change-set diff above the 24 KB budget yields one complete digest.
+
+    The digest covers every changed file (path, stat, state) instead of
+    paginated unified-diff pages, so nothing is reported as truncated.
+    """
     from agent_backend.app.tools.lib.utils import support as _support
     from agent_backend.app.tools.lib.git_management.git_manage import git_manage as _gm_module
 
-    _diff_content = _make_diff_section("foo.py", 35_000)  # ~35 KB > 32 KB limit
+    _diff_content = _make_diff_section("foo.py", 35_000)  # ~35 KB > 24 KB budget
 
     monkeypatch.setattr(_support, "ROOT", tmp_path)
     monkeypatch.setattr(_support, "SESSION_ID", "")
@@ -528,19 +575,28 @@ def test_stdout_truncated_set_for_35kb_diff(tmp_path, monkeypatch):
 
     result = _gm_module.git_manage(action="diff", repo_path=str(tmp_path))
 
-    assert result.get("stdout_truncated"), (
-        "stdout_truncated must be set for a 35 KB diff that exceeds the 32 KB limit"
+    assert result.get("review_mode") == "digest_complete"
+    assert result.get("digest_complete") is True
+    # The digest text is the single per-file listing; `files` holds exceptions only.
+    digest_lines = (result.get("stdout") or "").splitlines()
+    assert any(ln.startswith(" foo.py ") for ln in digest_lines), digest_lines
+    assert result.get("truncated_files") == []
+    assert not result.get("stdout_truncated"), (
+        "the digest path never truncates the diff, so stdout_truncated must be absent"
     )
 
 
-def test_truncated_files_populated_when_diff_cut(tmp_path, monkeypatch):
-    """When a diff is truncated at 32 KB mid-section, the last visible file must appear
-    in truncated_files so the agent knows to re-inspect it."""
+def test_digest_covers_every_file_for_large_change_set(tmp_path, monkeypatch):
+    """A large multi-file change set produces one digest entry per file.
+
+    Both a fully visible section (a.py) and an oversized section (b.py) must be
+    represented in the digest, and nothing is reported as truncated.
+    """
     from agent_backend.app.tools.lib.utils import support as _support
     from agent_backend.app.tools.lib.git_management.git_manage import git_manage as _gm_module
 
-    # a.py section: ~1 KB (fully visible after truncation)
-    # b.py section: ~40 KB (header visible, body cut by 32 KB limit)
+    # a.py section: ~1 KB; b.py section: ~40 KB — the whole change set must be
+    # summarized by the digest rather than paginated.
     _a_section = _make_diff_section("a.py", 1_000)
     _b_section = _make_diff_section("b.py", 40_000)
     _diff_content = _a_section + _b_section  # ~41 KB
@@ -557,11 +613,13 @@ def test_truncated_files_populated_when_diff_cut(tmp_path, monkeypatch):
 
     result = _gm_module.git_manage(action="diff", repo_path=str(tmp_path))
 
-    assert result.get("stdout_truncated"), "Diff must be reported as truncated"
-    truncated = result.get("truncated_files", [])
-    assert "b.py" in truncated, (
-        f"b.py (cut mid-section) must appear in truncated_files; got: {truncated}"
-    )
+    assert result.get("review_mode") == "digest_complete"
+    for name in ("a.py", "b.py"):
+        assert any(
+            ln.startswith(f" {name} ") for ln in result.get("stdout", "").splitlines()
+        ), f"{name} must appear in the digest text"
+    assert result.get("review_complete") is True
+    assert result.get("truncated_files") == []
 
 
 def test_truncated_files_absent_for_small_diff(tmp_path, monkeypatch):

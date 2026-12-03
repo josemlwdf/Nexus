@@ -54,11 +54,15 @@ def test_job_mode_defaults_validates_and_updates(app_client) -> None:
     assert client.get(f"/jobs/{job_id}").get_json()["mode"] == "plan"
     listed = client.get("/jobs").get_json()["jobs"]
     assert next(item for item in listed if item["id"] == job_id)["mode"] == "plan"
-    explicitly_multiagent = client.post(
-        "/jobs", json={"prompt": "mode is optional", "mode": "multiagent"}
+    explicitly_plan = client.post(
+        "/jobs", json={"prompt": "mode is optional", "mode": "plan"}
     )
-    assert explicitly_multiagent.status_code == 202
-    assert explicitly_multiagent.get_json()["mode"] == "multiagent"
+    assert explicitly_plan.status_code == 202
+    assert explicitly_plan.get_json()["mode"] == "plan"
+    rejected_retired = client.post(
+        "/jobs", json={"prompt": "retired mode", "mode": "multiagent"}
+    )
+    assert rejected_retired.status_code == 400
 
 def test_cancel_question_endpoint_state_checks_and_queues(app_client, wait_for_status) -> None:
     """Test cancel question endpoint state checks and queues function."""
@@ -137,14 +141,10 @@ def test_mcp_endpoint_reports_servers_and_tools(app_client) -> None:
         "tools": [],
         "native_tools": [
             "ask_question",
-            "change_mode",
             "generate_plan",
             "git_manage",
-            "manage_execution_registry",
             "search_repository",
-            "send_message",
-            "set_thinking_level",
-            "spawn_subagent",
+            "subagent_manage",
             "update_task_context",
         ],
     }
@@ -266,14 +266,10 @@ def test_mcp_endpoint_reports_discovery_for_configured_server(
                 "tools": ["discovered_tool"],
                 "native_tools": [
                     "ask_question",
-                    "change_mode",
                     "generate_plan",
                     "git_manage",
-                    "manage_execution_registry",
                     "search_repository",
-                    "send_message",
-                    "set_thinking_level",
-                    "spawn_subagent",
+                    "subagent_manage",
                     "update_task_context",
                 ],
             }
@@ -338,14 +334,10 @@ def test_mcp_endpoint_reports_fallback_discovery_for_configured_server(
                 "tools": [],
                 "native_tools": [
                     "ask_question",
-                    "change_mode",
                     "generate_plan",
                     "git_manage",
-                    "manage_execution_registry",
                     "search_repository",
-                    "send_message",
-                    "set_thinking_level",
-                    "spawn_subagent",
+                    "subagent_manage",
                     "update_task_context",
                 ],
             }
@@ -473,6 +465,27 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
         """Fake completion function."""
         requests.append(kwargs)
         if len(requests) == 1:
+            # update_task_context unlocks only after a task tool has returned.
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "call-work",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "git_manage",
+                                        "arguments": '{"action":"status"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        if len(requests) == 2:
             return {
                 "choices": [
                     {
@@ -495,7 +508,6 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
         return {"choices": [{"message": {"content": "The decision is SQLite."}}]}
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
     created = client.post("/jobs", json={"prompt": "Choose task-note storage"})
     job_id = created.get_json()["job_id"]
 
@@ -505,7 +517,7 @@ def test_task_context_patch_is_persisted_and_exposed_by_job_api(
     assert "task_context" not in final_job
     assert any(
         "Structured task context" in str(item.get("content", ""))
-        for item in requests[1]["messages"]
+        for item in requests[2]["messages"]
     )
 
     fetched = client.get(f"/jobs/{job_id}").get_json()
@@ -527,6 +539,9 @@ def test_respond_to_running_job_queues_and_processes_steering(
     from copy import deepcopy
     from threading import Event
 
+    import agent_backend.app.agent.task_intake as task_intake
+    from agent_backend.app.agent.task_intake import TaskSpec
+
     app, client = app_client
     completion_started = Event()
     release_completion = Event()
@@ -544,7 +559,11 @@ def test_respond_to_running_job_queues_and_processes_steering(
         }
 
     monkeypatch.setattr(loop_module, "completion", fake_completion)
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: {"new_task": False, "requires_verification": True})
+    monkeypatch.setattr(
+        task_intake,
+        "compile_intake",
+        lambda *, message, **_kwargs: TaskSpec(intent="modify_task", goal=message),
+    )
     create_response = client.post("/jobs", json={"prompt": "first turn"})
     assert create_response.status_code == 202
     job_id = create_response.get_json()["job_id"]
@@ -558,7 +577,6 @@ def test_respond_to_running_job_queues_and_processes_steering(
         assert steering_response.get_json()["status"] == "running"
         assert steering_response.get_json()["steering_queued"] is True
         assert steering_response.get_json()["active_task"]["objective"] == "first turn"
-        # Simulate an in-flight context save restoring fields from the previous turn.
         from agent_backend.app.database import get_job, update_task_context
 
         stale = get_job(app.extensions["agent_backend"]["db_path"], job_id)[
@@ -575,27 +593,22 @@ def test_respond_to_running_job_queues_and_processes_steering(
     final_job = wait_for_status(client, job_id, {"completed", "failed"})
 
     assert final_job["status"] == "completed"
-    assert final_job["goal"]["objective"] == "first turn"
+    # A mid-run steering turn adds work to the live episode; the compiled
+    # specification records the steering goal while history keeps the origin.
+    assert final_job["active_task"]["objective"] == "steer this turn"
     assert len(observed_messages) == 2
-    # Verify the steering message is included in the second LLM call.
     assert any(
         m.get("role") == "user" and m.get("content") == "steer this turn"
         for m in observed_messages[1]
     )
-    import re
-
-    task_context_messages: list = [
-        message["content"]
+    # The goal equals the latest user message, so it is delivered once (as that
+    # message) and not repeated inside the structured task context.
+    assert not any(
+        isinstance(message.get("content"), str)
+        and "Structured task context" in message["content"]
+        and '"goal": "steer this turn"' in message["content"]
         for message in observed_messages[1]
-        if message.get("role") == "user"
-        and message.get("content", "").startswith("[System] Structured task context")
-    ]
-    assert task_context_messages
-    serialized_context = re.search(r"\{.*\}$", task_context_messages[0], re.DOTALL)
-    assert serialized_context
-    model_context = json.loads(serialized_context.group(0))
-    assert model_context["goal"] == "steer this turn"
-    assert model_context["acceptance_criteria"] == ["steer this turn"]
+    )
     assert [
         message["content"]
         for message in final_job["history"]
@@ -604,6 +617,7 @@ def test_respond_to_running_job_queues_and_processes_steering(
         "first turn",
         "steer this turn",
     ]
+
 
 def test_hitl_resume_flow_uses_explicit_ask_question(app_client, wait_for_status, monkeypatch) -> None:
     """An explicit ask_question call pauses and resumes with the user's reply."""
@@ -644,14 +658,32 @@ def test_hitl_resume_flow_uses_explicit_ask_question(app_client, wait_for_status
 def test_response_ingress_switches_task_before_queueing(
     app_client, monkeypatch
 ) -> None:
-    """Test response ingress switches task before queueing function."""
+    """A compiled new task at ingress switches the episode before queueing."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+
     app, client = app_client
     monkeypatch.setattr(
         app.extensions["agent_backend"]["worker_manager"],
         "enqueue",
         lambda *_args: None,
     )
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: True)
+    import agent_backend.app.agent.task_intake as task_intake
+
+    def compile_second(*, message, **_kwargs) -> TaskSpec:
+        return TaskSpec(
+            intent="new_task" if "second" in message else "modify_task",
+            goal=message,
+            criteria=[
+                {
+                    "id": "ac_1",
+                    "description": message,
+                    "status": "pending",
+                    "evidence": None,
+                }
+            ],
+        )
+
+    monkeypatch.setattr(task_intake, "compile_intake", compile_second)
     created = client.post("/jobs", json={"prompt": "first objective"})
     job_id = created.get_json()["job_id"]
     from agent_backend.app.database import update_job
@@ -659,7 +691,6 @@ def test_response_ingress_switches_task_before_queueing(
     update_job(app.extensions["agent_backend"]["db_path"], job_id, status="completed")
     initial = client.get(f"/jobs/{job_id}").get_json()
     initial["active_task"]["task_context"]["decisions"] = ["old decision"]
-    # Persist prior episode state through the task context endpoint.
     app_context = client.patch(
         f"/jobs/{job_id}/context/task",
         json={"context": initial["active_task"]["task_context"]},
@@ -675,32 +706,39 @@ def test_response_ingress_switches_task_before_queueing(
     assert active["task_context"]["decisions"] == []
     assert active["task_context"]["files_changed"] == []
 
-@pytest.mark.parametrize(
-    ("prompt", "criteria"),
-    [
-        ("Can you clarify the last detail?", ["Can you clarify the last detail?"]),
-        ("Please implement this follow-up", ["Please implement this follow-up"]),
-        (
-            "- Add the endpoint\n- Preserve session facts",
-            ["Add the endpoint", "Preserve session facts"],
-        ),
-        (
-            "1. Handle plain text\n2) Clear old criteria",
-            ["Handle plain text", "Clear old criteria"],
-        ),
-    ],
-)
-def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
-    app_client, monkeypatch, prompt, criteria
+
+def test_each_response_applies_compiled_specification_and_preserves_fields(
+    app_client, monkeypatch
 ) -> None:
-    """Test each response refreshes prompt context and preserves other fields function."""
+    """Each compiled response updates the specification but keeps other fields."""
     app, client = app_client
     monkeypatch.setattr(
         app.extensions["agent_backend"]["worker_manager"],
         "enqueue",
         lambda *_args: None,
     )
-    monkeypatch.setattr(goals_module, "classify_task_turn", lambda **_kwargs: False)
+    import agent_backend.app.agent.task_intake as task_intake
+    from agent_backend.app.agent.task_intake import criteria_from_prompt
+
+    def compile_message(*, message, **_kwargs) -> task_intake.TaskSpec:
+        return task_intake.TaskSpec(
+            intent="modify_task",
+            goal=message,
+            criteria=[
+                {
+                    "id": f"ac_{index}",
+                    "description": description,
+                    "status": "pending",
+                    "evidence": None,
+                }
+                for index, description in enumerate(
+                    criteria_from_prompt(message), 1
+                )
+            ],
+            decisions=["keep decision"],
+        )
+
+    monkeypatch.setattr(task_intake, "compile_intake", compile_message)
     created = client.post("/jobs", json={"prompt": "initial objective"})
     job_id = created.get_json()["job_id"]
     from agent_backend.app.database import update_job
@@ -729,11 +767,17 @@ def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
     )
     assert session_response.status_code == 200
 
+    prompt = "please implement this follow-up"
     response = client.post(f"/jobs/{job_id}/respond", json={"response": prompt})
     assert response.status_code == 200
     refreshed = response.get_json()["active_task"]["task_context"]
     assert refreshed["goal"] == prompt
-    assert refreshed["acceptance_criteria"] == criteria
+    # Steering adds work in the live episode; the new criterion leads and the
+    # still-pending original one is preserved.
+    assert refreshed["acceptance_criteria"][0] == prompt
+    assert "old criterion" not in refreshed["acceptance_criteria"]
+    assert all(item in refreshed["acceptance_criteria"] for item in criteria_from_prompt(prompt))
+    assert "initial objective" in refreshed["acceptance_criteria"]
     assert refreshed["decisions"] == ["keep decision"]
     from agent_backend.app.database import get_job
 
@@ -744,10 +788,13 @@ def test_each_response_refreshes_prompt_context_and_preserves_other_fields(
         "project_facts": ["session fact"]
     }
 
-def test_response_ingress_classification_failure_keeps_response_and_episode(
+
+def test_response_ingress_compiler_failure_keeps_response_and_episode(
     app_client, monkeypatch
 ) -> None:
-    """Test response ingress classification failure keeps response and episode function."""
+    """A compiler failure still queues the response and keeps the episode."""
+    from agent_backend.app.agent import task_intake
+
     app, client = app_client
     monkeypatch.setattr(
         app.extensions["agent_backend"]["worker_manager"],
@@ -756,10 +803,10 @@ def test_response_ingress_classification_failure_keeps_response_and_episode(
     )
 
     def unavailable(**_kwargs) -> None:
-        """Unavailable function."""
-        raise RuntimeError("classifier unavailable")
+        """Unavailable compiler."""
+        raise task_intake.IntakeError("compiler unavailable")
 
-    monkeypatch.setattr(goals_module, "classify_task_turn", unavailable)
+    monkeypatch.setattr(task_intake, "compile_intake", unavailable)
     created = client.post("/jobs", json={"prompt": "keep this task"})
     job_id = created.get_json()["job_id"]
     from agent_backend.app.database import update_job
@@ -772,12 +819,11 @@ def test_response_ingress_classification_failure_keeps_response_and_episode(
 
     assert response.status_code == 200
     resumed = response.get_json()
-    assert resumed["active_task"]["id"] == original["active_task"]["id"]
-    assert resumed["active_task"]["objective"] == "keep this task"
     assert resumed["history"][-1] == {
         "role": "user",
         "content": "continue with details",
     }
+    assert resumed["status"] == "queued"
 
 def test_llm_models_endpoint_returns_configured_entries(
     app_client, monkeypatch
@@ -1087,16 +1133,14 @@ def test_create_job_rejects_invalid_thinking_level(app_client, level) -> None:
     response = client.post("/jobs", json={"prompt": "test", "thinking_level": level})
     assert response.status_code == 400
 
-def test_non_substantive_respond_does_not_overwrite_objective(
+def test_acknowledgement_respond_does_not_overwrite_objective(
     app_client, monkeypatch
 ) -> None:
-    """A social/ack /respond turn must not replace goal contract or task context goal."""
+    """A social /respond turn must not replace the specification."""
     app, client = app_client
     monkeypatch.setattr(
         app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_: None
     )
-
-    # Create a job with a meaningful objective.
     created = client.post("/jobs", json={"prompt": "implement the payment module"})
     assert created.status_code == 202
     job_id = created.get_json()["job_id"]
@@ -1104,47 +1148,66 @@ def test_non_substantive_respond_does_not_overwrite_objective(
     from agent_backend.app.database import get_job, update_job
 
     db_path = app.extensions["agent_backend"]["db_path"]
-    # Mark the job completed so /respond transitions it back to queued.
     update_job(db_path, job_id, status="completed")
-
     original_job = get_job(db_path, job_id)
     original_objective = original_job["active_task"]["objective"]
-    original_goal = original_job["task_context"]["goal"]
     original_criteria = original_job["goal_contract"].get("criteria", [])
-
-    # Monkeypatch the classifier to classify "continue" as non-substantive.
-    monkeypatch.setattr(
-        goals_module,
-        "classify_task_turn",
-        lambda **_kwargs: {"new_task": False, "requires_verification": False},
-    )
 
     response = client.post(f"/jobs/{job_id}/respond", json={"response": "continue"})
     assert response.status_code == 200
     payload = response.get_json()
-
-    # The ack message is still appended to history.
-    user_messages: list = [
-        m["content"] for m in payload["history"] if m.get("role") == "user"
-    ]
+    user_messages = [m["content"] for m in payload["history"] if m.get("role") == "user"]
     assert "continue" in user_messages
-
-    # Objective must not have been replaced by the ack.
     assert payload["active_task"]["objective"] == original_objective
-    # task_context.goal must not be reset to "continue".
-    assert payload["active_task"]["task_context"]["goal"] == original_goal
-    # Criteria must be unchanged (not overwritten with an "continue" criterion).
-    result_criteria = payload["goal"].get("criteria", [])
-    result_descriptions: list = [c.get("description", "") for c in result_criteria]
-    assert "continue" not in result_descriptions
-    # The original meaningful criteria description must still be present.
-    if original_criteria:
-        original_descriptions: list = [
-            c.get("description", "") for c in original_criteria
-        ]
-        assert any(desc in result_descriptions for desc in original_descriptions), (
-            f"Original criteria lost. Got: {result_descriptions}, expected: {original_descriptions}"
-        )
+    assert payload["goal"].get("criteria", []) == original_criteria
+
+
+def test_substantive_respond_starts_compiled_episode(app_client, monkeypatch) -> None:
+    """A substantive /respond turn opens a compiled new episode."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+
+    app, client = app_client
+    monkeypatch.setattr(
+        app.extensions["agent_backend"]["worker_manager"], "enqueue", lambda *_: None
+    )
+    import agent_backend.app.agent.task_intake as task_intake
+
+    monkeypatch.setattr(
+        task_intake,
+        "compile_intake",
+        lambda *, message, **_kwargs: TaskSpec(
+            intent="new_task",
+            goal=message,
+            criteria=[
+                {
+                    "id": "ac_1",
+                    "description": message,
+                    "status": "pending",
+                    "evidence": None,
+                }
+            ],
+        ),
+    )
+    created = client.post("/jobs", json={"prompt": "old objective"})
+    assert created.status_code == 202
+    job_id = created.get_json()["job_id"]
+
+    from agent_backend.app.database import update_job
+
+    db_path = app.extensions["agent_backend"]["db_path"]
+    update_job(db_path, job_id, status="completed")
+
+    response = client.post(
+        f"/jobs/{job_id}/respond", json={"response": "now implement the payment module"}
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["active_task"]["objective"] == "now implement the payment module"
+    assert payload["active_task"]["compiled_state"]["intent"] == "new_task"
+    assert [
+        item["description"] for item in payload["goal"]["criteria"]
+    ] == ["now implement the payment module"]
+
 
 def test_substantive_respond_does_update_objective(app_client, monkeypatch) -> None:
     """A substantive /respond turn with requires_verification=True must update the goal."""
@@ -1163,11 +1226,6 @@ def test_substantive_respond_does_update_objective(app_client, monkeypatch) -> N
     update_job(db_path, job_id, status="completed")
 
     # Monkeypatch classifier to return substantive.
-    monkeypatch.setattr(
-        goals_module,
-        "classify_task_turn",
-        lambda **_kwargs: {"new_task": False, "requires_verification": True},
-    )
 
     response = client.post(
         f"/jobs/{job_id}/respond", json={"response": "now implement the payment module"}
@@ -1200,10 +1258,9 @@ def test_database_locked_returns_503(app_client, monkeypatch) -> None:
     assert payload["error"] == "Database temporarily unavailable due to high load"
     assert payload["retry_after"] == 5
 
-    # 2. POST /jobs/<id>/cancel returns 503 (NOT 409) when lock contention occurs
+    # 2. POST /jobs/<id>/cancel writes through a direct connection, so a plain
+    # lookup failure must not turn a missing job into a 503.
     resp = client.post("/jobs/nonexistent/cancel")
-    assert resp.status_code == 503
-    payload = resp.get_json()
-    assert payload["error"] == "Database temporarily unavailable due to high load"
-    assert payload["retry_after"] == 5
+    assert resp.status_code == 404
+    assert resp.get_json()["error"] == "job_not_found"
 

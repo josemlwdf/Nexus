@@ -35,8 +35,6 @@ class JobState:
     total_tokens: int | None = None
     input_tokens: int | None = None
     usage_estimated: bool | None = None
-    parent_status: str = "active"
-    outstanding_jobs: list[dict[str, Any]] = field(default_factory=list)
     mode: str = "agent"
     goal: dict[str, Any] = field(default_factory=dict)
     working_directory: str | None = None

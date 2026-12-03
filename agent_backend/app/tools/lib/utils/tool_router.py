@@ -21,21 +21,32 @@ _ROOT_TOOLS_MESSAGE = (
     "Check the native tools section for this tool's description and parameters."
 )
 _ROUTER_ONLY_GUIDANCE = "tool is hidden by default; discover via get_capabilities."
-_CONTINUE_ONLY_TOOLS = frozenset({"subagent_manage", "orchestrator"})
+
+# Legacy router aliases that must never be advertised as model-facing tools.
+# These are the only schemas excluded purely by name; every other native tool is
+# a real capability whose description may legitimately carry the router-guidance
+# prefix (added by _published_description) and must remain advertised.
+_HIDDEN_TOOL_ALIASES = frozenset({"get_tool_schema"})
 
 
-def _continue_client(context: Any = None, mcp: Any = None) -> bool:
-    """Return whether the current MCP session identified itself as Continue."""
-    try:
-        if context is None and mcp is not None:
-            context = mcp.get_context()
-        request_context = getattr(context, "request_context", None)
-        session = getattr(request_context, "session", None)
-        params = getattr(session, "client_params", None)
-        client_info = getattr(params, "clientInfo", None)
-        return getattr(client_info, "name", None) == "continue-client"
-    except Exception:  # malformed or unavailable request context must fail closed
-        return False
+def is_hidden_tool_alias(name: Any) -> bool:
+    """True only for internal router aliases that must not reach the model."""
+    return isinstance(name, str) and name in _HIDDEN_TOOL_ALIASES
+
+
+def strip_router_guidance(description: str) -> str:
+    """Return a published description with the router-guidance prefix removed.
+
+    The guidance prefix marks a tool as discoverable-not-default in the MCP
+    router, but it is metadata for the adapter, not part of the tool's contract.
+    Leaving it in place would truncate the real description in provider payloads
+    and — before the availability fix — caused every native tool to be dropped.
+    """
+    if not isinstance(description, str):
+        return description
+    if description.startswith(_ROUTER_ONLY_GUIDANCE):
+        return description[len(_ROUTER_ONLY_GUIDANCE):].lstrip()
+    return description
 
 
 def _serialized_length(value: Any) -> int:
@@ -153,10 +164,12 @@ def _as_structured_tool_result(value: Any) -> Any:
 def _brief(description: str) -> str:
     """Return a compact first sentence suitable for tools/list."""
     text = " ".join((description or "").split())
-    if "exclude_paths" in text or "glob patterns for files to exclude from staging" in text.casefold():
-        # This parameter's full description and examples are operational
-        # guidance; keep all of it in the model-facing tool listing.
-        return text[:320].rstrip()
+    if _ACTION_MAPPING_MARKER in text:
+        # Multiplexed tools publish their action-to-argument mapping in the
+        # description; it is the contract for which arguments apply to which
+        # action, so it is never shortened to a first sentence.
+        # Keep the mapping one-action-per-line (scoping and readability).
+        return _trim_at_boundary((description or "").strip(), _MAX_FULL_DESCRIPTION_CHARS)
     # Do not treat common abbreviations as sentence boundaries.
     text = text.replace("e.g.", "e<dot>g<dot>").replace("i.e.", "i<dot>e<dot>")
     end = min(
@@ -166,7 +179,23 @@ def _brief(description: str) -> str:
     if end >= 0:
         text = text[: end + 1]
     text = text.replace("e<dot>g<dot>", "e.g.").replace("i<dot>e<dot>", "i.e.")
-    return text[:800].rstrip()
+    return _trim_at_boundary(text, 800)
+
+
+_ACTION_MAPPING_MARKER = "ACTION-TO-ARGUMENT MAPPING"
+_MAX_FULL_DESCRIPTION_CHARS = 12000
+
+
+def _trim_at_boundary(text: str, limit: int) -> str:
+    """Trim to ``limit`` characters on a sentence (else word) boundary, never mid-word."""
+    if len(text) <= limit:
+        return text.rstrip()
+    window = text[:limit]
+    sentence_end = max(window.rfind(mark) for mark in (". ", "! ", "? "))
+    if sentence_end >= limit // 2:
+        return window[: sentence_end + 1].rstrip()
+    word_end = window.rfind(" ")
+    return (window[:word_end] if word_end > 0 else window).rstrip() + "…"
 
 
 def _published_description(name: str, description: str) -> str:
@@ -187,6 +216,11 @@ def _published_description(name: str, description: str) -> str:
             return f"{_ROUTER_ONLY_GUIDANCE} {published}" if route_only else published
     published = _brief(content)
     if route_only:
+        if _ACTION_MAPPING_MARKER in published:
+            # The action-to-argument mapping is the tool's argument contract;
+            # slicing it mid-clause hides parameters and makes models improvise
+            # (e.g. pasting `stage_all: true` into a commit message).
+            return f"{_ROUTER_ONLY_GUIDANCE} {published}"
         available = 800 - len(_ROUTER_ONLY_GUIDANCE)
         return f"{_ROUTER_ONLY_GUIDANCE} {published[:available]}".rstrip()
     return published
@@ -588,28 +622,6 @@ def install_wrapper(mcp: Any) -> None:
     mcp._tool_details_register_meta = register_meta
 
     manager = getattr(mcp, "_tool_manager", None)
-    if manager is not None and callable(getattr(manager, "call_tool", None)):
-        original_call_tool = manager.call_tool
-
-        @functools.wraps(original_call_tool)
-        async def guarded_call_tool(
-            name, arguments, context: None = None, convert_result: bool = False
-        ):
-            """Reject direct dispatch of Continue-only tools from other clients."""
-            canonical = _canonical_tool_name(name)
-            if canonical in _CONTINUE_ONLY_TOOLS and not _continue_client(
-                context=context, mcp=mcp
-            ):
-                result: dict = {
-                    "error_code": "tool_unavailable",
-                    "message": f"Tool is unavailable for this MCP client: {canonical}",
-                }
-                return _as_structured_tool_result(result) if convert_result else result
-            return await original_call_tool(
-                name, arguments, context=context, convert_result=convert_result
-            )
-
-        manager.call_tool = guarded_call_tool
 
     if manager is not None and callable(getattr(manager, "list_tools", None)):
         original_list_tools = manager.list_tools

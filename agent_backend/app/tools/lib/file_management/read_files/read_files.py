@@ -17,38 +17,16 @@ class LineRange(BaseModel):
     path: str = Field(
         description="Workspace-relative file path; must match a value in paths. (Required: True)"
     )
-    start_line: int | None = Field(
-        default=None,
-        ge=1,
-        description="First line to include, using 1-based numbering. Required unless the deprecated start alias is supplied. (Required: False)",
+    start_line: int = Field(
+        ge=1, description="First line, 1-based. (Required: True)"
     )
-    end_line: int | None = Field(
-        default=None,
-        ge=1,
-        description="Last line to include, using 1-based numbering; must be greater than or equal to start_line. Required unless the deprecated end alias is supplied. (Required: False)",
-    )
-    start: int | None = Field(
-        default=None,
-        ge=1,
-        description="Deprecated alias for start_line. (Required: False)",
-    )
-    end: int | None = Field(
-        default=None,
-        ge=1,
-        description="Deprecated alias for end_line. (Required: False)",
+    end_line: int = Field(
+        ge=1, description="Last line, 1-based; >= start_line. (Required: True)"
     )
 
     @model_validator(mode="after")
-    def resolve_aliases(self):
-        """Resolve aliases function."""
-        if self.start_line is None:
-            self.start_line = self.start
-        if self.end_line is None:
-            self.end_line = self.end
-        if self.start_line is None or self.end_line is None:
-            raise ValueError(
-                "line ranges require start_line and end_line (deprecated aliases: start, end)"
-            )
+    def check_order(self):
+        """Reject inverted ranges."""
         if self.end_line < self.start_line:
             raise ValueError("end_line must be greater than or equal to start_line")
         return self
@@ -65,7 +43,7 @@ def read_files(
     line_ranges: Annotated[
         list[LineRange] | None,
         Field(
-            description="Optional 1-based line ranges, for example [{path: 'src/app.py', start_line: 4, end_line: 6}]. Legacy start/end keys are accepted; files without a range are read in full. (Required: False)"
+            description="Optional 1-based line ranges, for example [{path: 'src/app.py', start_line: 4, end_line: 6}]; files without a range are read in full. (Required: False)"
         ),
     ] = None,
     start_line: Annotated[
@@ -187,7 +165,7 @@ def read_files(
         all_lines = full_content.splitlines()
         total_lines = len(all_lines)
         entry: dict = {
-            "path": str(p.relative_to(support.ROOT)),
+            "path": str(p.relative_to(support.get_root())),
             "total_lines": total_lines,
         }
         if include_metadata:
@@ -232,9 +210,8 @@ def register(mcp):
     """Register function."""
     return mcp.tool(
         description=describe(
-            "Read UTF-8 workspace files (max 256 KiB each; full content is limited to 16,000 characters per file), optionally by 1-based line range. Use line ranges to retrieve later content. "
-            "line_ranges is a list of {path, start_line, end_line} objects, for example [{path: 'src/app.py', start_line: 4, end_line: 6}]; legacy start/end keys are accepted. Files without a range are read in full. "
-            "Missing, unreadable, or binary (non-UTF-8) files are returned in errors (with error_code) "
+            "Read UTF-8 workspace files (max 256 KiB each; full content limited to 16,000 characters per file), optionally by 1-based line range; use ranges to retrieve later content. "
+            "Missing, unreadable, or binary files are returned in errors (with error_code) "
             "alongside successful reads in files. "
             "Response includes total_lines and, when a range is applied, the applied start and end. "
             "When to use: Inspect known files."

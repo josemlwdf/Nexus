@@ -25,7 +25,6 @@ from ..shared import (
     STATUS_COLOR,
     TEXT_COLOR,
     JobState,
-    filter_slash_commands,
     format_model_display_name,
     highlight,
 )
@@ -37,6 +36,7 @@ from .widgets import (
     JobItem,
     PromptTextArea,
     QuestionPanel,
+    SafeListView,
     SelectablePanel,
     SlashCommandItem,
     WorkingDirHeaderItem,
@@ -84,7 +84,7 @@ class NexusPresentation(App):
         with Horizontal(id="workspace"):
             with Vertical(id="sidebar"):
                 yield Label("SESSIONS 00", id="jobs-heading")
-                yield ListView(id="job-list")
+                yield SafeListView(id="job-list")
             with Vertical(id="main-pane"):
                 yield Label("", id="cli-header")
                 yield Label("─" * 72, id="cli-divider")
@@ -202,10 +202,7 @@ class NexusPresentation(App):
                     "cancelled": ("■", MUTED_COLOR, "Stopped"),
                 }.get(job.status, ("·", MUTED_COLOR, job.status.title()))
                 summary = (
-                    "Waiting for children"
-                    if job.status == "running"
-                    and job.parent_status == "waiting_for_children"
-                    else "Active session"
+                    "Active session"
                     if job.status in {"running", "awaiting_input"}
                     else ""
                 )
@@ -255,7 +252,11 @@ class NexusPresentation(App):
             existing = existing_map.get(row_key)
             if existing is not None:
                 if isinstance(existing, JobItem) and job_id is not None:
-                    existing._label.update(label)
+                    # Label.update schedules a layout pass; only rewrite when
+                    # the rendered markup actually changed (this runs every tick).
+                    if getattr(existing, "_label_markup", None) != label:
+                        existing._label_markup = label
+                        existing._label.update(label)
                     if job_id == self.active_job_id:
                         existing.add_class("job-active")
                     else:
@@ -268,6 +269,7 @@ class NexusPresentation(App):
                     item: Widget = WorkingDirHeaderItem(row_key[4:])
                 else:
                     item = JobItem(job_id or "", label)
+                    item._label_markup = label
                     if job_id == self.active_job_id:
                         item.add_class("job-active")
                 if previous is not None:
@@ -291,7 +293,8 @@ class NexusPresentation(App):
             if current[position] is row:
                 continue
             list_view.move_child(row, before=current[position])
-            current.remove(row)
+            if row in current:
+                current.remove(row)
             current.insert(position, row)
 
         # Ensure the active job row is selected without scrolling the pane.
@@ -300,7 +303,7 @@ class NexusPresentation(App):
             if isinstance(child, JobItem) and child.job_id == self.active_job_id:
                 active_flat_index = index
                 break
-        if active_flat_index is not None:
+        if active_flat_index is not None and list_view.index != active_flat_index:
             list_view.index = active_flat_index
 
     def _display_role(self, role: str) -> str:
@@ -321,22 +324,23 @@ class NexusPresentation(App):
         title = self.query_one("#cli-header", Label)
         goal = job.goal if isinstance(job.goal, dict) else {}
         progress_lines = goal_progress_lines(goal)
-        if progress_lines:
-            title.update("\n".join(escape(line) for line in progress_lines))
-            title.styles.display = "block"
-        else:
-            title.update("")
-            title.styles.display = "none"
+        header_text = "\n".join(escape(line) for line in progress_lines)
+        if header_text != getattr(self, "_rendered_cli_header", None):
+            self._rendered_cli_header = header_text
+            title.update(header_text)
+            title.styles.display = "block" if progress_lines else "none"
         # This label represents the configured model for the next prompt. It
         # must not be reset to the model recorded on an older assistant reply.
         model_name = format_model_display_name(self._selected_model_name)
-        model_label = self.query_one("#answer-model", Label)
-        if model_name:
-            model_label.update(
-                Text.assemble(("model: ", MUTED_COLOR), (model_name, highlight))
-            )
-        else:
-            model_label.update(Text("model: —", style=MUTED_COLOR))
+        if model_name != getattr(self, "_rendered_model_label", None):
+            self._rendered_model_label = model_name
+            model_label = self.query_one("#answer-model", Label)
+            if model_name:
+                model_label.update(
+                    Text.assemble(("model: ", MUTED_COLOR), (model_name, highlight))
+                )
+            else:
+                model_label.update(Text("model: —", style=MUTED_COLOR))
         previous_scroll_y = log.scroll_y
         is_new_displayed_job = job.id != self._displayed_job_id
         scroll_messages: list = [
@@ -345,11 +349,6 @@ class NexusPresentation(App):
             if (role := str(item.get("role", "unknown"))) in {"user", "assistant"}
             and item.get("content")
             and not item.get("is_question_answer")
-            and item.get("system_type") != "subagent_result"
-            and not (
-                role == "assistant"
-                and str(item.get("content", "")).startswith("Subagent result (")
-            )
         ]
         previous_scroll_messages = (
             getattr(self, "_rendered_scroll_messages", [])
@@ -374,11 +373,6 @@ class NexusPresentation(App):
             for item in job.history
             if (role := str(item.get("role", "unknown"))) in {"user", "assistant"}
             and not item.get("is_question_answer")
-            and item.get("system_type") != "subagent_result"
-            and not (
-                role == "assistant"
-                and str(item.get("content", "")).startswith("Subagent result (")
-            )
             and (
                 item.get("content")
                 or (
@@ -399,26 +393,36 @@ class NexusPresentation(App):
         )
         if has_new_visible_message:
             self._transient_command_output = None
+        transient_output = getattr(self, "_transient_command_output", None)
+        transient_plain = (
+            transient_output.plain if isinstance(transient_output, Text) else None
+        )
+        transient_changed = transient_plain != getattr(
+            self, "_rendered_transient_plain", None
+        )
         _log_max_scroll = max(0, log.virtual_size.height - log.size.height)
         _user_at_bottom = _log_max_scroll <= 2 or previous_scroll_y >= _log_max_scroll - 2
         should_scroll_to_bottom = (
             is_new_displayed_job
             or (has_new_message and _user_at_bottom)
             or self._pending_prompt_scroll
-            or self._transient_command_output is not None
+            or getattr(self, "_transient_scroll_pending", False)
         )
         self._pending_prompt_scroll = False
+        self._transient_scroll_pending = False
 
         # Update the generating indicator (separate label; never requires a log rebuild).
         generating_label = self._safe_query_one("#generating-status", Label)
         if generating_label is not None:
             if job.status in {"queued", "running"}:
                 dots = "." * (self._generating_frame + 1)
-                generating_label.update(f"Generating{dots}")
-                generating_label.styles.display = "block"
+                generating_state = (f"Generating{dots}", "block")
             else:
-                generating_label.update("")
-                generating_label.styles.display = "none"
+                generating_state = ("", "none")
+            if generating_state != getattr(self, "_rendered_generating", None):
+                self._rendered_generating = generating_state
+                generating_label.update(generating_state[0])
+                generating_label.styles.display = generating_state[1]
 
         # Skip full log rebuild when nothing visible changed (e.g. during animation ticks
         # on a running job with no new content, or when viewing a completed session).
@@ -426,10 +430,12 @@ class NexusPresentation(App):
         skip_rebuild = (
             not is_new_displayed_job
             and not has_new_visible_message
+            and not transient_changed
             and not should_scroll_to_bottom
             and job.error == previous_job_error
         )
         if skip_rebuild:
+            self._rendered_transient_plain = transient_plain
             self._render_question_panel(job)
             self._displayed_job_id = job.id
             self._rendered_scroll_messages = scroll_messages
@@ -439,7 +445,8 @@ class NexusPresentation(App):
             self._update_context_indicator(job)
             return
 
-        log.clear()
+        # No prior ``clear()``: it would ``load_text("")`` an empty frame before
+        # the batch lands. ``end_batch`` replaces the whole buffer in one shot.
         log.begin_batch()
         history = job.history
 
@@ -579,10 +586,6 @@ class NexusPresentation(App):
             # Tool events render with their matched result; legacy notices are ignored.
             if role == "system" and item.get("system_type") == "tool_usage":
                 continue
-            if item.get("system_type") == "subagent_result":
-                continue
-            if role == "assistant" and str(content).startswith("Subagent result ("):
-                continue
             if role == "system" and str(content).startswith("Agent used "):
                 continue
 
@@ -636,6 +639,7 @@ class NexusPresentation(App):
                 scroll_end=False,
             )
         log.end_batch()
+        self._rendered_transient_plain = transient_plain
         self._render_question_panel(job)
         self._displayed_job_id = job.id
         self._rendered_scroll_messages = scroll_messages
@@ -718,13 +722,21 @@ class NexusPresentation(App):
         """Refresh the context-window usage label in the prompt box."""
         indicator = self._safe_query_one("#context-indicator")
         session_indicator = self._safe_query_one("#session-token-indicator")
+        rendered_session_display = getattr(
+            self, "_rendered_session_display", None
+        )
         if session_indicator is not None:
-            session_indicator.styles.display = "none" if job is None else "block"
+            session_display = "none" if job is None else "block"
+            if rendered_session_display != session_display:
+                self._rendered_session_display = session_display
+                session_indicator.styles.display = session_display
         if indicator is None:
             return
         if job is None:
-            indicator.update("")
-            indicator.styles.display = "none"
+            if getattr(self, "_rendered_context_text", None) != "":
+                self._rendered_context_text = ""
+                indicator.update("")
+                indicator.styles.display = "none"
             return
 
         def _fmt_k(n: int) -> str:
@@ -761,8 +773,11 @@ class NexusPresentation(App):
             text = f"ctx {'~' if estimated_tokens else ''}{_fmt_k(tokens)}"
             color = MUTED_COLOR
 
-        indicator.update(f"[{color}]{text}[/]")
-        indicator.styles.display = "block"
+        markup = f"[{color}]{text}[/]"
+        if markup != getattr(self, "_rendered_context_text", None):
+            self._rendered_context_text = markup
+            indicator.update(markup)
+            indicator.styles.display = "block"
         self._update_session_token_label(session_indicator, job, color)
 
     def _update_session_token_label(
@@ -791,25 +806,14 @@ class NexusPresentation(App):
             value = (
                 f"{'~' if job.usage_estimated else ''}{_fmt_total(display_tokens)}"
             )
-        indicator.update(f"| [{color}]Total: {value} tokens[/]")
+        markup = f"| [{color}]Total: {value} tokens[/]"
+        if markup != getattr(self, "_rendered_session_text", None):
+            self._rendered_session_text = markup
+            indicator.update(markup)
 
     def _update_slash_overlay(self, input_text: str) -> None:
         """Filter and display command suggestions for slash-prefixed input."""
-        commands = self._slash_commands
-        if input_text.strip().lower().startswith("/service "):
-            commands: list = [
-                ("/service install", "Install, enable, and start the user service"),
-                ("/service uninstall", "Stop, disable, and remove the user service"),
-                ("/service start", "Start the user service"),
-                ("/service restart", "Restart the user service"),
-            ]
-        elif input_text.strip().lower().startswith("/mode "):
-            commands: list = [
-                ("/mode agent", "Switch to agent mode"),
-                ("/mode multiagent", "Switch to multiagent mode"),
-                ("/mode plan", "Switch to plan mode"),
-            ]
-        self._filtered_slash_commands = filter_slash_commands(commands, input_text)
+        self._filtered_slash_commands = self.command_registry.suggestions(input_text)
         if not self._filtered_slash_commands:
             self._hide_slash_overlay()
             return
@@ -855,7 +859,10 @@ class NexusPresentation(App):
         if self.active_job_id and (active := self.jobs.get(self.active_job_id)):
             active_status = f"{active.id[:8]}:{active.status}"
         hint = f"Esc back · {connection} · active {active_status}"
+        if hint == getattr(self, "_rendered_status_hints", None):
+            return
         try:
             self.query_one("#status-hints", Label).update(hint)
         except Exception:
             return
+        self._rendered_status_hints = hint

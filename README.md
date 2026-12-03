@@ -47,7 +47,7 @@ TUI redesign interactions (`docs/TUI_REDESIGN.md`) now available:
 
 - CLI-style static metadata header and divider above the main log.
 - Slash commands are entered directly in the prompt (for example `/mcp` and `/help`).
-- Built-in slash commands: `/help`, `/mcp`, `/models`, `/refresh`, `/stop`, and `/service`.
+- Built-in slash commands: `/help`, `/mcp`, `/models`, `/mode`, `/stop`, and `/service`.
 - `/service` groups `/service install`, `/service uninstall`, `/service start`, and `/service restart`; type `/service` and a space to see its actions.
 - `/service` manages a per-user `systemd` unit on Linux. Install enables it at login and starts it immediately; these commands require a working `systemctl --user` manager.
 - Prompt commands: `Enter` submits; `/stop` cancels the selected active session.
@@ -101,11 +101,6 @@ Supported sections:
 - `extras`: reserved object for future configuration
 
 Environment variables still override file values (`AGENT_DB_PATH`, `AGENT_WORKER_THREADS`).
-The backend also runs a daemon cleanup thread that removes subagent conversations
-whose parent conversation has been deleted, including any nested subagents. Main
-conversations and subagents with an existing parent are retained. The default
-cleanup interval is one hour and can be changed with
-`AGENT_ORPHAN_CLEANUP_INTERVAL_SECONDS`.
 
 Example:
 

@@ -52,8 +52,8 @@ def run(
             "watchdog is required for background source indexing"
         ) from exc
 
-    support.configure(root)
-    workspace = Path(support.ROOT).resolve(strict=True)
+    support.set_root(root)
+    workspace = support.get_root().resolve(strict=True)
     changed = threading.Event()
     stop_event = stop_event or threading.Event()
 

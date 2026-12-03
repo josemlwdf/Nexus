@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
 import json
 import os
 import re
 import threading
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Iterator, Literal
 
 from pydantic import Field
 
@@ -18,9 +20,10 @@ from ..git_state import on_tool_result as _git_state_on_tool_result
 from ..support import inside
 from ..change_summary import validate_summary
 from . import loop
-from .manager import SubagentManager
-from .resolve import resolve_backend, resolve_continue, resolve_continue_models
+from .manager import SubagentManager, TaskNotActive
 from .roles import Role, get_role, role_names
+
+SamplingFn = loop.SamplingFn
 
 _AUTO_COMMIT_THRESHOLD: int = 5
 _PROGRESS_SUMMARY_THRESHOLD: int = 10
@@ -32,35 +35,107 @@ _PENDING_CHANGE_SUMMARIES_ROOT: str | None = None
 _SUCCESSFUL_WRITE_CALLS: int = 0
 _LAST_PROGRESS_SUMMARY_AT: int = 0
 
-_MANAGER = SubagentManager()
-_BACKEND: str = "cooperative"
-_CLIENT_CAPABILITIES: dict[str, Any] | None = None
-_SAMPLING_CALLBACK: None = None
-_THREADS: dict[str, threading.Thread] = {}
-_CANCEL_EVENTS: dict[str, threading.Event] = {}
-# Cooperative frames (delegated_to_host) open only for an explicit
-# SUBAGENT_BACKEND=cooperative. When no backend resolves, subagent_manage(action='run') returns
-# status "unavailable" and opens no frame and creates no task.
-_COOP_EXPLICIT: bool = False
-
 # In-process git_state store; persisted to the session state directory (state.json) by on_tool_result.
 _GIT_STATE_STORE: dict = {}
 
-def configure_runtime(
-    *, client_capabilities: dict[str, Any] | None = None, sampling_callback=None
-) -> None:
-    """Configure runtime function."""
-    global _BACKEND, _CLIENT_CAPABILITIES, _SAMPLING_CALLBACK, _COOP_EXPLICIT
-    _CLIENT_CAPABILITIES = client_capabilities
-    _SAMPLING_CALLBACK = sampling_callback
-    _BACKEND = resolve_backend(client_capabilities)
-    _COOP_EXPLICIT = (
-        os.environ.get("SUBAGENT_BACKEND", "").strip().lower() == "cooperative"
-    )
 
-def _backend() -> str:
-    """Backend function."""
-    return _BACKEND or "cooperative"
+def _with_task_specification(
+    context: str | None, task_state: dict[str, Any] | None
+) -> str | None:
+    """Prefix a subagent context with a scoped slice of the compiled specification.
+
+    Subagents cannot read the job database, so the parent's goal, pending
+    criteria and constraints are inlined.  Progress fields are omitted so the
+    child is not biased by the parent's in-flight work items.
+    """
+    if not isinstance(task_state, dict) or not task_state:
+        return context
+    criteria = [
+        str(item.get("description") or "")
+        for item in (task_state.get("criteria") or [])
+        if isinstance(item, dict)
+        and item.get("description")
+        and item.get("status") != "passed"
+    ]
+    scope: dict[str, Any] = {}
+    if str(task_state.get("goal") or "").strip():
+        scope["goal"] = str(task_state["goal"]).strip()
+    if criteria:
+        scope["pending_criteria"] = criteria
+    if task_state.get("constraints"):
+        scope["constraints"] = [str(x) for x in task_state["constraints"]]
+    if not scope:
+        return context
+    block = (
+        "Parent task specification (authoritative scope; do not widen it):\n"
+        + json.dumps(scope, ensure_ascii=False)
+    )
+    if context and context.strip():
+        return f"{block}\n\n{context}"
+    return block
+
+
+@dataclass
+class SubagentRuntimeState:
+    """Per-job subagent runtime state isolated via a ContextVar."""
+
+    manager: SubagentManager
+    threads: dict[str, threading.Thread] = field(default_factory=dict)
+    cancel_events: dict[str, threading.Event] = field(default_factory=dict)
+    sampling_fn: SamplingFn | None = None
+    backend: str = "sampling"
+    job_id: str | None = None
+    depth: int = 0
+    task_state: dict[str, Any] | None = None
+
+    def cancel_all(self, reason: str = "parent_job_ended") -> None:
+        """Cancel every in-flight subagent task owned by this scope."""
+        for event in list(self.cancel_events.values()):
+            event.set()
+        for task in self.manager.snapshot_tasks():
+            if task.state in {"queued", "running", "delegated"}:
+                self.manager.cancel_task(task.task_id, reason=reason)
+
+
+_STATE: ContextVar[SubagentRuntimeState | None] = ContextVar(
+    "subagent_runtime_state", default=None
+)
+# Fallback for direct calls and tests with no explicit runtime scope.
+_DEFAULT_STATE = SubagentRuntimeState(manager=SubagentManager())
+
+
+@contextlib.contextmanager
+def runtime_scope(
+    *,
+    job_id: str | None = None,
+    sampling_fn: SamplingFn | None = None,
+    task_state_provider: Callable[[], dict[str, Any] | None] | None = None,
+) -> Iterator[SubagentRuntimeState]:
+    """Bind a fresh subagent runtime state to the current context.
+
+    ``task_state_provider`` returns the parent job's current compiled
+    specification so subagents launched mid-task receive a scoped slice of it.
+    """
+    state = SubagentRuntimeState(
+        manager=SubagentManager(),
+        sampling_fn=sampling_fn,
+        job_id=job_id,
+        task_state=task_state_provider() if task_state_provider else None,
+    )
+    token = _STATE.set(state)
+    try:
+        yield state
+    finally:
+        _STATE.reset(token)
+
+
+def current_state() -> SubagentRuntimeState:
+    """Return the runtime state bound to this context, or the process default."""
+    state = _STATE.get()
+    if state is None:
+        state = _DEFAULT_STATE
+    return state
+
 
 _VERIFICATION_MAX_FILES: int = 5
 _VERIFICATION_MAX_FILE_BYTES: int = 250_000
@@ -487,43 +562,26 @@ def enforce_clean_worktree_on_startup(timeout_seconds: float = 120.0) -> dict[st
             "repositories": list(repositories),
         }
 
-    # Continue deployments can be in cooldown independently. Retry the startup
-    # committer with each configured model so one unavailable deployment does
-    # not prevent MCP startup when another model is usable.
-    models = resolve_continue_models() if _backend().startswith("continue:") else []
-    model_names: list = [item.model.name for item in models]
-    attempts: list[dict[str, Any]] = []
-    dispatch: dict[str, Any] | None = None
-    candidates: list[str | None] = [None]
-    candidates.extend(name for name in model_names if name)
-    for candidate in candidates:
-        try:
-            result = subagent_run(
-                role="committer",
-                task=_startup_task(dirty),
-                context="Automatically dispatched during MCP startup to enforce a clean worktree policy.",
-                deliverable="One short status per repository: commit hash/message or why no commit was made.",
-                wait=True,
-                **({"model": candidate} if candidate is not None else {}),
-            )
-        except ValueError as exc:
-            attempts.append({"model": candidate, "error": str(exc)})
-            continue
-        if not isinstance(result, dict):
-            attempts.append({"model": candidate, "error": "unexpected response"})
-            continue
-        dispatch = result
-        if result.get("status") in {"completed", "running"}:
-            break
-        attempts.append({"model": candidate, "result": result})
-    if dispatch is None or dispatch.get("status") not in {"completed", "running"}:
+    try:
+        dispatch = subagent_run(
+            role="committer",
+            task=_startup_task(dirty),
+            context="Automatically dispatched during MCP startup to enforce a clean worktree policy.",
+            deliverable="One short status per repository: commit hash/message or why no commit was made.",
+            wait=True,
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Startup committer could not run to completion: {exc}"
+        ) from None
+    if not isinstance(dispatch, dict) or dispatch.get("status") not in {
+        "completed",
+        "running",
+    }:
         raise RuntimeError(
             "Startup committer could not run to completion: "
-            f"{attempts[-1].get('result') or attempts[-1].get('error') if attempts else 'no available model'}"
+            f"{dispatch.get('message') if isinstance(dispatch, dict) else dispatch}"
         )
-
-    if not isinstance(dispatch, dict):
-        raise RuntimeError("Startup committer dispatch returned an unexpected response")
 
     status = dispatch.get("status")
     if status == "running":
@@ -625,34 +683,6 @@ def _role_tooling_warning(role_obj: Role) -> str | None:
         "Subagent output may be incomplete until these bindings are restored."
     )
 
-def _instructions(
-    role_name: str, task: str, context: str | None, deliverable: str | None
-) -> str:
-    """Instructions function."""
-    role = get_role(role_name)
-    if role is None:
-        raise ValueError(f"Unknown role: {role_name}")
-    ordered_tools = sorted(role.allowed_tools)
-    parts: list = [
-        f"You are now acting as subagent role '{role.name}'.",
-        role.system_prompt,
-        f"Goal: {task}",
-        f"Allowed tools: {', '.join(ordered_tools)}",
-        f"Tool-call budget: {role.max_tool_calls}",
-        f"Expected result format: {role.result_format}",
-    ]
-    if context:
-        parts.append(f"Context: {context}")
-    if deliverable:
-        parts.append(f"Deliverable: {deliverable}")
-    parts.append(
-        "Finish by calling subagent_manage with action='complete', task_id, and your final result."
-    )
-    parts.append(
-        "Do not resume the parent task before subagent_manage(action='complete', ...) succeeds."
-    )
-    return "\n".join(parts)
-
 def _wait_seconds() -> float:
     """Wait seconds function."""
     raw = (os.environ.get("SUBAGENT_WAIT_SECONDS") or "15").strip()
@@ -662,34 +692,41 @@ def _wait_seconds() -> float:
         return 15.0
 
 def _loop_runner(
-    task_id: str, role_obj: Role, selected_continue_model: None = None
+    task_id: str,
+    role_obj: Role,
+    *,
+    state: SubagentRuntimeState,
+    sampling_fn: SamplingFn | None = None,
 ) -> None:
-    """Loop runner function."""
-    secrets: list[str] = []
+    """Loop runner function.
+
+    Daemon threads do not inherit contextvars, so the caller's state is
+    re-bound inside the thread and always reset on exit.
+    """
+    token = _STATE.set(state)
+    # Daemon threads do not inherit job contextvars, so bind the parent job
+    # here; subagent tool calls must be killable when the session is stopped.
+    job_runtime = None
+    if state.job_id is not None:
+        from ..... import job_runtime as _job_runtime
+
+        job_runtime = _job_runtime
+        job_runtime.bind_thread(state.job_id)
+    manager = state.manager
     try:
-        task_obj = _MANAGER.start_task(task_id)
-        continue_model: None = None
-        if task_obj.backend.startswith("continue:"):
-            resolved = selected_continue_model or resolve_continue()
-            if resolved is None:
-                raise RuntimeError("continue backend is no longer available")
-            continue_model = resolved.model
-            secrets: list = [
-                continue_model.api_key or "",
-                *continue_model.headers.values(),
-            ]
+        task_obj = manager.start_task(task_id)
         loop_output, turns, tokens = loop.run_loop(
             task_obj.backend,
             role_obj,
             task_obj.task,
             task_obj.context,
             task_obj.deliverable,
-            sampling_fn=_SAMPLING_CALLBACK,
-            continue_model=continue_model,
-            cancel_event=_CANCEL_EVENTS.get(task_id),
-            on_progress=lambda turns, tokens: _MANAGER.update_progress(
+            sampling_fn=sampling_fn,
+            cancel_event=state.cancel_events.get(task_id),
+            on_progress=lambda turns, tokens: manager.update_progress(
                 task_id, turns, tokens
             ),
+            inbox_drainer=lambda: manager.drain_inbox(task_id),
         )
         final_text = loop_output["final"]
         invalid = role_obj.validator(final_text)
@@ -697,13 +734,13 @@ def _loop_runner(
             raise ValueError(invalid)
         verification = _build_verification(task_obj, final_text)
         if _is_strict_verification_failure(task_obj, verification):
-            _MANAGER.fail_task(
+            manager.fail_task(
                 task_id,
                 _strict_verification_error(verification),
                 verification=verification,
             )
         else:
-            _MANAGER.complete_task(
+            manager.complete_task(
                 task_id,
                 final_text,
                 trace=list(loop_output.get("trace", [])),
@@ -717,7 +754,7 @@ def _loop_runner(
         backend: str = "unknown"
         task_exists: bool = True
         try:
-            backend = _MANAGER.get_task(task_id).backend
+            backend = manager.get_task(task_id).backend
         except ValueError:
             task_exists: bool = False
         project_logs.log_internal_event(
@@ -727,30 +764,50 @@ def _loop_runner(
                 "task_id": task_id,
                 "role": role_obj.name,
                 "backend": backend,
-                "error": loop._redact(exc, secrets),
+                "error": loop._redact(exc),
             },
         )
         if task_exists:
-            _MANAGER.fail_task(task_id, loop._redact(exc, secrets))
+            manager.fail_task(task_id, loop._redact(exc))
     finally:
-        _THREADS.pop(task_id, None)
-        _CANCEL_EVENTS.pop(task_id, None)
+        state.threads.pop(task_id, None)
+        state.cancel_events.pop(task_id, None)
+        _STATE.reset(token)
+        if job_runtime is not None:
+            job_runtime.unbind_thread()
 
-def _launch_loop(task_id: str, role_obj: Role, continue_model: None = None) -> None:
+def _launch_loop(
+    task_id: str,
+    role_obj: Role,
+    *,
+    state: SubagentRuntimeState,
+    sampling_fn: SamplingFn | None,
+) -> None:
     """Launch loop function."""
-    _CANCEL_EVENTS[task_id] = threading.Event()
+    child_state = SubagentRuntimeState(
+        manager=state.manager,
+        threads=state.threads,
+        cancel_events=state.cancel_events,
+        sampling_fn=sampling_fn,
+        backend=state.backend,
+        job_id=state.job_id,
+        depth=state.depth + 1,
+        task_state=state.task_state,
+    )
+    state.cancel_events[task_id] = threading.Event()
     thread = threading.Thread(
         target=_loop_runner,
-        args=(task_id, role_obj, continue_model),
+        args=(task_id, role_obj),
+        kwargs={"state": child_state, "sampling_fn": sampling_fn},
         daemon=True,
         name=f"subagent-{task_id}",
     )
-    _THREADS[task_id] = thread
+    state.threads[task_id] = thread
     thread.start()
 
-def _terminal_payload(task_id: str) -> dict:
+def _terminal_payload(task_id: str, manager: SubagentManager) -> dict:
     """Terminal payload function."""
-    task_obj = _MANAGER.get_task(task_id)
+    task_obj = manager.get_task(task_id)
     if task_obj.state == "done":
         return {
             "status": "completed",
@@ -812,16 +869,10 @@ def subagent_run(
             description="Optional explicit deliverable format for the subagent result. (Required: False)"
         ),
     ] = None,
-    model: Annotated[
-        str | None,
-        Field(
-            description="Optional Continue model name or model identifier. Available choices are listed by get_capabilities under subagents.continue.models. An explicit choice routes this task through that model's direct API provider. (Required: False)"
-        ),
-    ] = None,
     wait: Annotated[
         bool,
         Field(
-            description="When true (default), wait for completion when the backend can finish quickly. Without a usable backend the result is status unavailable; explicit cooperative mode delegates to the host for completion via subagent_manage(action='complete'). (Required: False)"
+            description="When true (default), wait briefly for completion before returning. A sampling backend must be configured for the run to make progress. (Required: False)"
         ),
     ] = True,
     verify_workspace_claims: Annotated[
@@ -845,39 +896,18 @@ def subagent_run(
     dry_run: Annotated[
         bool,
         Field(
-            description="Validate the role, task, and selected backend without creating a task, opening a cooperative frame, or invoking a model. (Required: False)"
+            description="Validate the role, task, and selected backend without creating a task or invoking a model. (Required: False)"
         ),
     ] = False,
 ) -> dict:
     """Subagent run function."""
-    selected_continue_model: None = None
-    if model is not None:
-        choices = resolve_continue_models()
-        wanted = model.strip().lower()
-        named: list = [item for item in choices if item.model.name.lower() == wanted]
-        matches = named or [
-            item for item in choices if item.model.model.lower() == wanted
-        ]
-        if not wanted or not matches:
-            available = ", ".join(item.model.name for item in choices) or "none"
-            raise ValueError(
-                f"Unknown or unavailable Continue model '{model}'. Available model names: {available}."
-            )
-        if len(matches) > 1:
-            raise ValueError(
-                f"Continue model '{model}' is ambiguous; select its unique configured name."
-            )
-        selected_continue_model = matches[0]
+    state = current_state()
+    if state.depth >= 1:
+        return {
+            "error_code": "depth_exceeded",
+            "message": "subagent nesting is limited to 1",
+        }
 
-    selected_backend = (
-        f"continue:{selected_continue_model.model.provider}"
-        if selected_continue_model is not None
-        else _backend()
-    )
-    if selected_continue_model is None and selected_backend.startswith("continue:"):
-        selected_continue_model = resolve_continue()
-        if selected_continue_model is not None:
-            selected_backend = f"continue:{selected_continue_model.model.provider}"
     role_obj = get_role(role)
     if role_obj is None:
         raise ValueError(
@@ -888,71 +918,56 @@ def subagent_run(
     if not task or not task.strip():
         raise ValueError("task must not be empty")
 
+    selected_backend = state.backend or "sampling"
+
     if dry_run:
-        available = selected_backend not in {None, "", "unavailable"}
+        available = bool(state.sampling_fn) and selected_backend == "sampling"
         return {
             "status": "ready" if available else "unavailable",
             "dry_run": True,
             "role": role_obj.name,
-            "backend": selected_backend or "unavailable",
+            "backend": selected_backend,
             "message": "Run setup is valid; no task or model request was created."
             if available
-            else "No subagent backend is available; no task was created.",
-            **(
-                {"model": selected_continue_model.model.safe_summary()}
-                if selected_continue_model
-                else {}
-            ),
+            else "No subagent sampling backend is available; no task was created.",
             **({"tooling_warning": tooling_warning} if tooling_warning else {}),
         }
 
-    if selected_backend == "cooperative" and not _COOP_EXPLICIT:
+    if selected_backend != "sampling":
         return {
             "status": "unavailable",
-            "backend": "cooperative",
-            "message": "No subagent LLM available; continue the task yourself in this conversation.",
+            "backend": selected_backend,
+            "message": "Only the sampling backend is supported; no task was created.",
             **({"tooling_warning": tooling_warning} if tooling_warning else {}),
         }
-    model_summary = (
-        selected_continue_model.model.safe_summary()
-        if selected_continue_model
-        else None
-    )
+
     effective_verification_policy: Literal["report", "strict"] = (
         "strict" if strict_verification else verification_policy
     )
-    task_obj = _MANAGER.create_task(
+    task_obj = state.manager.create_task(
         role,
         task,
         selected_backend,
-        context,
+        _with_task_specification(context, state.task_state),
         deliverable,
-        model_summary,
+        None,
         verify_workspace_claims=verify_workspace_claims,
         verification_policy=effective_verification_policy,
     )
     if role_obj.name == "committer":
         _clear_pending_change_summaries(reset_progress_counters=False)
 
-    if selected_backend == "cooperative":
-        frame = _MANAGER.make_frame(task_obj.task_id, role_obj, task)
-        _MANAGER.mark_delegated(task_obj.task_id, frame)
-        return {
-            "status": "delegated_to_host",
-            "task_id": task_obj.task_id,
-            "backend": selected_backend,
-            **({"model": dict(task_obj.model)} if task_obj.model else {}),
-            "instructions": _instructions(role, task, context, deliverable),
-            "wait": bool(wait),
-            **({"tooling_warning": tooling_warning} if tooling_warning else {}),
-        }
-
-    _launch_loop(task_obj.task_id, role_obj, selected_continue_model)
+    _launch_loop(
+        task_obj.task_id,
+        role_obj,
+        state=state,
+        sampling_fn=state.sampling_fn,
+    )
     if wait:
-        thread = _THREADS.get(task_obj.task_id)
+        thread = state.threads.get(task_obj.task_id)
         if thread is not None:
             thread.join(timeout=_wait_seconds())
-    payload = _terminal_payload(task_obj.task_id)
+    payload = _terminal_payload(task_obj.task_id, state.manager)
     if tooling_warning:
         payload["tooling_warning"] = tooling_warning
     return payload
@@ -964,8 +979,9 @@ def subagent_status(
     ],
 ) -> dict:
     """Subagent status function."""
+    manager = current_state().manager
     try:
-        task_obj = _MANAGER.get_task(task_id)
+        task_obj = manager.get_task(task_id)
     except ValueError:
         return {
             "error_code": "unknown_task_id",
@@ -1003,8 +1019,9 @@ def subagent_result(
     ] = None,
 ) -> dict:
     """Subagent result function."""
+    manager = current_state().manager
     try:
-        return _MANAGER.get_result_page(task_id, int(offset or 0))
+        return manager.get_result_page(task_id, int(offset or 0))
     except ValueError as exc:
         if "Unknown task_id" in str(exc):
             return {
@@ -1014,80 +1031,58 @@ def subagent_result(
             }
         return {"error_code": "invalid_range", "task_id": task_id, "message": str(exc)}
 
-def subagent_complete(
+def subagent_send_message(
     task_id: Annotated[
         str,
         Field(
-            description="Open delegated task id to complete in cooperative mode. (Required: True)"
+            description="Running or queued task identifier to send a message to. (Required: True)"
         ),
     ],
-    result: Annotated[
+    message: Annotated[
         str,
         Field(
-            max_length=100000,
-            description="Final subagent result text, at most 100,000 characters. Keep it concise or page supporting detail with subagent_result. Must match the role's expected output format. (Required: True)",
+            max_length=20000,
+            description="Parent guidance to deliver to the subagent on its next loop turn. (Required: True)",
         ),
     ],
 ) -> dict:
-    """Subagent complete function."""
+    """Queue a parent message for delivery to an active subagent task."""
+    manager = current_state().manager
+    if not isinstance(message, str) or not message.strip():
+        return {
+            "error_code": "invalid_argument",
+            "task_id": task_id,
+            "message": "message must not be empty",
+        }
     try:
-        task_obj = _MANAGER.get_task(task_id)
-    except ValueError:
+        task_obj = manager.deliver_message(task_id, message)
+    except TaskNotActive as exc:
+        return {
+            "error_code": "task_not_active",
+            "task_id": exc.task_id,
+            "state": exc.state,
+            "message": (
+                "Task is no longer running; start a new run with action='run' and pass "
+                "its prior result as context."
+            ),
+        }
+    except ValueError as exc:
+        if str(exc) == "inbox_full":
+            return {
+                "error_code": "inbox_full",
+                "task_id": task_id,
+                "message": "The task inbox is full; wait for it to drain before sending more.",
+            }
         return {
             "error_code": "unknown_task_id",
             "task_id": task_id,
             "message": "No task exists with this task_id.",
         }
-    if task_obj.backend != "cooperative":
-        return {
-            "error_code": "task_not_active",
-            "task_id": task_id,
-            "message": "subagent_complete is only valid for an active cooperative task.",
-        }
-    if task_obj.state != "delegated":
-        return {
-            "error_code": "task_not_active",
-            "task_id": task_id,
-            "state": task_obj.state,
-            "message": "The cooperative task is not active.",
-        }
-    role = get_role(task_obj.role)
-    if role is None:
-        raise ValueError(f"Unknown role on task: {task_obj.role}")
-    invalid = role.validator(result)
-    if invalid:
-        raise ValueError(f"Result validation failed: {invalid}")
-
-    verification = _build_verification(task_obj, result)
-    if _is_strict_verification_failure(task_obj, verification):
-        failed = _MANAGER.fail_task(
-            task_id,
-            _strict_verification_error(verification),
-            verification=verification,
-        )
-        return {
-            "error_code": "verification_failed",
-            "state": failed.state,
-            "task_id": failed.task_id,
-            "backend": failed.backend,
-            "message": failed.error,
-            "verification": dict(verification),
-        }
-
-    done = _MANAGER.complete_task(
-        task_id,
-        result,
-        trace=[],
-        verification=verification,
-    )
-    digest = hashlib.sha1(result.encode("utf-8")).hexdigest()[:10]
-    first_line = result.strip().splitlines()[0] if result.strip() else ""
     return {
-        "state": done.state,
-        "task_id": done.task_id,
-        "backend": done.backend,
-        "digest": f"{digest}: {first_line[:180]}",
-        "resume": f"Subagent {done.task_id} completed. Resume parent goal: {done.task}",
+        "status": "delivered",
+        "task_id": task_obj.task_id,
+        "state": task_obj.state,
+        "queued_messages": len(task_obj.inbox),
     }
 
 def subagent_cancel(
@@ -1109,8 +1104,10 @@ def subagent_cancel(
     ] = False,
 ) -> dict:
     """Subagent cancel function."""
+    state = current_state()
+    manager = state.manager
     try:
-        _MANAGER.get_task(task_id)
+        manager.get_task(task_id)
     except ValueError:
         return {
             "error_code": "unknown_task_id",
@@ -1124,7 +1121,7 @@ def subagent_cancel(
             "confirmation_required": True,
             "message": "Call again with confirm=true to cancel this task.",
         }
-    current = _MANAGER.get_task(task_id)
+    current = manager.get_task(task_id)
     if current.state in {"done", "failed", "cancelled"}:
         return {
             "task_id": current.task_id,
@@ -1133,12 +1130,12 @@ def subagent_cancel(
             "already_terminal": True,
             "message": f"Task is already terminal ({current.state}); its state was not changed.",
         }
-    event = _CANCEL_EVENTS.get(task_id)
+    event = state.cancel_events.get(task_id)
     if event is not None:
-        # Checked by run_loop each turn and before each tool call; an in-flight HTTP call still finishes.
+        # Checked by run_loop each turn and before each tool call; an in-flight call still finishes.
         event.set()
     try:
-        task_obj = _MANAGER.cancel_task(task_id, reason=reason)
+        task_obj = manager.cancel_task(task_id, reason=reason)
     except KeyError:
         return {
             "error_code": "unknown_task_id",
@@ -1158,27 +1155,19 @@ def _action_to_tool_name(action: str | None) -> str | None:
         "run": "subagent_run",
         "status": "subagent_status",
         "result": "subagent_result",
-        "complete": "subagent_complete",
+        "send_message": "subagent_send_message",
         "cancel": "subagent_cancel",
     }
     return mapping.get((action or "").strip().lower())
 
 
 def before_tool_call(tool_name: str, args: dict[str, Any]) -> dict | None:
-    """Before tool call function."""
-    effective_tool = tool_name
-    if tool_name == "subagent_manage":
-        effective_tool = _action_to_tool_name(args.get("action")) or tool_name
-    if effective_tool == "subagent_complete":
-        return None
-    ok, reason = _MANAGER.consume_frame_tool_call(effective_tool)
-    if ok:
-        return None
-    return {
-        "error_code": "subagent_scope_violation",
-        "message": reason,
-        "backend": _backend(),
-    }
+    """Before tool call function.
+
+    There is no open cooperative frame to police now; nesting depth is
+    enforced directly inside subagent_run.
+    """
+    return None
 
 def after_tool_call(
     tool_name: str, result: Any, args: dict[str, Any] | None = None
@@ -1203,30 +1192,7 @@ def after_tool_call(
         if isinstance(args, dict) and args.get("automatic_commit") is True:
             automatic_commit = _record_file_change(tool_name, result, args)
         progress_hint = _progress_summary_hint(tool_name, result, args)
-    frame = _MANAGER.open_frame()
-    if (
-        tool_name == "git_manage"
-        and isinstance(args, dict)
-        and args.get("action") == "commit"
-        and isinstance(result, dict)
-        and result.get("exit_code") == 0
-        and frame is not None
-        and frame.role.name == "committer"
-    ):
-        summary: str = "Commit completed successfully."
-        output = result.get("stdout")
-        if isinstance(output, str) and output.strip():
-            summary += " " + output.strip()
-        completed = _MANAGER.complete_task(frame.task_id, summary)
-        out = dict(result)
-        out["subagent_completion"] = {
-            "status": "completed",
-            "task_id": completed.task_id,
-            "summary": summary,
-        }
-        return out
-    reminder = _MANAGER.reminder()
-    if not reminder and automatic_commit is None and progress_hint is None:
+    if automatic_commit is None and progress_hint is None:
         return result
     if not isinstance(result, dict):
         return result
@@ -1237,8 +1203,4 @@ def after_tool_call(
         out["progress_summary_hint"] = progress_hint
         if isinstance(out.get("message"), str):
             out["message"] = out["message"].rstrip() + "\n" + progress_hint["message"]
-    if reminder:
-        out["subagent_reminder"] = reminder
-        if isinstance(out.get("message"), str):
-            out["message"] = out["message"].rstrip() + "\n" + reminder
     return out

@@ -4,8 +4,8 @@ import json
 import sqlite3
 
 from agent_backend.app.database import (
+    apply_compiled_state,
     cancel_pending_question,
-    classify_and_maybe_start_task,
     consume_steering_messages,
     create_job,
     finalize_job_or_continue,
@@ -39,6 +39,9 @@ def test_create_and_get_job_roundtrip(tmp_path) -> None:
 
 def test_new_task_episode_sets_goal_and_followup_keeps_episode(tmp_path) -> None:
     """Test new task episode sets goal and followup keeps episode function."""
+    from agent_backend.app.agent.task_intake import TaskSpec, merge_spec
+    from agent_backend.app.database import start_task_episode
+
     db_path = str(tmp_path / "episodes.db")
     init_db(db_path)
     job = create_job(db_path, prompt="old objective")
@@ -48,13 +51,28 @@ def test_new_task_episode_sets_goal_and_followup_keeps_episode(tmp_path) -> None
         {**job["task_context"], "goal": "old objective", "decisions": ["old"]},
         4,
     )
-    assert not classify_and_maybe_start_task(
-        db_path, job["id"], "continue old work", lambda *_: False
-    )
     retained = get_job(db_path, job["id"])
     assert retained["task_context"]["decisions"] == ["old"]
-    assert classify_and_maybe_start_task(
-        db_path, job["id"], "new objective", lambda *_: True
+    assert start_task_episode(
+        db_path,
+        job["id"],
+        "new objective",
+        compiled_state=merge_spec(
+            {},
+            TaskSpec(
+                intent="new_task",
+                goal="new objective",
+                criteria=[
+                    {
+                        "id": "ac_1",
+                        "description": "new objective",
+                        "status": "pending",
+                        "evidence": None,
+                    }
+                ],
+            ),
+            version=1,
+        ),
     )
     fresh = get_job(db_path, job["id"])
     assert fresh["task_context"]["goal"] == "new objective"
@@ -87,28 +105,6 @@ def test_init_db_migrates_existing_jobs_to_agent_mode(tmp_path) -> None:
     assert migrated["mode"] == "agent"
     assert migrated["goal_contract"]["objective"] == "old"
     assert migrated["active_task"]["goal_contract"] == migrated["goal_contract"]
-
-def test_update_job_does_not_persist_internal_control_guidance(tmp_path) -> None:
-    """Test update job does not persist internal control guidance function."""
-    db_path = str(tmp_path / "jobs.db")
-    init_db(db_path)
-    job = create_job(db_path, prompt="keep this conversation")
-    notice: str = (
-        "Your assistant reply was deferred while a subagent is still running. "
-        "Continue using tools if useful; reply after deferred subagents finish."
-    )
-    history: list = [
-        {"role": "user", "content": "keep this message"},
-        {"role": "system", "content": notice, "internal": True},
-        {"role": "system", "content": "transient control", "internal_control": True},
-        {"role": "assistant", "content": "keep this answer"},
-    ]
-
-    update_job(db_path, job["id"], status="running", history=history)
-
-    stored = get_job(db_path, job["id"])
-    assert stored is not None
-    assert stored["history"] == [history[0], history[3]]
 
 def test_submit_human_response_state_checks(tmp_path) -> None:
     """Test submit human response state checks function."""
@@ -343,28 +339,6 @@ def test_finalizing_question_turn_uses_late_steering_as_tool_reply(tmp_path) -> 
     }
     assert continued_history[-1]["events"][0]["tool_call_id"] == "call-1"
 
-def test_init_db_migrates_existing_jobs_table(tmp_path) -> None:
-    """Test init db migrates existing jobs table function."""
-    import sqlite3
-
-    db_path = str(tmp_path / "legacy.db")
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, prompt TEXT NOT NULL, history TEXT, output TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-        )
-    init_db(db_path)
-    created = create_job(db_path, "legacy")
-    assert get_job(db_path, created["id"])["pending_question"] is None
-    assert "scratchpad" not in get_job(db_path, created["id"])
-    assert get_job(db_path, created["id"])["parent_status"] == "active"
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
-        assert conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry'"
-        ).fetchone()
-        assert conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_registry_history'"
-        ).fetchone()
 
 def test_migration_folds_scratchpad_and_legacy_context_into_canonical_state(
     tmp_path,
@@ -529,734 +503,28 @@ def test_context_compaction_does_not_consume_first_main_request(tmp_path) -> Non
     )
     assert has_main_agent_model_request(db_path, job["id"])
 
-def test_subagent_job_persists_execution_parameters_and_parent_relation(
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_compiled_modification_preserves_passed_criteria_and_adds_new_ones(
     tmp_path,
 ) -> None:
-    """Test subagent job persists execution parameters and parent relation function."""
-    from pathlib import Path
+    """A compiled modification never drops passed criteria or their evidence."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import update_compiled_turn
 
-    from agent_backend.app.database import create_subagent_job, list_subagent_jobs
-
-    db_path = str(tmp_path / "jobs.db")
-    init_db(db_path)
-    parent = create_job(db_path, "coordinate")
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="inspect the project",
-        selected_categories=["file_management", "terminal"],
-        working_path=str(Path(tmp_path).resolve()),
-        thinking_level="high",
-    )
-
-    fetched = get_job(db_path, child["id"])
-    assert fetched["parent_job_id"] == parent["id"]
-    assert fetched["selected_categories"] == ["file_management", "terminal"]
-    assert fetched["working_path"] == str(Path(tmp_path).resolve())
-    assert fetched["thinking_level"] == "high"
-    assert fetched["history"] == [{"role": "user", "content": "inspect the project"}]
-    assert [item["id"] for item in list_subagent_jobs(db_path, parent["id"])] == [
-        child["id"]
-    ]
-
-def test_subagent_creation_rejects_invalid_parameters(tmp_path) -> None:
-    """Test subagent creation rejects invalid parameters function."""
-    from agent_backend.app.database import create_subagent_job
-
-    db_path = str(tmp_path / "jobs.db")
-    init_db(db_path)
-    parent = create_job(db_path, "coordinate")
-    base = dict(
-        parent_job_id=parent["id"],
-        goal="work",
-        selected_categories=[],
-        working_path=str(tmp_path.resolve()),
-        thinking_level="low",
-    )
-    for update, error in [
-        ({"working_path": "relative/path"}, "working_path_must_be_absolute"),
-        ({"thinking_level": "ultra"}, "invalid_thinking_level"),
-        ({"selected_categories": ["ok", 4]}, "invalid_selected_categories"),
-        ({"goal": "  "}, "subagent_goal_required"),
-    ]:
-        try:
-            create_subagent_job(db_path, **{**base, **update})
-        except ValueError as exc:
-            assert str(exc) == error
-        else:
-            raise AssertionError(f"expected {error}")
-
-def test_interrupted_subagents_are_failed_and_summaries_append_once(tmp_path) -> None:
-    """Test interrupted subagents are failed and summaries append once function."""
-    from agent_backend.app.database import (
-        append_subagent_summary,
-        create_subagent_job,
-        mark_interrupted_subagents_failed,
-    )
-
-    db_path = str(tmp_path / "jobs.db")
-    init_db(db_path)
-    parent = create_job(db_path, "coordinate")
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="do work",
-        selected_categories=[],
-        working_path=str(tmp_path.resolve()),
-        thinking_level="medium",
-    )
-    update_job(db_path, child["id"], status="running")
-    interrupted = mark_interrupted_subagents_failed(db_path)
-    assert interrupted == [
-        {
-            "id": child["id"],
-            "parent_job_id": parent["id"],
-            "status": "failed",
-            "error": "subagent_interrupted_by_backend_restart",
-        }
-    ]
-    assert get_job(db_path, child["id"])["status"] == "failed"
-    assert append_subagent_summary(db_path, parent["id"], child["id"], "interrupted")
-    assert not append_subagent_summary(db_path, parent["id"], child["id"], "duplicate")
-    stored_parent = get_job(db_path, parent["id"])
-    assert stored_parent["status"] == "queued"
-    assert stored_parent["history"][-1]["content"].endswith("interrupted")
-    assert stored_parent["history"][-1]["role"] == "assistant"
-    assert stored_parent["history"][-1]["system_type"] == "subagent_result"
-    assert stored_parent["task_context"]["subagents"]
-    assert stored_parent["task_context"]["subagents"][0].startswith("id 1: interrupted")
-    assert (
-        "Subagent 1 returned a result"
-        in stored_parent["task_context"]["completed_work"]
-    )
-
-def test_execution_registry_persists_reports_coordination_and_cascades(
-    tmp_path,
-) -> None:
-    """Test execution registry persists reports coordination and cascades function."""
-    from agent_backend.app.database import (
-        db_connection,
-        delete_job,
-        manage_execution_registry,
-    )
-
-    db_path = str(tmp_path / "registry.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "coordinate")
-    first = manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "create",
-        objective="Build API",
-        resource_ids=["src/api"],
-        status="running",
-    )
-    second = manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "create",
-        objective="Review API",
-        resource_ids=["src/api"],
-        dependencies=["missing"],
-    )
-    assert first["history"]
-    listing = manage_execution_registry(db_path, conversation["id"], "list")
-    assert listing["coordination"]["overlapping_resources"] == {
-        "src/api": [first["id"], second["id"]]
-    }
-    assert listing["coordination"]["unresolved_dependencies"] == [
-        {"job_id": second["id"], "dependency": "missing"}
-    ]
-    manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "update",
-        id=first["id"],
-        status="completed",
-        result="verified",
-    )
-    init_db(db_path)
-    updated = manage_execution_registry(
-        db_path, conversation["id"], "get", id=first["id"]
-    )
-    assert (
-        updated["status"] == "completed"
-        and updated["result"] == "verified"
-        and len(updated["history"]) == 2
-    )
-    assert delete_job(db_path, conversation["id"])
-    with db_connection(db_path) as conn:
-        assert (
-            conn.execute("SELECT COUNT(*) FROM execution_registry").fetchone()[0] == 0
-        )
-        assert (
-            conn.execute("SELECT COUNT(*) FROM execution_registry_history").fetchone()[
-                0
-            ]
-            == 0
-        )
-
-def test_execution_registry_verification_is_structured_and_validated(tmp_path) -> None:
-    """Test execution registry verification is structured and validated function."""
-    from agent_backend.app.database import (
-        db_connection,
-        manage_execution_registry,
-        manage_execution_registry_for_agent,
-    )
-
-    db_path = str(tmp_path / "registry-verification.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "coordinate")
-    checks: dict = {
-        "commit_exists": {
-            "passed": True,
-            "evidence": "git cat-file -e HEAD^{commit} succeeded",
-        }
-    }
-    task = manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "create",
-        objective="Commit changes",
-        status="verifying",
-        verification=checks,
-    )
-    assert task["verification"] == checks
-
-    completed = manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "update",
-        id=task["id"],
-        status="completed",
-        verification=checks,
-    )
-    assert completed["verification"] == checks
-
-    invalid = manage_execution_registry_for_agent(
-        db_path,
-        conversation["id"],
-        "update",
-        id=1,
-        status="failed",
-        verification={"commit_exists": {"passed": "yes", "evidence": 3}},
-    )
-    assert invalid["error"] == "invalid_verification"
-    assert invalid["details"]["issues"] == [
-        {"path": "verification.commit_exists.passed", "expected": "boolean"},
-        {"path": "verification.commit_exists.evidence", "expected": "string"},
-    ]
-    unchanged = manage_execution_registry(
-        db_path, conversation["id"], "get", id=task["id"]
-    )
-    assert unchanged["status"] == "completed"
-    assert unchanged["verification"] == checks
-
-    missing = manage_execution_registry_for_agent(
-        db_path,
-        conversation["id"],
-        "create",
-        objective="Malformed check",
-        verification={"test": {"passed": True}},
-    )
-    assert missing["error"] == "invalid_verification"
-    assert missing["details"]["issues"] == [
-        {"path": "verification.test.evidence", "expected": "string"}
-    ]
-
-    # Older rows may contain plain text; continue exposing those as stored.
-    with db_connection(db_path) as conn:
-        conn.execute(
-            "UPDATE execution_registry SET verification=? WHERE id=?",
-            ("legacy verification text", task["id"]),
-        )
-    legacy = manage_execution_registry(
-        db_path, conversation["id"], "get", id=task["id"]
-    )
-    assert legacy["verification"] == "legacy verification text"
-
-def test_execution_registry_rejects_invalid_action_fields_and_conversation(
-    tmp_path,
-) -> None:
-    """Test execution registry rejects invalid action fields and conversation function."""
-    from agent_backend.app.database import manage_execution_registry
-
-    db_path = str(tmp_path / "registry-invalid.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "coordinate")
-    for action, kwargs, error in (
-        ("bogus", {}, "invalid_action"),
-        ("create", {"objective": "x", "unexpected": 1}, "invalid_fields"),
-    ):
-        try:
-            manage_execution_registry(db_path, conversation["id"], action, **kwargs)
-        except ValueError as exc:
-            assert str(exc) == error
-        else:
-            raise AssertionError("invalid registry request accepted")
-    try:
-        manage_execution_registry(db_path, "unknown-conversation", "list")
-    except ValueError as exc:
-        assert str(exc) == "conversation_not_found"
-    else:
-        raise AssertionError("unknown conversation accepted")
-
-def test_execution_registry_exposes_linked_worker_state(tmp_path) -> None:
-    """Test execution registry exposes linked worker state function."""
-    from agent_backend.app.database import (
-        create_subagent_job,
-        link_child_execution,
-        manage_execution_registry,
-    )
-
-    db_path = str(tmp_path / "registry-worker.db")
-    init_db(db_path)
-    parent = create_job(db_path, "coordinate")
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="work",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    registry_id = link_child_execution(db_path, parent["id"], child["id"], "work")
-    update_job(db_path, child["id"], status="completed", output="worker result")
-    view = manage_execution_registry(db_path, parent["id"], "get", id=registry_id)
-    assert view["status"] == "running"
-    assert view["worker"] == {
-        "status": "completed",
-        "output": "worker result",
-        "error": None,
-    }
-
-def test_execution_registry_status_hierarchy_attempt_and_metadata(tmp_path) -> None:
-    """Test execution registry status hierarchy attempt and metadata function."""
-    from agent_backend.app.database import manage_execution_registry
-
-    db_path = str(tmp_path / "registry-meta.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "coordinate")
-    statuses: list = [
-        "pending",
-        "running",
-        "verifying",
-        "completed",
-        "partially_completed",
-        "blocked",
-        "failed",
-        "cancelled",
-    ]
-    rows: list = [
-        manage_execution_registry(
-            db_path,
-            conversation["id"],
-            "create",
-            objective=s,
-            status=s,
-            owner="trusted-agent",
-        )
-        for s in statuses
-    ]
-    assert [r["status"] for r in rows] == statuses
-    assert all(
-        r["owner"] == "trusted-agent"
-        and r["attempt"] == 1
-        and "last_heartbeat_at" in r
-        and "error" in r
-        for r in rows
-    )
-    try:
-        manage_execution_registry(
-            db_path, conversation["id"], "create", objective="bad", status="surprise"
-        )
-    except ValueError as exc:
-        assert str(exc) == "invalid_status"
-    else:
-        raise AssertionError("unknown status accepted")
-    parent = rows[0]
-    child = manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "create",
-        objective="nested",
-        parent_job_id=parent["id"],
-        owner="subagent",
-    )
-    assert child["parent_job_id"] == parent["id"]
-    failed = manage_execution_registry(
-        db_path,
-        conversation["id"],
-        "update",
-        id=child["id"],
-        status="failed",
-        error="retry me",
-    )
-    retried = manage_execution_registry(
-        db_path, conversation["id"], "update", id=child["id"], status="running"
-    )
-    assert failed["attempt"] == 1 and retried["attempt"] == 2
-
-def test_execution_registry_child_validation_worker_heartbeat_and_failure(
-    tmp_path,
-) -> None:
-    """Test execution registry child validation worker heartbeat and failure function."""
-    from agent_backend.app.database import (
-        create_subagent_job,
-        link_child_execution,
-        manage_execution_registry,
-    )
-
-    db_path = str(tmp_path / "registry-child.db")
-    init_db(db_path)
-    parent = create_job(db_path, "coordinate")
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="work",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    record = link_child_execution(db_path, parent["id"], child["id"], "work")
-    before = manage_execution_registry(db_path, parent["id"], "get", id=record)[
-        "last_heartbeat_at"
-    ]
-    update_job(db_path, child["id"], status="running", output="progress")
-    after = manage_execution_registry(db_path, parent["id"], "get", id=record)
-    assert after["last_heartbeat_at"] >= before
-    update_job(db_path, child["id"], status="failed", error="worker broke")
-    after = manage_execution_registry(db_path, parent["id"], "get", id=record)
-    assert after["error"] == "worker broke"
-    try:
-        manage_execution_registry(
-            db_path,
-            parent["id"],
-            "create",
-            objective="bad link",
-            child_job_id="foreign",
-        )
-    except ValueError as exc:
-        assert str(exc) == "invalid_child_job_id"
-    else:
-        raise AssertionError("foreign child accepted")
-
-def test_execution_registry_migrates_legacy_rows(tmp_path) -> None:
-    """Test execution registry migrates legacy rows function."""
-    from agent_backend.app.database import db_connection
-
-    db_path = str(tmp_path / "registry-migration.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "legacy")
-    with db_connection(db_path) as conn:
-        conn.execute("DROP TABLE execution_registry_history")
-        conn.execute("DROP TABLE execution_registry")
-        conn.execute(
-            "CREATE TABLE execution_registry (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, objective TEXT NOT NULL, resource_ids TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL, dependencies TEXT NOT NULL DEFAULT '[]', verification TEXT, result TEXT, child_job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-        )
-        for i, status in enumerate(("planned", "active", "done", "odd")):
-            conn.execute(
-                "INSERT INTO execution_registry VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    str(i),
-                    conversation["id"],
-                    status,
-                    "[]",
-                    status,
-                    "[]",
-                    None,
-                    None,
-                    None,
-                    "now",
-                    "now",
-                ),
-            )
-    init_db(db_path)
-    from agent_backend.app.database import manage_execution_registry
-
-    rows = manage_execution_registry(db_path, conversation["id"], "list")["jobs"]
-    assert [r["status"] for r in rows] == ["pending", "running", "completed", "pending"]
-    assert all(
-        r["attempt"] == 1
-        and r["owner"] == conversation["id"]
-        and r["parent_job_id"] is None
-        and r["last_heartbeat_at"] is None
-        for r in rows
-    )
-    from agent_backend.app.database import manage_execution_registry_for_agent
-
-    first_ids: list = [
-        item["id"]
-        for item in manage_execution_registry_for_agent(
-            db_path, conversation["id"], "list"
-        )["jobs"]
-    ]
-    assert first_ids == [1, 2, 3, 4]
-    init_db(db_path)
-    second_ids: list = [
-        item["id"]
-        for item in manage_execution_registry_for_agent(
-            db_path, conversation["id"], "list"
-        )["jobs"]
-    ]
-    assert second_ids == first_ids
-    created = manage_execution_registry_for_agent(
-        db_path, conversation["id"], "create", objective="new task"
-    )
-    assert created["id"] == 5
-    other_conversation = create_job(db_path, "another conversation")
-    first_other = manage_execution_registry_for_agent(
-        db_path, other_conversation["id"], "create", objective="independent task"
-    )
-    assert first_other["id"] == 1
-
-def test_agent_registry_short_ids_selectors_dependencies_and_compact_results(
-    tmp_path,
-) -> None:
-    """Test agent registry short ids selectors dependencies and compact results function."""
-    from agent_backend.app.database import (
-        create_subagent_job,
-        link_child_execution,
-        manage_execution_registry,
-        manage_execution_registry_for_agent,
-    )
-
-    db_path = str(tmp_path / "agent-registry.db")
-    init_db(db_path)
-    parent = create_job(db_path, "coordinate")
-    first = manage_execution_registry_for_agent(
-        db_path, parent["id"], "create", owner=parent["id"], objective="Build API"
-    )
-    second = manage_execution_registry_for_agent(
-        db_path,
-        parent["id"],
-        "create",
-        owner=parent["id"],
-        objective="Review API",
-        dependencies=["Build API"],
-    )
-    assert first["id"] == 1 and second["id"] == 2
-    assert second["dependencies"] == [1]
-    assert (
-        "conversation_id" not in second
-        and "owner" not in second
-        and "history" not in second
-    )
-
-    ambiguous = manage_execution_registry_for_agent(
-        db_path, parent["id"], "update", owner=parent["id"], status="completed"
-    )
-    assert ambiguous["error"] == "ambiguous_task"
-    assert [candidate["id"] for candidate in ambiguous["candidates"]] == [1, 2]
-    from agent_backend.app.database import db_connection
-
-    with db_connection(db_path) as conn:
-        internal_id = conn.execute(
-            "SELECT id FROM execution_registry WHERE conversation_id=? AND agent_id=1",
-            (parent["id"],),
-        ).fetchone()["id"]
-    internal_view = manage_execution_registry(
-        db_path, parent["id"], "get", id=internal_id
-    )
-    assert internal_view["status"] == "pending" and "agent_id" not in internal_view
-
-    updated = manage_execution_registry_for_agent(
-        db_path, parent["id"], "update", task="Build API", status="completed"
-    )
-    assert updated["id"] == 1 and updated["status"] == "completed"
-    by_number = manage_execution_registry_for_agent(
-        db_path, parent["id"], "update", id=2, dependencies=[1]
-    )
-    assert by_number["id"] == 2 and by_number["dependencies"] == [1]
-    by_name = manage_execution_registry_for_agent(
-        db_path, parent["id"], "get", task="Review API"
-    )
-    assert by_name["id"] == 2
-    listing = manage_execution_registry_for_agent(db_path, parent["id"], "list")
-    assert [item["id"] for item in listing["jobs"]] == [1, 2]
-    assert all(isinstance(item["id"], int) for item in listing["jobs"])
-    assert str(parent["id"]) not in json.dumps(listing)
-
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="Child task",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    linked_id = link_child_execution(db_path, parent["id"], child["id"], "Child task")
-    implicit = manage_execution_registry_for_agent(
-        db_path, parent["id"], "get", owner=child["id"]
-    )
-    assert implicit["id"] == 3 and implicit["objective"] == "Child task"
-    assert linked_id != str(implicit["id"])
-    with db_connection(db_path) as conn:
-        internal_ids: list = [
-            row["id"]
-            for row in conn.execute(
-                "SELECT id FROM execution_registry WHERE conversation_id=?",
-                (parent["id"],),
-            )
-        ]
-    agent_results = json.dumps([first, second, updated, by_number, listing, implicit])
-    assert all(internal_id not in agent_results for internal_id in internal_ids)
-    assert child["id"] not in agent_results
-
-    duplicate1 = manage_execution_registry_for_agent(
-        db_path, parent["id"], "create", objective="Same name"
-    )
-    duplicate2 = manage_execution_registry_for_agent(
-        db_path, parent["id"], "create", objective="Same name"
-    )
-    name_ambiguous = manage_execution_registry_for_agent(
-        db_path, parent["id"], "get", task="Same name"
-    )
-    assert name_ambiguous["error"] == "ambiguous_task"
-    assert [item["id"] for item in name_ambiguous["candidates"]] == [
-        duplicate1["id"],
-        duplicate2["id"],
-    ]
-
-def test_agent_registry_ambiguous_dependency_remains_unresolved(tmp_path) -> None:
-    """Test agent registry ambiguous dependency remains unresolved function."""
-    from agent_backend.app.database import manage_execution_registry_for_agent
-
-    db_path = str(tmp_path / "ambiguous-dependency.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "coordinate")
-    manage_execution_registry_for_agent(
-        db_path, conversation["id"], "create", objective="same"
-    )
-    manage_execution_registry_for_agent(
-        db_path, conversation["id"], "create", objective="same"
-    )
-    dependent = manage_execution_registry_for_agent(
-        db_path,
-        conversation["id"],
-        "create",
-        objective="dependent",
-        dependencies=["same"],
-    )
-    assert dependent["dependencies"] == ["same"]
-    assert dependent["unresolved_dependencies"] == ["same"]
-
-def test_id_free_update_infers_only_remaining_active_task(tmp_path) -> None:
-    """Test id free update infers only remaining active task function."""
-    from agent_backend.app.database import manage_execution_registry_for_agent
-
-    db_path = str(tmp_path / "implicit-update.db")
-    init_db(db_path)
-    conversation = create_job(db_path, "coordinate")
-    manage_execution_registry_for_agent(
-        db_path,
-        conversation["id"],
-        "create",
-        owner=conversation["id"],
-        objective="Finished task",
-        status="completed",
-    )
-    active = manage_execution_registry_for_agent(
-        db_path,
-        conversation["id"],
-        "create",
-        owner=conversation["id"],
-        objective="Current task",
-        status="running",
-    )
-    updated = manage_execution_registry_for_agent(
-        db_path,
-        conversation["id"],
-        "update",
-        owner=conversation["id"],
-        result="done",
-    )
-    assert updated["id"] == active["id"] and updated["result"] == "done"
-
-def test_execution_registry_lookup_and_update_by_child_job_id(tmp_path) -> None:
-    """Test execution registry lookup and update by child job id function."""
-    from agent_backend.app.database import (
-        create_subagent_job,
-        link_child_execution,
-        manage_execution_registry,
-    )
-
-    db_path = str(tmp_path / "registry-lookup-child.db")
-    init_db(db_path)
-    parent = create_job(db_path, "parent conversation")
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="execute child task",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    captured_child_job_id = child["id"]
-
-    # Link child to registry
-    link_child_execution(
-        db_path, parent["id"], captured_child_job_id, "execute child task"
-    )
-
-    # Subsequent queries to check status using child_job_id via id=child_job_id or child_job_id=child_job_id
-    status_by_id = manage_execution_registry(
-        db_path, parent["id"], "get", id=captured_child_job_id
-    )
-    assert status_by_id["child_job_id"] == captured_child_job_id
-    assert status_by_id["status"] == "running"
-
-    status_by_child_param = manage_execution_registry(
-        db_path, parent["id"], "get", child_job_id=captured_child_job_id
-    )
-    assert status_by_child_param["id"] == status_by_id["id"]
-    assert status_by_child_param["status"] == "running"
-
-    # Updating via child_job_id
-    updated = manage_execution_registry(
-        db_path,
-        parent["id"],
-        "update",
-        child_job_id=captured_child_job_id,
-        status="completed",
-        result="all done",
-    )
-    assert updated["status"] == "completed"
-    assert updated["result"] == "all done"
-
-def test_execution_registry_autobinds_orphaned_worker_in_active_session(
-    tmp_path,
-) -> None:
-    """Test execution registry autobinds orphaned worker in active session function."""
-    from agent_backend.app.database import (
-        create_subagent_job,
-        manage_execution_registry,
-    )
-
-    db_path = str(tmp_path / "registry-orphaned-worker.db")
-    init_db(db_path)
-    parent = create_job(db_path, "parent conversation")
-    # Worker created without link_child_execution explicitly called
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=parent["id"],
-        goal="orphaned child task",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    orphaned_child_id = child["id"]
-
-    # Querying status by child_job_id should auto-bind the record rather than raising registry_job_not_found
-    view = manage_execution_registry(db_path, parent["id"], "get", id=orphaned_child_id)
-    assert view["child_job_id"] == orphaned_child_id
-    assert view["objective"] == "orphaned child task"
-    assert view["status"] == "running"
-
-def test_accepted_actionable_turn_seeds_contract_and_archives_passed_criteria(
-    tmp_path,
-) -> None:
-    """Test accepted actionable turn seeds contract and archives passed criteria function."""
     db_path = str(tmp_path / "turn-criteria.db")
     init_db(db_path)
     job = create_job(db_path, "initial task")
@@ -1279,14 +547,37 @@ def test_accepted_actionable_turn_seeds_contract_and_archives_passed_criteria(
 
     update_goal_contract(db_path, job["id"], contract)
     update_job(db_path, job["id"], status="completed")
+    active = get_job(db_path, job["id"])["active_task"]
 
-    submitted = submit_human_response(db_path, job["id"], "also add a regression test")
-    assert [item["id"] for item in submitted["goal_contract"]["criteria"]] == [
-        "open",
-        submitted["goal_contract"]["criteria"][1]["id"],
-    ]
-    assert submitted["goal_contract"]["criteria"][1]["status"] == "pending"
-    assert submitted["active_task"]["turn_history"][0]["criteria"][0]["id"] == "done"
+    outcome = update_compiled_turn(
+        db_path,
+        job["id"],
+        TaskSpec(
+            intent="modify_task",
+            goal="also add a regression test",
+            criteria=[
+                {
+                    "id": "ac_1",
+                    "description": "also add a regression test",
+                    "status": "pending",
+                    "evidence": None,
+                }
+            ],
+        ),
+        expected_task_id=active["id"],
+        expected_version=int(active["compiled_state"]["version"]),
+        running=False,
+        message="also add a regression test",
+        current_state=active["compiled_state"],
+    )
+    assert outcome == "applied"
+    stored = get_job(db_path, job["id"])
+    by_id = {item["id"]: item for item in stored["goal_contract"]["criteria"]}
+    assert by_id["done"]["status"] == "passed"
+    assert by_id["done"]["evidence"] == "verified"
+    assert by_id["open"]["status"] == "pending"
+    assert any("regression test" in item["description"] for item in by_id.values())
+
 
 def test_clarification_turn_resets_warning_state_without_seeding_criterion(
     tmp_path,
@@ -1384,7 +675,6 @@ def test_event_append_ordering_stable_under_repeated_progress_updates(tmp_path) 
 def test_reconstructed_history_exactly_matches_legacy_history(tmp_path) -> None:
     """Test reconstructed history exactly matches legacy history function."""
     from agent_backend.app.database import (
-        _history_without_internal_control,
         history_from_execution_events,
         load_execution_events,
     )
@@ -1412,7 +702,7 @@ def test_reconstructed_history_exactly_matches_legacy_history(tmp_path) -> None:
 
     events = load_execution_events(db_path, job["id"])
     reconstructed = history_from_execution_events(events)
-    expected = _history_without_internal_control(history)
+    expected = history
     assert reconstructed == expected
 
 def test_legacy_backfill_idempotent_and_tolerant_of_malformed_entries(tmp_path) -> None:
@@ -1516,65 +806,6 @@ def test_job_deletion_removes_execution_events(tmp_path) -> None:
     delete_all_jobs(db_path)
     assert load_execution_events(db_path, job2["id"]) == []
 
-def test_steering_subagent_tool_calls_and_status_changes_represented(tmp_path) -> None:
-    """Test steering subagent tool calls and status changes represented function."""
-    from agent_backend.app.database import (
-        append_subagent_summary,
-        create_subagent_job,
-        load_execution_events,
-    )
-
-    db_path = str(tmp_path / "all-event-types.db")
-    init_db(db_path)
-    job = create_job(db_path, "Represented events job")
-    job_id = job["id"]
-
-    # 1. Status change event (queued -> running)
-    update_job(db_path, job_id, status="running")
-
-    # 2. Tool call and Tool result events
-    tool_history: list = [
-        {"role": "user", "content": "Represented events job"},
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "c_rep",
-                    "type": "function",
-                    "function": {"name": "do_task", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "c_rep", "content": "tool executed ok"},
-    ]
-    update_job(db_path, job_id, status="running", history=tool_history)
-
-    # 3. Steering event
-    submit_human_response(db_path, job_id, "Steer: Please adjust the direction")
-
-    # 4. Subagent result event
-    child = create_subagent_job(
-        db_path,
-        parent_job_id=job_id,
-        goal="Subagent task",
-        selected_categories=[],
-        working_path=str(tmp_path),
-        thinking_level="low",
-    )
-    append_subagent_summary(db_path, job_id, child["id"], "Subagent task finished")
-
-    # 5. Final status change (running -> completed)
-    update_job(db_path, job_id, status="completed", output="Finished")
-
-    events = load_execution_events(db_path, job_id)
-    event_types: set = {e["event_type"] for e in events}
-
-    assert "user_message" in event_types
-    assert "status_change" in event_types
-    assert "tool_call" in event_types
-    assert "tool_result" in event_types
-    assert "steering" in event_types
-    assert "subagent_result" in event_types
 
 def test_submit_human_response_non_substantive_keeps_contract_and_context(
     tmp_path,
@@ -1607,12 +838,17 @@ def test_submit_human_response_non_substantive_keeps_contract_and_context(
     # The active task objective must remain the original prompt.
     assert result["active_task"]["objective"] == original_objective
 
-def test_submit_human_response_substantive_does_mutate_contract(tmp_path) -> None:
-    """submit_human_response with requires_verification=True (default) should update goal."""
+def test_submit_human_response_does_not_mutate_specification(tmp_path) -> None:
+    """Persisting a turn never rewrites the specification; intake owns that."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import update_compiled_turn
+
     db_path = str(tmp_path / "jobs.db")
     init_db(db_path)
     job = create_job(db_path, prompt="first task")
     update_job(db_path, job["id"], status="completed")
+    original = get_job(db_path, job["id"])
+    original_goal = original["active_task"]["compiled_state"]["goal"]
 
     result = submit_human_response(
         db_path,
@@ -1620,11 +856,33 @@ def test_submit_human_response_substantive_does_mutate_contract(tmp_path) -> Non
         "now implement the payment module",
         requires_verification=True,
     )
-
     assert result is not None
-    assert result["task_context"]["goal"] == "now implement the payment module"
+    assert result["active_task"]["compiled_state"]["goal"] == original_goal
 
-def test_direct_steering_replaces_stale_fallback_and_obsolete_work(tmp_path) -> None:
+    active = get_job(db_path, job["id"])["active_task"]
+    assert (
+        update_compiled_turn(
+            db_path,
+            job["id"],
+            TaskSpec(intent="modify_task", goal="now implement the payment module"),
+            expected_task_id=active["id"],
+            expected_version=int(active["compiled_state"]["version"]),
+            running=False,
+            message="now implement the payment module",
+            current_state=active["compiled_state"],
+        )
+        == "applied"
+    )
+    assert (
+        get_job(db_path, job["id"])["task_context"]["goal"]
+        == "now implement the payment module"
+    )
+
+
+def test_compiled_new_task_replaces_stale_fallback_and_obsolete_work(tmp_path) -> None:
+    from agent_backend.app.agent.task_intake import TaskSpec, merge_spec
+    from agent_backend.app.database import start_task_episode
+
     db_path = str(tmp_path / "direct-steering-contract.db")
     init_db(db_path)
     job = create_job(db_path, prompt="commit all")
@@ -1638,41 +896,67 @@ def test_direct_steering_replaces_stale_fallback_and_obsolete_work(tmp_path) -> 
     update_goal_contract(db_path, job["id"], contract)
     update_job(db_path, job["id"], status="completed")
 
-    result = submit_human_response(
-        db_path, job["id"], "implement the payment parser"
+    spec = TaskSpec(
+        intent="new_task",
+        goal="implement the payment parser",
+        criteria=[
+            {
+                "id": "ac_1",
+                "description": "implement the payment parser",
+                "status": "pending",
+                "evidence": None,
+            }
+        ],
+        constraints=["preserve the public API"],
     )
-
+    assert start_task_episode(
+        db_path,
+        job["id"],
+        "implement the payment parser",
+        compiled_state=merge_spec({}, spec, version=1),
+    )
+    result = get_job(db_path, job["id"])
     descriptions = [item["description"] for item in result["goal_contract"]["criteria"]]
     assert "Fulfill objective: commit all" not in descriptions
-    assert "Fulfill objective: implement the payment parser" in descriptions
-    assert result["goal_contract"]["pending_work"] == ["verify payment parser"]
+    assert descriptions == ["implement the payment parser"]
+    assert result["goal_contract"]["pending_work"] == []
     assert result["goal_contract"]["blockers"] == []
+    assert result["goal_contract"]["constraints"] == ["preserve the public API"]
     assert result["active_task"]["turn_state"]["stale_goal_warning_cleared"] is True
 
-def test_queued_steering_refreshes_contract_and_warning_state(tmp_path) -> None:
+
+def test_queued_compiled_steering_applies_at_the_loop_boundary(tmp_path) -> None:
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import update_compiled_turn
+
     db_path = str(tmp_path / "queued-steering-contract.db")
     init_db(db_path)
     job = create_job(db_path, prompt="commit all")
-    contract = job["goal_contract"]
-    contract.update(
-        pending_work=["stage the changes"], blockers=["old blocker"]
-    )
-    from agent_backend.app.database import update_goal_contract
-
-    update_goal_contract(db_path, job["id"], contract)
     update_job(db_path, job["id"], status="running")
     submit_human_response(db_path, job["id"], "implement the payment parser")
+    active = get_job(db_path, job["id"])["active_task"]
+    assert (
+        update_compiled_turn(
+            db_path,
+            job["id"],
+            TaskSpec(intent="modify_task", goal="implement the payment parser"),
+            expected_task_id=active["id"],
+            expected_version=int(active["compiled_state"]["version"]),
+            running=True,
+            message="implement the payment parser",
+            current_state=active["compiled_state"],
+        )
+        == "attached"
+    )
     consume_steering_messages(
         db_path, job["id"], [{"role": "user", "content": "commit all"}]
     )
 
     stored = get_job(db_path, job["id"])
-    descriptions = [item["description"] for item in stored["goal_contract"]["criteria"]]
-    assert "Fulfill objective: commit all" not in descriptions
-    assert "Fulfill objective: implement the payment parser" in descriptions
-    assert stored["goal_contract"]["pending_work"] == []
-    assert stored["goal_contract"]["blockers"] == []
+    assert stored["task_context"]["goal"] == "implement the payment parser"
+    assert stored["goal_contract"]["objective"] == "implement the payment parser"
     assert stored["active_task"]["turn_state"]["stale_goal_warning_cleared"] is True
+
 
 def test_steering_preserves_explicit_current_objective_work(tmp_path) -> None:
     db_path = str(tmp_path / "current-steering-work.db")
@@ -1694,28 +978,39 @@ def test_steering_preserves_explicit_current_objective_work(tmp_path) -> None:
     assert any(c["id"] == "tests" for c in result["goal_contract"]["criteria"])
     assert result["goal_contract"]["pending_work"] == ["write regression tests"]
 
-def test_queued_steering_mixed_flags_updates_from_last_substantive(tmp_path) -> None:
-    """consume_steering_messages must derive goal from the last requires_verification=1 message."""
+def test_compiled_steering_applies_with_mixed_acknowledgements(tmp_path) -> None:
+    """The compiled substantive turn applies even with a trailing ack."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import update_compiled_turn
+
     db_path = str(tmp_path / "jobs.db")
     init_db(db_path)
     job = create_job(db_path, prompt="implement the parser")
     update_job(db_path, job["id"], status="running")
 
-    # Queue a substantive message first, then a non-substantive ack.
     submit_human_response(
         db_path, job["id"], "also add error handling", requires_verification=True
     )
     submit_human_response(db_path, job["id"], "continue", requires_verification=False)
+    active = get_job(db_path, job["id"])["active_task"]
+    update_compiled_turn(
+        db_path,
+        job["id"],
+        TaskSpec(intent="modify_task", goal="also add error handling"),
+        expected_task_id=active["id"],
+        expected_version=int(active["compiled_state"]["version"]),
+        running=True,
+        message="also add error handling",
+        current_state=active["compiled_state"],
+    )
 
     initial_history: list = [{"role": "user", "content": "implement the parser"}]
     added = consume_steering_messages(db_path, job["id"], initial_history)
 
     assert len(added) == 2
     stored = get_job(db_path, job["id"])
-    # task_context.goal must come from the substantive message, not the trailing "continue".
     assert stored["task_context"]["goal"] == "also add error handling"
-    # Steering stays within the current episode — objective is unchanged.
-    assert stored["active_task"]["objective"] == "implement the parser"
+
 
 def test_all_non_substantive_steering_keeps_current_objective(tmp_path) -> None:
     """consume_steering_messages with only ack messages must not change the active objective."""
@@ -1745,89 +1040,41 @@ def test_all_non_substantive_steering_keeps_current_objective(tmp_path) -> None:
     # Goal must still reflect the original objective, not the acks.
     assert stored["task_context"]["goal"] == "build the reporting feature"
 
-def test_classify_and_maybe_start_task_bool_classifier_backward_compat(
-    tmp_path,
-) -> None:
-    """classify_and_maybe_start_task must work with a plain bool classifier (legacy tests)."""
-    db_path = str(tmp_path / "compat.db")
-    init_db(db_path)
-    job = create_job(db_path, prompt="first task")
+def test_apply_compiled_state_rejects_stale_versions(tmp_path) -> None:
+    """A compiler write from an outdated version never overwrites newer state."""
+    from agent_backend.app.agent.task_intake import TaskSpec, merge_spec
 
-    # Bool classifier returning False keeps the episode.
-    assert not classify_and_maybe_start_task(
-        db_path, job["id"], "follow-up", lambda *_: False
-    )
-    # Bool classifier returning True switches the episode.
-    assert classify_and_maybe_start_task(
-        db_path, job["id"], "brand new task", lambda *_: True
-    )
-    switched = get_job(db_path, job["id"])
-    assert switched["active_task"]["objective"] == "brand new task"
-
-def test_classify_and_maybe_start_task_dict_classifier(tmp_path) -> None:
-    """classify_and_maybe_start_task must work with a dict classifier (new format)."""
-    db_path = str(tmp_path / "dict-clf.db")
+    db_path = str(tmp_path / "compiled-cas.db")
     init_db(db_path)
     job = create_job(db_path, prompt="initial task")
-
-    # Dict classifier – follow-up does not switch.
-    assert not classify_and_maybe_start_task(
-        db_path,
-        job["id"],
-        "minor tweak",
-        lambda *_: {"new_task": False, "requires_verification": True},
+    active = get_job(db_path, job["id"])["active_task"]
+    version = int(active["compiled_state"]["version"])
+    spec = TaskSpec(intent="modify_task", goal="updated objective")
+    merged = merge_spec(active["compiled_state"], spec, version=version + 1)
+    assert (
+        apply_compiled_state(
+            db_path,
+            job["id"],
+            expected_task_id=active["id"],
+            expected_version=version,
+            compiled_state=merged,
+        )
+        == "applied"
     )
-    # Dict classifier – new task switches.
-    assert classify_and_maybe_start_task(
-        db_path,
-        job["id"],
-        "completely different objective",
-        lambda *_: {"new_task": True, "requires_verification": True},
+    assert (
+        apply_compiled_state(
+            db_path,
+            job["id"],
+            expected_task_id=active["id"],
+            expected_version=version,
+            compiled_state={**merged, "version": version + 2},
+        )
+        == "stale"
     )
-    switched = get_job(db_path, job["id"])
-    assert switched["active_task"]["objective"] == "completely different objective"
-
-def test_existing_jobs_responses_remain_compatible(tmp_path) -> None:
-    """Test existing jobs responses remain compatible function."""
-    from agent_backend.app.database import list_jobs
-
-    db_path = str(tmp_path / "compat.db")
-    init_db(db_path)
-    job = create_job(db_path, "Compatibility test")
-
-    expected_keys: set = {
-        "id",
-        "status",
-        "parent_status",
-        "outstanding_jobs",
-        "prompt",
-        "thinking_level",
-        "mode",
-        "workspace_root",
-        "history",
-        "output",
-        "error",
-        "pending_question",
-        "session_context",
-        "active_task",
-        "task_history",
-        "goal_contract",
-        "task_context",
-        "context_checkpoint",
-        "created_at",
-        "updated_at",
-    }
-    retrieved = get_job(db_path, job["id"])
-    assert expected_keys.issubset(set(retrieved.keys()))
-
-    jobs = list_jobs(db_path)
-    assert len(jobs) == 1
-    assert expected_keys.issubset(set(jobs[0].keys()))
-
-
-# ---------------------------------------------------------------------------
-# Regression tests for Defect 4 fixes
-# ---------------------------------------------------------------------------
+    assert (
+        get_job(db_path, job["id"])["active_task"]["compiled_state"]["version"]
+        == version + 1
+    )
 
 def test_tool_usage_events_are_incremental_not_cumulative(tmp_path) -> None:
     """Bug fix: each tool_usage execution event must carry only the new events.
@@ -2149,3 +1396,322 @@ def test_retry_on_lock_decorator() -> None:
     assert bare_decorated() == 42
 
 
+def test_finalize_job_or_continue_records_completion_status_event(tmp_path) -> None:
+    """running -> completed must be durably recorded as a status_change event."""
+    from agent_backend.app.database import load_execution_events
+
+    db_path = str(tmp_path / "durable-completion.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="finish the task")
+    update_job(db_path, job["id"], status="running")
+
+    should_continue, _ = finalize_job_or_continue(
+        db_path,
+        job["id"],
+        status="completed",
+        history=job["history"] + [{"role": "assistant", "content": "done"}],
+        output="done",
+        error=None,
+    )
+    assert should_continue is False
+
+    events = load_execution_events(db_path, job["id"])
+    status_events = [e for e in events if e["event_type"] == "status_change"]
+    completion = [
+        e for e in status_events if e["payload"].get("new_status") == "completed"
+    ]
+    assert len(completion) == 1
+    assert completion[0]["payload"]["old_status"] == "running"
+    assert completion[0]["payload"]["new_status"] == "completed"
+    assert completion[0]["payload"]["output"] == "done"
+    assert completion[0]["payload"]["error"] is None
+    # Existing behavior: history messages still get event-backed sync.
+    assert {"role": "assistant", "content": "done"} in [
+        e["payload"].get("message")
+        for e in events
+        if "message" in e["payload"]
+    ]
+
+
+def test_finalize_job_or_continue_records_failed_status_event(tmp_path) -> None:
+    """running -> failed must be durably recorded with the error payload."""
+    from agent_backend.app.database import load_execution_events
+
+    db_path = str(tmp_path / "durable-failure.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="fail the task")
+    update_job(db_path, job["id"], status="running")
+
+    finalize_job_or_continue(
+        db_path,
+        job["id"],
+        status="failed",
+        history=job["history"],
+        output=None,
+        error="boom",
+    )
+
+    events = load_execution_events(db_path, job["id"])
+    failed = [
+        e
+        for e in events
+        if e["event_type"] == "status_change"
+        and e["payload"].get("new_status") == "failed"
+    ]
+    assert len(failed) == 1
+    assert failed[0]["payload"]["old_status"] == "running"
+    assert failed[0]["payload"]["error"] == "boom"
+
+
+def test_finalize_job_or_continue_does_not_duplicate_unchanged_status_event(
+    tmp_path,
+) -> None:
+    """A no-op finalize (same status) must not append a redundant status_change."""
+    from agent_backend.app.database import load_execution_events
+
+    db_path = str(tmp_path / "durable-noop.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="stay failed")
+    update_job(db_path, job["id"], status="failed", error="first")
+
+    finalize_job_or_continue(
+        db_path,
+        job["id"],
+        status="failed",
+        history=job["history"],
+        output=None,
+        error="first",
+    )
+
+    events = load_execution_events(db_path, job["id"])
+    failed = [
+        e
+        for e in events
+        if e["event_type"] == "status_change"
+        and e["payload"].get("new_status") == "failed"
+    ]
+    # Only the update_job(queued -> failed) transition is recorded.
+    assert len(failed) == 1
+
+
+def test_finalize_steering_continue_records_running_transition(tmp_path) -> None:
+    """Resuming via late steering must not raise and keeps a consistent status."""
+    from agent_backend.app.database import load_execution_events
+
+    db_path = str(tmp_path / "steering-transition.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="start")
+    update_job(db_path, job["id"], status="running")
+    submit_human_response(db_path, job["id"], "also add error handling")
+
+    should_continue, _ = finalize_job_or_continue(
+        db_path,
+        job["id"],
+        status="completed",
+        history=job["history"] + [{"role": "assistant", "content": "first answer"}],
+        output="first answer",
+        error=None,
+    )
+    assert should_continue is True
+
+    stored = get_job(db_path, job["id"])
+    assert stored["status"] == "running"
+    events = load_execution_events(db_path, job["id"])
+    # The finalize attempt computed a completion transition, but completion never
+    # took effect: the job was resumed instead.  No event may claim it completed.
+    assert not any(
+        e["event_type"] == "status_change"
+        and e["payload"].get("new_status") == "completed"
+        for e in events
+    )
+    # The existing running transition from update_job is still recorded.
+    assert any(
+        e["event_type"] == "status_change"
+        and e["payload"].get("new_status") == "running"
+        for e in events
+    )
+
+
+def test_completed_job_new_task_episode_resets_goal_and_completed_work(
+    tmp_path,
+) -> None:
+    """A compiled new task starts a fresh episode and archives prior work."""
+    from agent_backend.app.agent.task_intake import TaskSpec, merge_spec
+    from agent_backend.app.database import start_task_episode
+
+    db_path = str(tmp_path / "goal-reset.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="implement the parser")
+    stale_context: dict = {
+        **get_job(db_path, job["id"])["task_context"],
+        "goal": "implement the parser",
+        "acceptance_criteria": ["parser handles commas"],
+        "completed_work": ["wrote tokenizer", "wrote parser skeleton"],
+        "pending_work": ["add tests"],
+        "blockers": ["missing fixture"],
+    }
+    update_task_context(db_path, job["id"], stale_context, 1)
+    update_job(db_path, job["id"], status="completed")
+
+    spec = TaskSpec(
+        intent="new_task",
+        goal="now implement the payment module",
+        criteria=[
+            {
+                "id": "ac_1",
+                "description": "now implement the payment module",
+                "status": "pending",
+                "evidence": None,
+            }
+        ],
+    )
+    started = start_task_episode(
+        db_path,
+        job["id"],
+        "now implement the payment module",
+        compiled_state=merge_spec({}, spec, version=1),
+    )
+    assert started is not None
+    resumed = get_job(db_path, job["id"])
+
+    assert resumed["task_context"]["goal"] == "now implement the payment module"
+    assert resumed["task_context"]["completed_work"] == []
+    assert resumed["task_context"]["acceptance_criteria"] == [
+        "now implement the payment module"
+    ]
+    assert resumed["task_context"]["pending_work"] == []
+    assert resumed["task_context"]["blockers"] == []
+
+
+def test_completed_job_acknowledgement_does_not_reset_goal(tmp_path) -> None:
+    """An acknowledgement after completion must preserve goal and completed work."""
+    db_path = str(tmp_path / "ack-no-reset.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="implement the parser")
+    stale_context: dict = {
+        **get_job(db_path, job["id"])["task_context"],
+        "goal": "implement the parser",
+        "acceptance_criteria": ["parser handles commas"],
+        "completed_work": ["wrote tokenizer"],
+    }
+    update_task_context(db_path, job["id"], stale_context, 1)
+    update_job(db_path, job["id"], status="completed")
+
+    resumed = submit_human_response(
+        db_path, job["id"], "continue", requires_verification=False
+    )
+
+    assert resumed is not None
+    assert resumed["task_context"]["goal"] == "implement the parser"
+    assert resumed["task_context"]["completed_work"] == ["wrote tokenizer"]
+    assert resumed["active_task"]["objective"] == "implement the parser"
+
+
+def test_running_job_short_followup_steering_preserves_objective(tmp_path) -> None:
+    """Short "continue"/"push"/"make a summary" steering must not wipe a
+    running job's in-progress objective, criteria or completed work."""
+    db_path = str(tmp_path / "followup-guard.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="implement the payment module")
+    update_job(db_path, job["id"], status="running")
+    in_progress: dict = {
+        **get_job(db_path, job["id"])["task_context"],
+        "goal": "implement the payment module",
+        "acceptance_criteria": ["parser handles commas", "tests pass"],
+        "completed_work": ["wrote tokenizer"],
+        "pending_work": ["wire dispatcher"],
+    }
+    update_task_context(db_path, job["id"], in_progress, 1)
+
+    for followup in ("continue", "push", "make a summary"):
+        submitted = submit_human_response(db_path, job["id"], followup)
+        assert submitted is not None
+        assert submitted["task_context"]["goal"] == "implement the payment module"
+        assert submitted["task_context"]["completed_work"] == ["wrote tokenizer"]
+        assert submitted["task_context"]["acceptance_criteria"] == [
+            "parser handles commas",
+            "tests pass",
+        ]
+
+    # All three are still queued as steering messages.
+    stored = get_job(db_path, job["id"])
+    consumed = consume_steering_messages(db_path, job["id"], stored["history"])
+    assert [m["content"] for m in consumed] == ["continue", "push", "make a summary"]
+    after = get_job(db_path, job["id"])
+    assert after["task_context"]["goal"] == "implement the payment module"
+    assert after["task_context"]["completed_work"] == ["wrote tokenizer"]
+
+
+def test_running_job_compiled_steering_refreshes_goal(tmp_path) -> None:
+    """A compiled steering specification still updates the running goal."""
+    from agent_backend.app.agent.task_intake import TaskSpec
+    from agent_backend.app.database import update_compiled_turn
+
+    db_path = str(tmp_path / "substantive-steering.db")
+    init_db(db_path)
+    job = create_job(db_path, prompt="implement the parser")
+    update_job(db_path, job["id"], status="running")
+    in_progress: dict = {
+        **get_job(db_path, job["id"])["task_context"],
+        "goal": "implement the parser",
+        "completed_work": ["wrote tokenizer"],
+    }
+    update_task_context(db_path, job["id"], in_progress, 1)
+
+    submitted = submit_human_response(
+        db_path, job["id"], "also implement a pluggable backend registry"
+    )
+    assert submitted is not None
+    active = get_job(db_path, job["id"])["active_task"]
+    update_compiled_turn(
+        db_path,
+        job["id"],
+        TaskSpec(intent="modify_task", goal="also implement a pluggable backend registry"),
+        expected_task_id=active["id"],
+        expected_version=int(active["compiled_state"]["version"]),
+        running=True,
+        message="also implement a pluggable backend registry",
+        current_state=active["compiled_state"],
+    )
+    consume_steering_messages(db_path, job["id"], job["history"])
+    refreshed = get_job(db_path, job["id"])
+    assert (
+        refreshed["task_context"]["goal"]
+        == "also implement a pluggable backend registry"
+    )
+
+
+def test_init_db_migrates_legacy_multiagent_schema(tmp_path) -> None:
+    """init_db drops retired child-orchestration columns/tables and their child rows."""
+    import sqlite3
+
+    db_path = str(tmp_path / "legacy-multiagent.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, "
+            "prompt TEXT NOT NULL, history TEXT, output TEXT, error TEXT, "
+            "task_context TEXT NOT NULL DEFAULT '{}', context_checkpoint INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, parent_job_id TEXT, "
+            "parent_status TEXT NOT NULL DEFAULT 'active', selected_categories TEXT NOT NULL DEFAULT '[]', "
+            "working_path TEXT, workspace_root TEXT NOT NULL DEFAULT '/', mode TEXT NOT NULL DEFAULT 'agent');"
+            "CREATE TABLE execution_registry (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL);"
+            "CREATE TABLE execution_registry_history (id INTEGER PRIMARY KEY AUTOINCREMENT, registry_job_id TEXT NOT NULL, changes TEXT NOT NULL, created_at TEXT NOT NULL);"
+            "CREATE TABLE execution_registry_sequences (conversation_id TEXT PRIMARY KEY, next_id INTEGER NOT NULL);"
+            "INSERT INTO jobs(id,status,prompt,history,created_at,updated_at,parent_job_id) VALUES('p1','completed','root','[]','t','t',NULL);"
+            "INSERT INTO jobs(id,status,prompt,history,created_at,updated_at,parent_job_id) VALUES('c1','completed','child','[]','t','t','p1');"
+        )
+
+    init_db(db_path)
+    init_db(db_path)  # idempotent
+
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        rows = {row[0] for row in conn.execute("SELECT id FROM jobs")}
+    assert not (columns & {"parent_job_id", "parent_status", "selected_categories", "working_path"})
+    assert not (tables & {"execution_registry", "execution_registry_history", "execution_registry_sequences"})
+    # Parent preserved; legacy child row removed.
+    assert rows == {"p1"}
+    from agent_backend.app.database import empty_task_context
+
+    assert empty_task_context()["subagents"] == []

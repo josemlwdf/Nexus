@@ -20,8 +20,13 @@ from agent_backend.app.agent.native_tool_client import NativeToolClient
 @pytest.fixture()
 def git_repo(tmp_path, monkeypatch):
     """Create a minimal git repo that the tool can operate on."""
+    import uuid
+
     import agent_backend.app.tools.lib.utils.support as support
     monkeypatch.setattr(support, "ROOT", tmp_path)
+    # Fresh per-test session so the (process-global) review ledger cannot carry
+    # state over from other tests that ran earlier in the same process.
+    monkeypatch.setattr(support, "SESSION_ID", f"test-git-{uuid.uuid4().hex[:8]}")
     repo = tmp_path
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, check=True, capture_output=True)
@@ -133,6 +138,65 @@ def test_real_changes_not_blocked_by_commit_safety_gate(git_repo):
 # Parallel git batch detection
 # ---------------------------------------------------------------------------
 
+def test_diff_both_path_issues_few_subprocesses(git_repo, monkeypatch):
+    """mode='both' must derive names from ONE status snapshot and capture both
+    patch passes as combined numstat+patch calls — no separate --name-only
+    name discovery calls and at most one status call."""
+    import sys
+
+    import agent_backend.app.tools.lib.utils.support as support
+    from agent_backend.app.tools.lib.git_management.git_manage.git_manage import git_manage
+
+    monkeypatch.setattr(support, "SESSION_ID", "")
+    git = ["git"]
+
+    def run(*args):
+        subprocess.run([*git, *args], cwd=git_repo, check=True, capture_output=True)
+
+    (git_repo / "a.txt").write_text("one\n", encoding="utf-8")
+    (git_repo / "b.txt").write_text("two\n", encoding="utf-8")
+    run("add", ".")
+    run("commit", "-m", "baseline")
+    (git_repo / "a.txt").write_text("one\nstaged\n", encoding="utf-8")
+    run("add", "a.txt")
+    (git_repo / "b.txt").write_text("two\nunstaged\n", encoding="utf-8")
+    (git_repo / "untracked.txt").write_text("new\n", encoding="utf-8")
+
+    gm_module = sys.modules[
+        "agent_backend.app.tools.lib.git_management.git_manage.git_manage"
+    ]
+    seen: list[str] = []
+    real_run = gm_module.run_process
+
+    def spy(cmd, **kwargs):
+        seen.append(" ".join(str(c) for c in cmd) if not isinstance(cmd, str) else cmd)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(gm_module, "run_process", spy)
+    result = git_manage(
+        action="diff", mode="both", include_status=True, repo_path=str(git_repo)
+    )
+
+    assert result.get("exit_code") == 0, result
+    # Every changed path is still named correctly (canonical `files` list).
+    files = {e["path"]: e for e in result.get("files", [])}
+    assert {"a.txt", "b.txt", "untracked.txt"} <= set(files)
+    assert files["untracked.txt"]["state"] == "untracked"
+    assert result.get("status", {}).get("branch")
+
+    # No standalone `diff --name-only` discovery calls remain.
+    name_only_diff = [c for c in seen if " diff " in f" {c} " and "--name-only" in c]
+    assert not name_only_diff, f"unexpected name-only diff calls: {name_only_diff}"
+    # At most ONE status call in the whole path.
+    status_calls = [c for c in seen if " status " in f" {c} "]
+    assert len(status_calls) <= 1, f"expected <=1 status call, got: {status_calls}"
+    # Both patch passes are combined numstat+patch captures.
+    numstat_patch = [c for c in seen if "--numstat" in c and " -p" in c]
+    assert len(numstat_patch) == 2, numstat_patch
+    # Materially fewer git invocations overall than the previous 8-call path.
+    assert len(seen) <= 6, f"expected <=6 git invocations, saw {len(seen)}: {seen}"
+
+
 def test_parallel_git_batch_detection_sets_flag(monkeypatch):
     """git_state must be suppressed when git_manage is in a parallel trailing batch."""
     captured: list[dict] = []
@@ -183,10 +247,10 @@ def test_parallel_git_batch_detection_sets_flag(monkeypatch):
 def test_native_value_error_keeps_structured_commit_guidance(tmp_path) -> None:
     client = NativeToolClient(str(tmp_path))
     result = client.call_tool(
-        "git_manage", {"action": "commit", "message": "commit these changes"}
+        "git_manage", {"action": "commit", "message": "wip"}
     )
     assert result["error_code"] == "invalid_argument"
-    assert "word 'commit'" in result["message"]
+    assert "is too generic" in result["message"]
     assert "imperative summary" in result["hint"]
     assert result["parameter_schema"]["type"] == "object"
 
@@ -326,7 +390,6 @@ def test_capability_then_discovered_git_call_dispatches_on_next_request(monkeypa
         prompt="Check the repository status.",
         history=history,
         mode="agent",
-        is_parent_agent=True,
         mcp_tool_schemas=client.tool_schemas(history),
         tool_executor=dispatch,
     )

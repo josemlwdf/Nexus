@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -24,6 +25,7 @@ from textual.widgets import (
     TextArea,
 )
 
+from .commands import CommandRegistry, default_registry
 from .config import TUISettings, load_tui_settings
 from .http.client import NexusHttpMixin
 from .shared import (
@@ -101,10 +103,14 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._is_connected: bool | None = None
         self._consecutive_request_failures = 0
         self._model_button_map: dict[str, str] = {}
+        self._rendered_model_signature: tuple | None = None
         self._last_failed_prompt: str | None = None
         self._last_context_window_error_job_id: str | None = None
         self._pending_retry_prompt: str | None = None
         self._retrying_job_ids: set[str] = set()
+        # Jobs the user stopped locally; stale "running" snapshots must not flip
+        # the UI back before the backend reports a terminal state.
+        self._locally_stopped: set[str] = set()
         self._jobs_loaded = False
         self._displayed_job_id: str | None = None
         self._rendered_scroll_messages: list[tuple[str, str]] = []
@@ -114,6 +120,19 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._transient_command_output = None
         self._log_view_mode = "conversation"
         self._generating_frame = 0
+        self._transient_scroll_pending = False
+        self._rendered_transient_plain: str | None = None
+        # Last rendered text per cached label, used to skip redundant refreshes
+        # on poll ticks (each Label.update schedules its own layout pass).
+        self._rendered_cli_header: str | None = None
+        self._rendered_model_label: tuple | None = None
+        self._rendered_generating: tuple[str, str] | None = None
+        self._rendered_status_hints: str | None = None
+        self._rendered_mode_label: str | None = None
+        self._rendered_connection_status: tuple[str, str] | None = None
+        self._rendered_context_text: str | None = None
+        self._rendered_session_text: str | None = None
+        self._rendered_session_display: str | None = None
         self._selected_model_name: str | None = None
         self._selected_model_context_window: int | None = None
         self._selected_model_loaded = False
@@ -127,19 +146,7 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         self._model_update_in_progress = False
         self.pending_mode = "agent"
 
-        self._slash_commands: list[tuple[str, str]] = [
-            ("/models", "List and select an available LLM model"),
-            ("/mode", "Change the conversation mode: agent, multiagent, plan"),
-            ("/mcp", "Show configured MCP servers and tools"),
-            ("/doctor", "Diagnose or repair Nexus or Handy Coder"),
-            ("/refresh", "Refresh known sessions"),
-            ("/clear", "Clear TUI and start a new conversation"),
-            ("/new", "Alias for /clear"),
-            ("/copy", "Choose a message from this session to copy"),
-            ("/stop", "Cancel the selected active session"),
-            ("/service", "Manage the user service: install, uninstall, start, restart"),
-            ("/help", "Show command help"),
-        ]
+        self.command_registry: CommandRegistry = default_registry()
         self._filtered_slash_commands: list[tuple[str, str]] = []
         self._slash_selected_index = 0
         self._suppress_slash_overlay_update = False
@@ -162,8 +169,13 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
     def _refresh_mode_label(self) -> None:
         """Refresh mode label function."""
         label = self._safe_query_one("#prompt-mode", Label)
-        if label is not None:
-            label.update(f"{self.pending_mode.upper()} MODE")
+        if label is None:
+            return
+        text = f"{self.pending_mode.upper()} MODE"
+        if text == self._rendered_mode_label:
+            return
+        self._rendered_mode_label = text
+        label.update(text)
 
     @staticmethod
     def _service_path() -> Path:
@@ -683,10 +695,11 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                 return
             if text == "/mode" or text.startswith("/mode "):
                 parts = text.split()
-                if len(parts) != 2 or parts[1] not in {"agent", "multiagent", "plan"}:
+                valid_modes = self.command_registry.subcommand_names("mode")
+                if len(parts) != 2 or parts[1] not in valid_modes:
                     log.write(
                         Text(
-                            "Usage: /mode agent|multiagent|plan",
+                            self.command_registry.usage("mode"),
                             style=ERROR_COLOR,
                         ),
                         scroll_end=False,
@@ -736,14 +749,13 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
             if text.startswith("/service"):
                 try:
                     parts = text.split()
-                    if len(parts) != 2 or parts[1] not in {
-                        "install",
-                        "uninstall",
-                        "start",
-                        "restart",
-                    }:
+                    if (
+                        len(parts) != 2
+                        or parts[1]
+                        not in self.command_registry.subcommand_names("service")
+                    ):
                         raise RuntimeError(
-                            "Usage: /service install|uninstall|start|restart"
+                            self.command_registry.usage("service")
                         )
                     message = await asyncio.to_thread(self._manage_service, parts[1])
                 except (OSError, RuntimeError) as exc:
@@ -753,13 +765,6 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
                     )
                     return
                 log.write(Text(str(message), style=STATUS_COLOR), scroll_end=False)
-                return
-            if text == "/refresh":
-                await self._refresh_known_jobs()
-                log.write(
-                    Text("Refreshed known sessions.", style=STATUS_COLOR),
-                    scroll_end=False,
-                )
                 return
             if text in {"/clear", "/new"}:
                 self._doctor_mode = False
@@ -889,6 +894,12 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         job = await self._get_job(job_id)
         if job is None:
             return
+        if job_id in self._locally_stopped:
+            if job.status in {"queued", "running"}:
+                # Out-of-order snapshot from before the stop landed; keep the
+                # local Stopped state until the backend agrees.
+                return
+            self._locally_stopped.discard(job_id)
         self._upsert_job(job)
         if job.status in {"queued", "running"}:
             self._start_progress_listener(job_id)
@@ -930,15 +941,45 @@ class NexusTUI(NexusHandlersMixin, NexusHttpMixin, NexusPresentation):
         await self._fetch_and_store_job(self.active_job_id)
 
     async def _stop_active_job(self) -> None:
-        """Request cooperative cancellation of the selected session."""
+        """Stop the selected session, reflecting the stop before the request returns."""
         job_id = self.active_job_id
         if not job_id or not self.client:
             return
+        previous = self.jobs.get(job_id)
+        # Show the stop in the same frame the user typed it: the backend write
+        # is synchronous, and the UI must not wait on the round trip to update.
+        if previous is not None:
+            stopped = replace(
+                previous,
+                status="cancelled",
+                output="Stopped by user.",
+                error=None,
+                pending_question=None,
+            )
+            self._locally_stopped.add(job_id)
+            self._upsert_job(stopped)
+            self._render_job(stopped)
+        task = self._progress_tasks.pop(job_id, None)
+        if task is not None and not task.done():
+            task.cancel()
         try:
             response = await self.client.post(f"/jobs/{job_id}/cancel")
-            response.raise_for_status()
-            await self._fetch_and_store_job(job_id)
+            if response.status_code == 200:
+                confirmed = self._to_job_state(response.json())
+                if confirmed.status not in {"queued", "running"}:
+                    self._locally_stopped.discard(job_id)
+                self._upsert_job(confirmed)
+            elif response.status_code == 404:
+                self._locally_stopped.discard(job_id)
+            else:
+                # 409 (already not running) and other statuses: reconcile from
+                # the authoritative snapshot.
+                await self._fetch_and_store_job(job_id)
         except Exception as exc:
+            self._locally_stopped.discard(job_id)
+            if previous is not None:
+                self._upsert_job(previous)
+                self._render_job(previous)
             self.query_one("#log-output", ConversationLog).write(
                 styled("Could not stop session: ", str(exc), ERROR_COLOR),
                 scroll_end=False,

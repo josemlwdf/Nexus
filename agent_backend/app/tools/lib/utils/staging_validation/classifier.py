@@ -47,6 +47,11 @@ ALLOWED_CATEGORIES: frozenset[str] = frozenset(
 _DEFAULT_LARGE_BINARY_THRESHOLD: int = 10 * 1024 * 1024
 
 # Skip content scanning for files larger than this (1 MB)
+# Same EOL normalization git_manage diff review uses (--ignore-cr-at-eol): a pure
+# CRLF/LF rewrite must not turn unchanged lines into "added" lines here, or the
+# staging gate flags content the review ledger never saw.
+_EOL_NORMALIZE: tuple[str, ...] = ("--ignore-cr-at-eol",)
+
 _CONTENT_SCAN_MAX_BYTES: int = 1 * 1024 * 1024
 
 # Max parallel workers for batch classification
@@ -259,7 +264,7 @@ class FileClassifier:
 
         try:
             head_diff = subprocess.run(
-                ["git", "diff", "HEAD", "--unified=0", "--", rel_path],
+                ["git", "diff", "HEAD", "--unified=0", *_EOL_NORMALIZE, "--", rel_path],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,
@@ -270,14 +275,14 @@ class FileClassifier:
 
             # Fallback for unborn repositories without HEAD: inspect staged + unstaged diffs.
             staged_diff = subprocess.run(
-                ["git", "diff", "--cached", "--unified=0", "--", rel_path],
+                ["git", "diff", "--cached", "--unified=0", *_EOL_NORMALIZE, "--", rel_path],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
             unstaged_diff = subprocess.run(
-                ["git", "diff", "--unified=0", "--", rel_path],
+                ["git", "diff", "--unified=0", *_EOL_NORMALIZE, "--", rel_path],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,
