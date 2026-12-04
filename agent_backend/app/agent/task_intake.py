@@ -1,9 +1,10 @@
 """Task Intent Compiler.
 
-A single, tool-less model request that translates the latest user instruction
-into a persistent, structured task specification.  The execution agent works
-from that specification instead of repeatedly re-interpreting the original
-conversation.
+A single model request, exposing exactly one tool (``set_task_context``), that
+combines the latest user instruction with the live task context into a
+persistent, structured task specification.  The execution agent works from that
+specification instead of re-reading the original conversation; the raw user
+message is kept in the durable history but is not sent to the execution model.
 
 Ownership model:
 
@@ -235,13 +236,64 @@ def should_compile(
 # Prompt
 # ---------------------------------------------------------------------------
 
+INTAKE_TOOL_NAME = "set_task_context"
+
+_STRING_LIST = {"type": "array", "items": {"type": "string"}}
+
+# The only tool the intake request exposes. Its arguments are the full task
+# specification: the compiler fills or reshapes the task context from the
+# previous context plus the new user instruction.
+INTAKE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": INTAKE_TOOL_NAME,
+        "description": (
+            "Record the task context the execution agent will work from. Combine the "
+            "current task context with the latest user instruction and return the "
+            "complete, reshaped specification."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "intent": {"type": "string", "enum": sorted(INTENTS)},
+                "goal": {"type": "string"},
+                "expected_outcome": {"type": "string"},
+                "context": _STRING_LIST,
+                "unresolved_questions": _STRING_LIST,
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "description": {"type": "string"},
+                        },
+                        "required": ["description"],
+                    },
+                },
+                "constraints": _STRING_LIST,
+                "decisions": _STRING_LIST,
+                "project_facts": _STRING_LIST,
+                "completed_work": _STRING_LIST,
+                "pending_work": _STRING_LIST,
+                "blockers": _STRING_LIST,
+                "verification": _STRING_LIST,
+            },
+            "required": ["intent", "goal"],
+        },
+    },
+}
+
 _COMPILER_SYSTEM_PROMPT = (
     "You are NEXUS's task intent compiler. Translate the latest user instruction "
-    "into a structured task specification for an execution agent. You never execute work. "
-    "Return JSON only with exactly these keys: "
-    '{"intent", "goal", "expected_outcome", "context", "unresolved_questions", '
-    '"acceptance_criteria", "constraints", "decisions", '
-    '"project_facts", "completed_work", "pending_work", "blockers", "verification"}.\n'
+    "and the current task context into a structured task specification for an "
+    "execution agent. You never execute work. "
+    f"Call the {INTAKE_TOOL_NAME} tool exactly once with the complete specification; "
+    "do not answer in prose.\n"
+    "The input holds latest_user_message, current_state (the compiled specification) "
+    "and task_context (the live context the agent has been maintaining). Reshape and "
+    "fill the specification from all three. The execution agent will not see the "
+    "user's message, only your specification.\n"
     "intent must be one of: new_task, modify_task, continue_task, clarification, "
     "cancel_task, chat.\n"
     "Rules:\n"
@@ -253,8 +305,8 @@ _COMPILER_SYSTEM_PROMPT = (
     "information that is genuinely missing and blocks the work; otherwise return an "
     "empty list.\n"
     "2. acceptance_criteria is a list of objects "
-    '{"id", "description", "status", "evidence"}. Use short stable ids such as '
-    "ac_1, ac_2. status must be \"pending\" and evidence null; you cannot verify work.\n"
+    '{"id", "description"}. Use short stable ids such as ac_1, ac_2 and reuse the '
+    "ids already present in current_state. You cannot verify work or mark criteria passed.\n"
     "3. constraints, decisions and project_facts are lists of concise strings.\n"
     "4. When modifying or clarifying an existing task, preserve every existing "
     "constraint, decision and passed criterion. Update the specification instead of "
@@ -294,6 +346,30 @@ def _state_for_prompt(
         "verification": list(state.get("verification") or []),
         "recent_messages": list(history_tail or [])[-4:],
     }
+
+
+def _task_context_for_prompt(task_context: dict[str, Any] | None) -> dict[str, Any]:
+    """Bound the live structured task context sent to the compiler.
+
+    Empty fields are dropped; long strings and lists are truncated so the intake
+    request stays small.
+    """
+    if not isinstance(task_context, dict):
+        return {}
+    bounded: dict[str, Any] = {}
+    for key, value in task_context.items():
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, str):
+            bounded[key] = value[:_MAX_FIELD_CHARS]
+        elif isinstance(value, list):
+            bounded[key] = [
+                item[:_MAX_FIELD_CHARS] if isinstance(item, str) else item
+                for item in value[:20]
+            ]
+        else:
+            bounded[key] = value
+    return bounded
 
 
 def criteria_from_prompt(prompt: str) -> list[str]:
@@ -360,6 +436,7 @@ def evaluate_turn(
     running: bool = False,
     has_execution_started: bool = False,
     history_tail: list[str] | None = None,
+    task_context: dict[str, Any] | None = None,
     completion_fn: Any = None,
     request_recorder: Any = None,
     usage_recorder: Any = None,
@@ -395,6 +472,7 @@ def evaluate_turn(
                 current_state=current_state,
                 providers=providers,
                 history_tail=history_tail,
+                task_context=task_context,
                 completion_fn=completion_fn,
                 request_recorder=request_recorder,
                 usage_recorder=usage_recorder,
@@ -438,6 +516,7 @@ def evaluate_turn(
             current_state=current_state,
             providers=providers,
             history_tail=history_tail,
+            task_context=task_context,
             completion_fn=completion_fn,
             request_recorder=request_recorder,
             usage_recorder=usage_recorder,
@@ -800,24 +879,33 @@ def contract_from_state(state: dict[str, Any], previous_contract: dict[str, Any]
 # ---------------------------------------------------------------------------
 
 
-def _extract_json(content: Any) -> Any:
-    if not isinstance(content, str) or not content.strip():
-        raise IntakeError("intake_empty_response")
-    text = content.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _tool_call_arguments(response: Any) -> Any:
+    """Return the parsed arguments of the intake tool call in a completion."""
     try:
-        return json.loads(text)
-    except (TypeError, ValueError) as exc:
-        raise IntakeError("intake_invalid_json") from exc
+        choices = _field(response, "choices")
+        message = _field(choices[0], "message")
+    except (IndexError, KeyError, TypeError) as exc:
+        raise IntakeError("intake_empty_response") from exc
+    for call in _field(message, "tool_calls") or []:
+        function = _field(call, "function")
+        if _field(function, "name") != INTAKE_TOOL_NAME:
+            continue
+        arguments = _field(function, "arguments")
+        if isinstance(arguments, dict):
+            return arguments
+        try:
+            return json.loads(arguments or "")
+        except (TypeError, ValueError) as exc:
+            raise IntakeError("intake_invalid_tool_arguments") from exc
+    raise IntakeError("intake_no_tool_call")
 
 
-def _completion_content(response: Any) -> Any:
-    if isinstance(response, dict):
-        message = response.get("choices", [{}])[0].get("message", {})
-        return message.get("content") if isinstance(message, dict) else None
-    return response.choices[0].message.content
+def _is_tool_choice_rejection(exc: Exception) -> bool:
+    return type(exc).__name__ == "BadRequestError" and "tool_choice" in str(exc).casefold()
 
 
 def compile_intake(
@@ -831,14 +919,17 @@ def compile_intake(
     api_key: str | None = None,
     api_base: str | None = None,
     history_tail: list[str] | None = None,
+    task_context: dict[str, Any] | None = None,
     completion_fn: Any = None,
     request_recorder: Any = None,
     usage_recorder: Any = None,
 ) -> TaskSpec:
     """Issue the single intake request and return a normalized TaskSpec.
 
-    Providers are tried in order until one returns valid JSON.  Callers treat
-    any :class:`IntakeError` as "skip compilation" and keep prior state.
+    The request exposes exactly one tool (``set_task_context``) with a forced
+    tool choice; the specification is read from that call's arguments.
+    Providers are tried in order until one returns a usable tool call.  Callers
+    treat any :class:`IntakeError` as "skip compilation" and keep prior state.
     """
     if completion_fn is None:
         from litellm import completion as completion_fn  # type: ignore[no-redef]
@@ -847,6 +938,7 @@ def compile_intake(
     payload = {
         "latest_user_message": str(message or ""),
         "current_state": _state_for_prompt(current_state, history_tail=history_tail),
+        "task_context": _task_context_for_prompt(task_context),
     }
     entries: list[dict[str, Any]] = []
     if providers:
@@ -876,7 +968,8 @@ def compile_intake(
                 {"role": "system", "content": _COMPILER_SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
-            "response_format": {"type": "json_object"},
+            "tools": [INTAKE_TOOL],
+            "tool_choice": {"type": "function", "function": {"name": INTAKE_TOOL_NAME}},
         }
         request_id = request_recorder(request) if request_recorder is not None else None
         kwargs = dict(request)
@@ -893,19 +986,18 @@ def compile_intake(
             try:
                 response = completion_fn(**kwargs)
             except Exception as exc:
-                text = str(exc).casefold()
-                rejected = type(exc).__name__ == "BadRequestError" and "response_format" in text
-                if not rejected:
+                if not _is_tool_choice_rejection(exc):
                     raise
-                retry = dict(kwargs)
-                retry.pop("response_format", None)
-                response = completion_fn(**retry)
+                # Provider cannot force a named tool: require any tool call
+                # (the intake request exposes only one).
+                kwargs["tool_choice"] = "required"
+                response = completion_fn(**kwargs)
             if usage_recorder is not None:
                 usage = extract_usage(response)
                 usage_recorder(
                     request_id, usage["prompt_tokens"], usage["completion_tokens"], usage
                 )
-            spec = normalize_spec(_extract_json(_completion_content(response)))
+            spec = normalize_spec(_tool_call_arguments(response))
             if spec.intent in _MUTATING_INTENTS and _goal_is_verbatim(spec.goal, message):
                 # The goal must express intent, not echo the prompt: one corrective retry.
                 retry_payload = dict(payload)
@@ -920,7 +1012,7 @@ def compile_intake(
                 ]
                 try:
                     retried = normalize_spec(
-                        _extract_json(_completion_content(completion_fn(**retry_kwargs)))
+                        _tool_call_arguments(completion_fn(**retry_kwargs))
                     )
                 except Exception:
                     retried = None

@@ -26,7 +26,7 @@ def test_code_polish_runs_on_python_file_through_backend(
         "completion",
         tool_completion(
             "code_polish",
-            {"path": "sample.py", "summary": "Polish sample Python file"},
+            {"path": "sample.py"},
         ),
     )
 

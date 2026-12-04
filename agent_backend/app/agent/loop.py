@@ -1368,44 +1368,27 @@ _CONTEXT_TO_SPEC_KEYS = {
 def _dedupe_task_context(
     context: dict[str, Any],
     compiled_state: dict[str, Any] | None,
-    last_user_text: str,
 ) -> dict[str, Any]:
     """Drop structured-context fields already present verbatim elsewhere in the request.
 
     The compiled specification message and the structured task context overlap
     in goal/criteria/constraints/decisions/work lists.  A field is omitted from
     the structured context only when it is identical to the compiled value (so
-    live progress updates that diverge from the snapshot are still sent), and
-    ``goal`` is omitted when it merely repeats the latest user message.
+    live progress updates that diverge from the snapshot are still sent).
     """
     spec = compiled_state if isinstance(compiled_state, dict) else {}
-    user_text = str(last_user_text or "").strip()
     result: dict[str, Any] = {}
     for key, value in context.items():
         spec_key = _CONTEXT_TO_SPEC_KEYS.get(key)
-        if spec_key is not None:
-            if spec and spec.get(spec_key) not in (None, "", []) and spec.get(spec_key) == value:
-                continue
-            if key == "goal" and user_text and str(value).strip() == user_text:
-                continue
+        if (
+            spec_key is not None
+            and spec
+            and spec.get(spec_key) not in (None, "", [])
+            and spec.get(spec_key) == value
+        ):
+            continue
         result[key] = value
     return result
-
-
-def _last_user_text(messages: list[dict[str, Any]]) -> str:
-    """Plain text of the most recent user message ('' when absent)."""
-    for message in reversed(messages):
-        if not isinstance(message, dict) or message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if isinstance(content, list):
-            content = " ".join(
-                str(block.get("text", ""))
-                for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
-            )
-        return str(content or "")
-    return ""
 
 
 _SPEC_KEYS = (
@@ -1424,36 +1407,21 @@ _SPEC_KEYS = (
 
 def _compiled_spec_line(
     compiled_state: dict[str, Any] | None,
-    last_user_text: str,
     *,
     max_chars: int = 6000,
 ) -> str | None:
-    """One-line compiled specification, minus what the latest user message repeats.
+    """One-line compiled specification, minus the goal.
 
-    The latest user message stays verbatim in the request, so a goal (or a lone
-    acceptance criterion) identical to it adds nothing but tokens.
+    The goal is carried by the synthetic user turn built in
+    ``_compiled_task_view``, so repeating it here would only add tokens.
     """
     if not isinstance(compiled_state, dict) or not compiled_state:
         return None
-    user_text = str(last_user_text or "").strip()
     spec_view = {
         key: compiled_state.get(key)
         for key in _SPEC_KEYS
-        if compiled_state.get(key) not in (None, "", [])
+        if key != "goal" and compiled_state.get(key) not in (None, "", [])
     }
-    if user_text and str(spec_view.get("goal", "")).strip() == user_text:
-        spec_view.pop("goal")
-    criteria = spec_view.get("criteria")
-    if (
-        user_text
-        and isinstance(criteria, list)
-        and [
-            str(item.get("description") if isinstance(item, dict) else item).strip()
-            for item in criteria
-        ]
-        == [user_text]
-    ):
-        spec_view.pop("criteria")
     if not spec_view:
         return None
     body = json.dumps(spec_view, ensure_ascii=False)
@@ -1466,16 +1434,15 @@ def _compiled_task_view(
     messages: list[dict[str, Any]],
     compiled_state: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    """Replace raw user text of completed task turns with a provenance pointer.
+    """Remove raw user text from the request once it is compiled into a specification.
 
     Raw user messages stay in the durable history and in the database; only the
-    per-request view changes. Earlier user turns that have already been compiled
-    are replaced by a pointer so the execution agent works from the
-    specification (carried once, in the tail task-state message, see
-    ``_compiled_spec_line``) rather than re-reading the conversation.
-
-    The most recent user message is never removed (providers and validation
-    require a user objective in the transcript).
+    per-request view changes. Earlier user turns are replaced by a provenance
+    pointer. The most recent user turn is replaced by a synthetic user message
+    carrying the compiled goal (providers require a user turn), so the execution
+    agent works from the specification (see ``_compiled_spec_line``) and never
+    sees the user's original wording. Non-text content blocks (for example
+    images) are preserved.
     """
     if not isinstance(compiled_state, dict) or not compiled_state:
         return messages
@@ -1487,7 +1454,12 @@ def _compiled_task_view(
         "This user turn was compiled into the task specification; "
         "execute against the specification, not the raw message."
     )
-    rewritten: list[dict[str, Any]] = []
+    goal = str(compiled_state.get("goal") or "").strip()
+    synthetic = (
+        f"Current task goal: {goal}\n"
+        if goal
+        else "Continue the current task.\n"
+    ) + "Work from the compiled task specification and structured task context."
     last_user_index = next(
         (
             index
@@ -1496,14 +1468,31 @@ def _compiled_task_view(
         ),
         None,
     )
+
+    def _replace_text(message: dict[str, Any], text: str) -> dict[str, Any]:
+        content = message.get("content")
+        if isinstance(content, str):
+            return {**message, "content": text} if content.strip() else message
+        if isinstance(content, list):
+            blocks = [
+                block
+                for block in content
+                if not (isinstance(block, dict) and block.get("type") == "text")
+            ]
+            if len(blocks) == len(content):
+                return message
+            return {
+                **message,
+                "content": [{"type": "text", "text": text}, *blocks],
+            }
+        return message
+
+    rewritten: list[dict[str, Any]] = []
     for index, message in enumerate(messages):
-        if (
-            message.get("role") == "user"
-            and index != last_user_index
-            and isinstance(message.get("content"), str)
-            and message.get("content", "").strip()
-        ):
-            rewritten.append({**message, "content": pointer})
+        if message.get("role") == "user":
+            rewritten.append(
+                _replace_text(message, synthetic if index == last_user_index else pointer)
+            )
         else:
             rewritten.append(message)
     return rewritten
@@ -4772,7 +4761,7 @@ def run_agent_loop(
                             and not (_has_recent_commit and k == "completed_work")
                         }
                         bounded_active_sparse = _dedupe_task_context(
-                            bounded_active_sparse, compiled_state, _last_user_text(messages)
+                            bounded_active_sparse, compiled_state
                         )
                         # Only inject context message when there is actual content.
                         if bounded_active_sparse or _stale_goal_active or _git_summary_line:
@@ -4800,9 +4789,7 @@ def run_agent_loop(
                     _spec_line = (
                         None
                         if _is_greeting_turn
-                        else _compiled_spec_line(
-                            compiled_state, _last_user_text(messages)
-                        )
+                        else _compiled_spec_line(compiled_state)
                     )
                     if _spec_line:
                         static_prefix.append({"role": "system", "content": _spec_line})

@@ -34,7 +34,23 @@ _LONG_PROMPT = (
 
 
 def _response(payload: dict) -> dict:
-    return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+    """Completion carrying the specification as a ``set_task_context`` tool call."""
+    return {
+        "choices": [
+            {
+                "message": {
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": task_intake.INTAKE_TOOL_NAME,
+                                "arguments": json.dumps(payload),
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +137,72 @@ def test_compiler_prompt_requests_new_fields_and_rewritten_goal():
 # ---------------------------------------------------------------------------
 # Goal is rewritten from intent
 # ---------------------------------------------------------------------------
+
+
+def test_intake_request_exposes_exactly_one_forced_tool():
+    calls: list[dict] = []
+
+    def completion_fn(**kwargs):
+        calls.append(kwargs)
+        return _response(_raw(goal="Migrate invoicing to the ledger API"))
+
+    compile_intake(message=_LONG_PROMPT, providers=_PROVIDERS, completion_fn=completion_fn)
+    request = calls[0]
+    assert [tool["function"]["name"] for tool in request["tools"]] == ["set_task_context"]
+    assert request["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "set_task_context"},
+    }
+    assert "response_format" not in request
+
+
+def test_intake_payload_includes_live_task_context():
+    calls: list[dict] = []
+
+    def completion_fn(**kwargs):
+        calls.append(kwargs)
+        return _response(_raw(goal="Migrate invoicing to the ledger API"))
+
+    compile_intake(
+        message="also cover refunds",
+        current_state={"goal": "Move invoicing onto the ledger API"},
+        task_context={"goal": "Move invoicing", "decisions": ["use v2"], "context": []},
+        providers=_PROVIDERS,
+        completion_fn=completion_fn,
+    )
+    payload = json.loads(calls[0]["messages"][1]["content"])
+    assert payload["latest_user_message"] == "also cover refunds"
+    assert payload["task_context"] == {"goal": "Move invoicing", "decisions": ["use v2"]}
+    assert payload["current_state"]["goal"] == "Move invoicing onto the ledger API"
+
+
+def test_forced_tool_choice_rejection_retries_with_required():
+    calls: list[dict] = []
+
+    class BadRequestError(Exception):
+        pass
+
+    def completion_fn(**kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise BadRequestError("tool_choice with a named function is not supported")
+        return _response(_raw(goal="Migrate invoicing to the ledger API"))
+
+    spec = compile_intake(message=_LONG_PROMPT, providers=_PROVIDERS, completion_fn=completion_fn)
+    assert spec.goal == "Migrate invoicing to the ledger API"
+    assert calls[1]["tool_choice"] == "required"
+
+
+def test_response_without_tool_call_is_an_intake_error():
+    def completion_fn(**_kwargs):
+        return {"choices": [{"message": {"content": "sure, I will do that"}}]}
+
+    try:
+        compile_intake(message=_LONG_PROMPT, providers=_PROVIDERS, completion_fn=completion_fn)
+    except IntakeError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected IntakeError")
 
 
 def test_verbatim_goal_triggers_one_corrective_retry():
@@ -232,28 +314,57 @@ def test_spec_rides_once_in_system_prefix_and_new_fields_are_visible(monkeypatch
     assert index < first_user  # static prefix, not a trailing synthetic turn
     for field in ("expected_outcome", "unresolved_questions", "report exports must not change"):
         assert field in spec_message["content"]
-    # Raw prompt appears exactly once; the compiled goal is not re-sent as context.
-    assert sum(isinstance(m.get("content"), str) and _LONG_PROMPT in m["content"] for m in messages) == 1
+    # The raw prompt never reaches the model; the compiled goal rides once, in the
+    # synthetic user turn, and is not re-sent in the spec or the task context.
+    assert not any(
+        isinstance(m.get("content"), str) and _LONG_PROMPT in m["content"] for m in messages
+    )
     assert sum(isinstance(m.get("content"), str) and state["goal"] in m["content"] for m in messages) == 1
-    assert [m["role"] for m in messages].count("user") == 1
+    users = [m for m in messages if m["role"] == "user"]
+    assert len(users) == 1
+    assert users[0]["content"].startswith(f"Current task goal: {state['goal']}")
 
 
-def test_lone_dict_criterion_equal_to_user_text_is_not_repeated(monkeypatch):
+def test_raw_prompt_is_replaced_by_synthetic_goal_turn(monkeypatch):
     captured = _capture(monkeypatch)
+    raw_prompt = "please commit every staged change"
     state = {
-        "goal": "commit all",
-        "criteria": [{"id": "ac_1", "description": "commit all", "status": "pending", "evidence": None}],
+        "goal": "Commit all staged changes",
+        "criteria": [{"id": "ac_1", "description": "Staged changes committed", "status": "pending", "evidence": None}],
     }
     run_agent_loop(
-        prompt="commit all",
-        history=[{"role": "user", "content": "commit all"}],
-        task_context={"goal": "commit all"},
+        prompt=raw_prompt,
+        history=[{"role": "user", "content": raw_prompt}],
+        task_context={"goal": "Commit all staged changes"},
         compiled_state=state,
         tool_executor=lambda *_a: {"ok": True},
     )
-    blob = "\n".join(str(m.get("content")) for m in captured[0])
-    assert "Compiled task specification" not in blob
-    assert blob.count("commit all") == 1
+    assert raw_prompt not in "\n".join(str(m.get("content")) for m in captured[0])
+    users = [m for m in captured[0] if m["role"] == "user"]
+    assert [m["content"].splitlines()[0] for m in users] == [
+        "Current task goal: Commit all staged changes"
+    ]
+
+
+def test_compiled_view_replaces_every_user_turn_and_keeps_images():
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    messages = [
+        {"role": "user", "content": "first raw wording"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [{"type": "text", "text": "second raw wording"}, image]},
+    ]
+    view = loop._compiled_task_view(messages, {"goal": "Do the thing"})
+    assert view[0]["content"].startswith("This user turn was compiled")
+    assert view[2]["content"][0] == {
+        "type": "text",
+        "text": "Current task goal: Do the thing\n"
+        "Work from the compiled task specification and structured task context.",
+    }
+    assert view[2]["content"][1] == image
+    # The durable list is untouched.
+    assert messages[0]["content"] == "first raw wording"
+    # Without a compiled specification the transcript is unchanged.
+    assert loop._compiled_task_view(messages, {}) is messages
 
 
 # ---------------------------------------------------------------------------

@@ -162,7 +162,7 @@ def _cases(fixture: str) -> list[dict[str, Any]]:
         {"name": "capture_url_screenshot", "arguments": {"url": "https://example.com", "timeout_seconds": 2}},
         {"name": "code_get_diagnostics", "arguments": {"path": fixture, "check": "json_parse", "timeout_ms": 10000}},
         {"name": "code_intel", "arguments": {"action": "search_code", "query": MARKER, "limit": 5}},
-        {"name": "code_polish", "arguments": {"path": py_file, "summary": "Polish only the fixture Python file"}},
+        {"name": "code_polish", "arguments": {"path": py_file}},
         {"name": "create_file", "arguments": {"path": f"{fixture}/created.txt", "content": MARKER + " created\n", "summary": "Create an experiment fixture receipt"}},
         {"name": "find_files", "arguments": {"glob_pattern": f"{fixture}/**/*.txt"}},
         {"name": "get_capabilities", "arguments": {}},

@@ -424,9 +424,17 @@ def test_git_manage_commit_auto_populates_files_changed_without_manual_update(
 
     monkeypatch.setattr(loop, "completion", fake_completion)
 
+    # Use a non-simple commit request so the agent loop proceeds to the evaluator
+    # (second model request). A bare "commit all" style turn is short-circuited by
+    # the verified-commit fast path and never reaches the second request.
     result = run_agent_loop(
-        prompt="Commit the changes",
-        history=[{"role": "user", "content": "Commit the changes"}],
+        prompt="Commit the changes and summarize the diff for the release notes",
+        history=[
+            {
+                "role": "user",
+                "content": "Commit the changes and summarize the diff for the release notes",
+            }
+        ],
         mcp_tools=["invoke_tool"],
         tool_executor=lambda name, args: commit_result,
         task_context={"files_changed": []},

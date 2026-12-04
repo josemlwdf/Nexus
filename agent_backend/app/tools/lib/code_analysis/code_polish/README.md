@@ -31,15 +31,10 @@ The JSON Schema below is the registered input contract. Required fields appear i
     "all_files": {
       "description": "When true and path is a directory, recursively polish all supported files under it. (Required: False)",
       "type": "boolean"
-    },
-    "summary": {
-      "description": "One-line, concise summary of the change being made (single line, max 200 characters). (Required: True)",
-      "type": "string"
     }
   },
   "required": [
-    "path",
-    "summary"
+    "path"
   ],
   "additionalProperties": false
 }

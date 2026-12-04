@@ -597,12 +597,19 @@ def test_respond_to_running_job_queues_and_processes_steering(
     # specification records the steering goal while history keeps the origin.
     assert final_job["active_task"]["objective"] == "steer this turn"
     assert len(observed_messages) == 2
-    assert any(
+    # The raw steering text is replaced in the model request by a synthetic user
+    # turn carrying the compiled goal; the durable history (asserted below) keeps it.
+    assert not any(
         m.get("role") == "user" and m.get("content") == "steer this turn"
         for m in observed_messages[1]
     )
-    # The goal equals the latest user message, so it is delivered once (as that
-    # message) and not repeated inside the structured task context.
+    assert any(
+        m.get("role") == "user"
+        and str(m.get("content")).startswith("Current task goal: steer this turn")
+        for m in observed_messages[1]
+    )
+    # The goal is delivered once (in the synthetic user turn) and not repeated
+    # inside the structured task context.
     assert not any(
         isinstance(message.get("content"), str)
         and "Structured task context" in message["content"]

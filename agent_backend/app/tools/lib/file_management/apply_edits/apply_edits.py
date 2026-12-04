@@ -458,7 +458,6 @@ def apply_edits(
         try:
             polish_report = polish_paths(
                 [entry["path"] for entry in submitted_files],
-                summary,
                 apply_formatting=True,
                 apply_python_postprocess=False,
                 apply_line_endings=True,

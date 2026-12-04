@@ -91,15 +91,10 @@ def test_dedupe_task_context_drops_only_identical_fields():
         "pending_work": ["a", "b"],  # live progress diverged: must be kept
         "decisions": ["use git"],
     }
-    result = loop._dedupe_task_context(context, spec, "something else")
+    result = loop._dedupe_task_context(context, spec)
     assert "goal" not in result and "constraints" not in result
     assert result["pending_work"] == ["a", "b"]
     assert result["decisions"] == ["use git"]
-
-
-def test_dedupe_task_context_drops_goal_repeating_user_message():
-    result = loop._dedupe_task_context({"goal": "commit all"}, None, "commit all")
-    assert result == {}
 
 
 def test_request_tail_does_not_duplicate_task_info(monkeypatch):

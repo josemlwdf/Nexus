@@ -11,7 +11,6 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from ...utils.support import describe, inside, iter_workspace_files, path_escape_message
-from ...utils.change_summary import SUMMARY_DESCRIPTION, validate_summary
 from ...utils import html_prettify, python_postprocess
 
 _SUPPORTED_SUFFIXES: frozenset[str] = frozenset(
@@ -207,7 +206,6 @@ def _resolve_polish_targets(
 
 def polish_paths(
     paths: list[str],
-    summary: str,
     *,
     apply_formatting: bool = True,
     apply_python_postprocess: bool = False,
@@ -311,7 +309,6 @@ def polish_paths(
                     [rel_path],
                     fix=True,
                     language=language,
-                    summary=summary,
                 )
                 transformations.append(
                     {
@@ -378,18 +375,8 @@ def code_polish(
             description="When true and path is a directory, recursively polish all supported files under it. (Required: False)",
         ),
     ] = False,
-    *,
-    summary: Annotated[str, Field(description=SUMMARY_DESCRIPTION)],
 ) -> dict[str, Any]:
     """Run code polish over a file or directory target and return full reports."""
-    summary_error = validate_summary(summary)
-    if summary_error:
-        return {
-            "error_code": "invalid_summary",
-            "message": summary_error,
-            "files": [],
-        }
-
     targets, code, message = _resolve_polish_targets(path, specific_file, all_files)
     if code:
         return {
@@ -402,7 +389,7 @@ def code_polish(
     rel_paths: list[str] = [
         str(item.relative_to(root)).replace("\\", "/") for item in targets
     ]
-    result = polish_paths(rel_paths, summary)
+    result = polish_paths(rel_paths)
     result["path"] = path
     result["selected_files"] = rel_paths
     return result

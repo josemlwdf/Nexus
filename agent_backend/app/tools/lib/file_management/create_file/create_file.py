@@ -189,7 +189,6 @@ def create_file(
 
     polish_report = polish_paths(
         [relative_path],
-        summary,
         apply_formatting=format_content,
         apply_python_postprocess=post_process_python,
         apply_line_endings=bool(format_content or post_process_python),

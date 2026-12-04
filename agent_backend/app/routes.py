@@ -571,6 +571,7 @@ def create_blueprint(
                     current_state=current_state,
                     providers=runtime_config.llm_providers,
                     running=current.get("status") == "running",
+                    task_context=current.get("task_context") or {},
                     history_tail=[
                         str(m.get("content") or "")
                         for m in (current.get("history") or [])
