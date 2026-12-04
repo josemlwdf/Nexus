@@ -127,10 +127,14 @@ def test_request_tail_does_not_duplicate_task_info(monkeypatch):
     assert "Compiled task specification" in tail
     assert tail.count("keep tests green") == 1
     assert tail.count("port invoices") == 1
-    # The goal is carried verbatim by the user message; the tail block must not
-    # repeat it, and the spec shares ONE tail message with the task context.
-    assert tail.count(goal) == 0
+    # The goal is carried once, by the spec message; the user turn is a
+    # content-free placeholder and the task context does not repeat it. The
+    # spec shares ONE tail message with the task context.
+    assert tail.count(goal) == 1
     assert sum(isinstance(m.get("content"), str) and goal in m["content"] for m in captured[0]) == 1
+    assert [m["content"] for m in captured[0] if m["role"] == "user"] == [
+        loop._SYNTHETIC_USER_TURN
+    ]
     tail_messages = [
         m for m in captured[0]
         if isinstance(m.get("content"), str)

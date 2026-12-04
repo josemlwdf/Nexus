@@ -314,18 +314,18 @@ def test_spec_rides_once_in_system_prefix_and_new_fields_are_visible(monkeypatch
     assert index < first_user  # static prefix, not a trailing synthetic turn
     for field in ("expected_outcome", "unresolved_questions", "report exports must not change"):
         assert field in spec_message["content"]
-    # The raw prompt never reaches the model; the compiled goal rides once, in the
-    # synthetic user turn, and is not re-sent in the spec or the task context.
+    # The raw prompt never reaches the model. The compiled goal rides once, in the
+    # spec message; the user turn is a content-free placeholder.
     assert not any(
         isinstance(m.get("content"), str) and _LONG_PROMPT in m["content"] for m in messages
     )
+    assert state["goal"] in spec_message["content"]
     assert sum(isinstance(m.get("content"), str) and state["goal"] in m["content"] for m in messages) == 1
     users = [m for m in messages if m["role"] == "user"]
-    assert len(users) == 1
-    assert users[0]["content"].startswith(f"Current task goal: {state['goal']}")
+    assert [m["content"] for m in users] == [loop._SYNTHETIC_USER_TURN]
 
 
-def test_raw_prompt_is_replaced_by_synthetic_goal_turn(monkeypatch):
+def test_raw_prompt_is_replaced_by_content_free_synthetic_turn(monkeypatch):
     captured = _capture(monkeypatch)
     raw_prompt = "please commit every staged change"
     state = {
@@ -341,9 +341,32 @@ def test_raw_prompt_is_replaced_by_synthetic_goal_turn(monkeypatch):
     )
     assert raw_prompt not in "\n".join(str(m.get("content")) for m in captured[0])
     users = [m for m in captured[0] if m["role"] == "user"]
-    assert [m["content"].splitlines()[0] for m in users] == [
-        "Current task goal: Commit all staged changes"
-    ]
+    assert [m["content"] for m in users] == [loop._SYNTHETIC_USER_TURN]
+    # Nothing from the spec is repeated in the user turn.
+    spec_text = next(
+        m["content"] for m in captured[0] if "Compiled task specification" in str(m.get("content"))
+    )
+    assert "Commit all staged changes" in spec_text
+    assert not any(token in users[0]["content"] for token in ("Commit", "staged", "task"))
+
+
+def test_task_context_criteria_matching_the_spec_are_not_repeated(monkeypatch):
+    captured = _capture(monkeypatch)
+    state = {
+        "goal": "commit all",
+        "criteria": [{"id": "ac_1", "description": "commit all", "status": "pending", "evidence": None}],
+    }
+    run_agent_loop(
+        prompt="commit all",
+        history=[{"role": "user", "content": "commit all"}],
+        task_context={"goal": "commit all", "acceptance_criteria": ["commit all"]},
+        compiled_state=state,
+        tool_executor=lambda *_a: {"ok": True},
+    )
+    blob = "\n".join(str(m.get("content")) for m in captured[0])
+    assert "Structured task context" not in blob
+    # Goal in the synthetic turn, criterion in the spec: one copy each.
+    assert blob.count("commit all") == 2
 
 
 def test_compiled_view_replaces_every_user_turn_and_keeps_images():
@@ -355,11 +378,7 @@ def test_compiled_view_replaces_every_user_turn_and_keeps_images():
     ]
     view = loop._compiled_task_view(messages, {"goal": "Do the thing"})
     assert view[0]["content"].startswith("This user turn was compiled")
-    assert view[2]["content"][0] == {
-        "type": "text",
-        "text": "Current task goal: Do the thing\n"
-        "Work from the compiled task specification and structured task context.",
-    }
+    assert view[2]["content"][0] == {"type": "text", "text": loop._SYNTHETIC_USER_TURN}
     assert view[2]["content"][1] == image
     # The durable list is untouched.
     assert messages[0]["content"] == "first raw wording"

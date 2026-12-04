@@ -604,12 +604,11 @@ def test_respond_to_running_job_queues_and_processes_steering(
         for m in observed_messages[1]
     )
     assert any(
-        m.get("role") == "user"
-        and str(m.get("content")).startswith("Current task goal: steer this turn")
+        m.get("role") == "user" and m.get("content") == loop_module._SYNTHETIC_USER_TURN
         for m in observed_messages[1]
     )
-    # The goal is delivered once (in the synthetic user turn) and not repeated
-    # inside the structured task context.
+    # The goal is delivered once (in the spec message) and not repeated inside
+    # the structured task context.
     assert not any(
         isinstance(message.get("content"), str)
         and "Structured task context" in message["content"]

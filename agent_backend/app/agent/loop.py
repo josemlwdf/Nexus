@@ -1380,12 +1380,15 @@ def _dedupe_task_context(
     result: dict[str, Any] = {}
     for key, value in context.items():
         spec_key = _CONTEXT_TO_SPEC_KEYS.get(key)
-        if (
-            spec_key is not None
-            and spec
-            and spec.get(spec_key) not in (None, "", [])
-            and spec.get(spec_key) == value
-        ):
+        spec_value = spec.get(spec_key) if spec_key is not None else None
+        if spec_key == "criteria" and isinstance(spec_value, list):
+            # The spec stores criteria as dicts; the task context stores their
+            # descriptions as plain strings.
+            spec_value = [
+                str(item.get("description") if isinstance(item, dict) else item)
+                for item in spec_value
+            ]
+        if spec_value not in (None, "", []) and spec_value == value:
             continue
         result[key] = value
     return result
@@ -1405,22 +1408,28 @@ _SPEC_KEYS = (
 )
 
 
+# Content-free stand-in for the user's turn in a model request. Never put task
+# information here: the compiled specification message is its only carrier.
+_SYNTHETIC_USER_TURN = "Proceed."
+
+
 def _compiled_spec_line(
     compiled_state: dict[str, Any] | None,
     *,
     max_chars: int = 6000,
 ) -> str | None:
-    """One-line compiled specification, minus the goal.
+    """One-line compiled specification: the single carrier of the task.
 
-    The goal is carried by the synthetic user turn built in
-    ``_compiled_task_view``, so repeating it here would only add tokens.
+    Goal, outcome, criteria and constraints live here and nowhere else in the
+    conversation; the synthetic user turn built in ``_compiled_task_view`` is a
+    content-free placeholder.
     """
     if not isinstance(compiled_state, dict) or not compiled_state:
         return None
     spec_view = {
         key: compiled_state.get(key)
         for key in _SPEC_KEYS
-        if key != "goal" and compiled_state.get(key) not in (None, "", [])
+        if compiled_state.get(key) not in (None, "", [])
     }
     if not spec_view:
         return None
@@ -1438,11 +1447,12 @@ def _compiled_task_view(
 
     Raw user messages stay in the durable history and in the database; only the
     per-request view changes. Earlier user turns are replaced by a provenance
-    pointer. The most recent user turn is replaced by a synthetic user message
-    carrying the compiled goal (providers require a user turn), so the execution
-    agent works from the specification (see ``_compiled_spec_line``) and never
-    sees the user's original wording. Non-text content blocks (for example
-    images) are preserved.
+    pointer. The most recent user turn is replaced by a fixed placeholder
+    (providers require a user turn). The placeholder carries no task
+    information or instructions: everything the agent needs is in the
+    specification message (see ``_compiled_spec_line``), so the user's original
+    wording is never sent. Non-text content blocks (for example images) are
+    preserved.
     """
     if not isinstance(compiled_state, dict) or not compiled_state:
         return messages
@@ -1454,12 +1464,7 @@ def _compiled_task_view(
         "This user turn was compiled into the task specification; "
         "execute against the specification, not the raw message."
     )
-    goal = str(compiled_state.get("goal") or "").strip()
-    synthetic = (
-        f"Current task goal: {goal}\n"
-        if goal
-        else "Continue the current task.\n"
-    ) + "Work from the compiled task specification and structured task context."
+    synthetic = _SYNTHETIC_USER_TURN
     last_user_index = next(
         (
             index

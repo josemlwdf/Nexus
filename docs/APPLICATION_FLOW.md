@@ -132,7 +132,7 @@ flowchart TD
     D --> E[Tool arguments → new LLM-written goal<br/>+ reshaped task context]
     E --> F[(Persist: compiled_state + task_context<br/>history keeps the raw prompt)]
     F --> G[Agent request is built from the specification]
-    G --> H[Raw user turns removed from the request<br/>one synthetic user turn carries the goal]
+    G --> H[Raw user turns removed from the request<br/>one content-free placeholder user turn]
     H --> I[Main agent works from the task context only]
     D -. compiler unreachable .-> J[Deterministic fallback spec<br/>goal = prompt text]
     J --> F
@@ -140,11 +140,13 @@ flowchart TD
 
 - The raw prompt stays in `jobs.history`, so the TUI still renders it.
 - In a model request, `_compiled_task_view` (`agent/loop.py`) replaces earlier user turns
-  with a provenance pointer and the latest user turn with
-  `Current task goal: <goal>`. Non-text blocks such as images are kept.
-- The rest of the specification rides once in a system message
-  (`Compiled task specification (task-intake)`); the live structured task context follows
-  the history.
+  with a provenance pointer and the latest user turn with the fixed placeholder
+  `Proceed.` (`_SYNTHETIC_USER_TURN`). The placeholder carries no task information or
+  instructions, because providers only need a user turn to exist. Non-text blocks such as
+  images are kept.
+- The whole specification, goal included, rides once in a system message
+  (`Compiled task specification (task-intake)`). Live structured task context fields that
+  merely repeat it are dropped, and the rest follows the history.
 - Turns that skip compilation (greetings, and requests made before any specification
   exists) are sent unchanged.
 
